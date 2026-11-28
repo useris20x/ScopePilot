@@ -17,6 +17,10 @@ paths, never UPDATE attempts directly:
 
 Boundary guards show the change is scoped: once the session id is
 recorded the same calls keep their normal stop+release semantics.
+
+AC-3/M9D additions: a repeated handoff on a resolved (dead) chain tail
+is a Conflict, and attach refuses a queued successor whose fence a
+second dispatch already replaced — both driven through real paths.
 """
 import json
 import sys
@@ -33,7 +37,7 @@ import helpers
 import test_ao_agent as tao
 from scopepilot import ao_agent, handoff, scheduler
 from scopepilot.db import connect
-from scopepilot.errors import Conflict
+from scopepilot.errors import Conflict, FenceError
 
 
 @pytest.fixture
@@ -72,6 +76,20 @@ def _setup(env, fake_ao, tmp_path):
     _, head, seed = helpers.make_repo(tmp_path)
     tao.add_ao_project(fake_ao, "p1", seed)
     tao.make_account(env, "a1", harness="devin",
+                     grants=[("p1", "worker", "ao")])
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    tao.insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                          fence=5)
+
+
+def _setup_dispatchable(env, fake_ao, tmp_path):
+    """_setup but a1 has capacity 2: after the in-flight source is
+    quarantined holding one slot, a second dispatch on the
+    still-'eligible' task can reserve the other slot — the real path
+    that replaces a queued successor's fence (AC-3/F2)."""
+    _, head, seed = helpers.make_repo(tmp_path)
+    tao.add_ao_project(fake_ao, "p1", seed)
+    tao.make_account(env, "a1", harness="devin", capacity=2,
                      grants=[("p1", "worker", "ao")])
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     tao.insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
@@ -313,6 +331,82 @@ def test_chain_repeat(env, fake_ao, tmp_path, monkeypatch):
     assert again == two                          # live chain tail
     assert after["active_fence"] == before["active_fence"]
     assert after["status"] == before["status"]
+
+
+@pytest.mark.unit
+def test_repeated_handoff_dead_tail_conflict(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-3/F3 regression: when the handoff chain's tail resolved dead
+    the chain already ended — a repeat handoff on the original source
+    is a Conflict and must never mint a new fence. The tail is killed
+    through the real stop_attempt path, not a state edit."""
+    _setup(env, fake_ao, tmp_path)
+    handed = {}
+    _intercept_spawn(monkeypatch, lambda: handed.setdefault(
+        "succ", handoff.handoff(
+            env.conn, attempt_id="att1", to_backend="fake",
+            reason="first", now=env.clock.now())))
+    with pytest.raises(Conflict):
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+
+    # real stop on the still-queued successor: bumps its fence and
+    # leaves the chain tail dead
+    scheduler.stop_attempt(env.conn, handed["succ"],
+                           now=env.clock.now())
+    assert helpers.attempt_row(env, handed["succ"])["state"] == "stopped"
+    before = helpers.task_row(env, "t1")
+
+    with pytest.raises(Conflict, match="tail"):
+        handoff.handoff(env.conn, attempt_id="att1",
+                        to_backend="fake", reason="repeat",
+                        now=env.clock.now())
+    after = helpers.task_row(env, "t1")
+    assert after["active_fence"] == before["active_fence"]  # no new fence
+    # the unresolved source keeps its quarantine and both slots
+    att = helpers.attempt_row(env, "att1")
+    assert att["state"] == "quarantined"
+    assert helpers.free_account_slots(env, "a1") == 0
+    assert _worker_slot_held(env, "att1")
+
+
+@pytest.mark.unit
+def test_attach_refuses_successor_after_redispatch_replaced_fence(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-3/F2 regression: handoff queues a successor and returns the
+    task to 'eligible'; a real second dispatch then reserves a fresh
+    attempt and replaces the task fence. attach must refuse the
+    still-queued successor — its fence no longer matches
+    tasks.active_fence, so it can never gain submission authority and
+    no session or slots may be bound to it."""
+    _setup_dispatchable(env, fake_ao, tmp_path)
+    tao.make_account(env, "a2", grants=[("p1", "worker", "fake")])
+    handed = {}
+    _intercept_spawn(monkeypatch, lambda: handed.setdefault(
+        "succ", handoff.handoff(
+            env.conn, attempt_id="att1", to_backend="fake",
+            reason="reroute", now=env.clock.now())))
+    with pytest.raises(Conflict):
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    succ_id = handed["succ"]
+
+    # real second dispatch on the 'eligible' task replaces the fence
+    launched = scheduler.dispatch_pass(
+        env.conn, "p1", {"ao": env.runner}, now=env.clock.now())
+    assert len(launched["launched"]) == 1, launched
+    att2 = helpers.attempt_row(env, launched["launched"][0])
+    task = helpers.task_row(env, "t1")
+    assert task["active_fence"] == att2["fence"]
+    assert task["active_fence"] != helpers.attempt_row(
+        env, succ_id)["fence"]
+
+    with pytest.raises(FenceError, match="stale fence"):
+        handoff.attach(env.conn, attempt_id=succ_id,
+                       external_session="fake-sess", account_id="a2",
+                       now=env.clock.now())
+    succ = helpers.attempt_row(env, succ_id)
+    assert succ["state"] == "queued"          # refused, nothing claimed
+    assert succ["account_id"] is None
+    assert helpers.free_account_slots(env, "a2") == 1
 
 
 @pytest.mark.unit

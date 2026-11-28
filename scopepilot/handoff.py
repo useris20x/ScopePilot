@@ -1,9 +1,10 @@
 import json
 
 from .db import record_event, tx
-from .errors import Conflict, NotFound
-from .scheduler import (_ensure_quarantined_slots, new_attempt_id,
-                        packet_digest, release_slots, spawn_in_flight)
+from .errors import Conflict, FenceError, NotFound
+from .scheduler import (_ensure_quarantined_slots, _fence_current,
+                        new_attempt_id, packet_digest, release_slots,
+                        spawn_in_flight)
 
 
 def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
@@ -112,6 +113,14 @@ def attach(conn, *, attempt_id, external_session, account_id, now=None):
             raise NotFound(f"attempt {attempt_id}")
         if att["state"] != "queued":
             raise Conflict(f"attempt is {att['state']}, not queued")
+        if not _fence_current(conn, att):
+            # AC-3/F2: this successor's fence is no longer the task's
+            # active fence — a second dispatch on the still-'eligible'
+            # task (or a revoke) replaced it while the successor waited
+            # queued. It can never gain submission authority, so refuse
+            # to bind a session or claim slots for it.
+            raise FenceError(
+                f"attempt {attempt_id} holds stale fence {att['fence']}")
         grant = conn.execute(
             "SELECT 1 FROM account_grants WHERE account_id=? AND project_id=?"
             " AND role=? AND backend=?",
