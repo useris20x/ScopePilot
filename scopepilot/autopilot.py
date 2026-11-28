@@ -1,0 +1,699 @@
+"""M3 autopilot: one coordinator tick plus the daemon loop around it.
+
+tick() runs the kernel steps in order — deadline defaults, restart
+reconciliation (attempts + promotions), output collection with failure
+classification/failover, submission, objective verification, critic
+queueing, verdict consumption, staging integration, dispatch pass.
+run_forever() wraps it in a pid-locked, SIGTERM-aware loop.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import sys
+import time
+from dataclasses import asdict, dataclass, field, replace
+
+from . import accounts, contracts, decisions, gates, outputs
+from . import policy as policy_mod
+from . import promotion, scheduler
+from .clock import Clock
+from .db import connect, migrate, record_event, tx
+from .errors import Conflict, ScopePilotError
+from .runners import FakeRunner, LocalRunner
+
+try:                                # alerts.py lands in a later milestone
+    from . import alerts
+except ImportError:
+    alerts = None
+
+_CRITIC_TASK = re.compile(r"^critic-(.+)-r(\d+)-([0-9a-f]{12})(?:-\d+)?$")
+_QUOTA_COOLDOWN_S = 3600
+_RISK_TIERS = {"high": "A", "critical": "A", "low": "C", "cosmetic": "C"}
+_EMPTY_PROMO = {"applied": [], "unapplied": [], "held": []}
+
+
+@dataclass
+class TickReport:
+    """Per-step record of what one tick did. Supports attribute access,
+    report["step"], .get() and .as_dict()."""
+
+    defaults_applied: list = field(default_factory=list)
+    reconciled: dict = field(default_factory=dict)
+    promotions_reconciled: dict = field(default_factory=dict)
+    collected: list = field(default_factory=list)
+    submitted: list = field(default_factory=list)
+    verified: list = field(default_factory=list)
+    critics_queued: list = field(default_factory=list)
+    verdicts_recorded: list = field(default_factory=list)
+    integrated: list = field(default_factory=list)
+    dispatched: dict = field(default_factory=dict)
+
+    def __getitem__(self, key):
+        try:
+            return getattr(self, key)
+        except AttributeError:
+            raise KeyError(key)
+
+    def __contains__(self, key):
+        return hasattr(self, key)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def as_dict(self):
+        return asdict(self)
+
+    @property
+    def did_work(self):
+        if (self.defaults_applied or self.collected or self.submitted
+                or self.verified or self.critics_queued
+                or self.verdicts_recorded or self.integrated):
+            return True
+        if any(self.reconciled.values()) \
+                or any(self.promotions_reconciled.values()):
+            return True
+        return bool(self.dispatched.get("launched"))
+
+    @property
+    def idle(self):
+        return not self.did_work
+
+
+def _tier(risk, policy):
+    if risk in policy.tiers:
+        return risk
+    return _RISK_TIERS.get(risk, "B")
+
+
+def _data_dir(conn):
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    return os.path.dirname(db_path) if db_path else "."
+
+
+def _failover_selector(task, policy):
+    """The pool a failed task fails over within: its own selector when it
+    is a pool, the tier's critic pool for critic tasks, else the policy
+    route for the role."""
+    sel = json.loads(task["account_selector"])
+    if sel.get("mode") == "pool":
+        return sel
+    try:
+        if task["role"] == "critic":
+            name = policy_mod.critic_pool(policy, _tier(task["risk"], policy))
+            if name:
+                return {"mode": "pool", "name": name}
+        routed = policy_mod.route(policy, task["role"])
+    except ScopePilotError:
+        return None
+    return routed if routed.get("mode") == "pool" else None
+
+
+def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
+    """Classify a terminal but unusable attempt, charge or spare the task
+    budget, then fail over inside the pool with the tried set."""
+    failure = outputs.classify_failure(res, log_text)
+    if att["account_id"]:
+        if failure.error_class == "quota":
+            accounts.set_health(conn, att["account_id"], "cooldown",
+                                cooldown_until=(now or 0)
+                                + _QUOTA_COOLDOWN_S, now=now)
+        elif failure.error_class == "auth":
+            accounts.set_health(conn, att["account_id"], "expired", now=now)
+    task = conn.execute(
+        "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
+        (att["task_id"], att["task_revision"])).fetchone()
+    scheduler.stop_attempt(conn, att["attempt_id"], now=now,
+                           final_state="failed")
+    tried = {r[0] for r in conn.execute(
+        "SELECT DISTINCT account_id FROM attempts WHERE task_id=?"
+        " AND task_revision=? AND account_id IS NOT NULL",
+        (att["task_id"], att["task_revision"]))}
+    pool_sel = _failover_selector(task, policy)
+    next_acc = None
+    if pool_sel is not None:
+        next_acc = accounts.next_pool_member(
+            conn, pool_sel, att["account_id"], project_id=project_id,
+            role=task["role"], backend=task["backend"],
+            tried_accounts=tried, now=now or 0)
+    project_policy = json.loads(conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()["policy"] or "{}")
+    max_attempts = project_policy.get("max_attempts")
+    with tx(conn):
+        if failure.counts_against_budget:
+            conn.execute(
+                "UPDATE tasks SET repair_count=repair_count+1"
+                " WHERE task_id=? AND task_revision=?",
+                (task["task_id"], task["task_revision"]))
+        record_event(conn, "attempt.failed", "coordinator",
+                     project_id=project_id, attempt_id=att["attempt_id"],
+                     payload=json.dumps({
+                         "attempt_id": att["attempt_id"],
+                         "error_class": failure.error_class,
+                         "counts_against_budget":
+                             failure.counts_against_budget,
+                         "failed_account": att["account_id"],
+                         "next_account": next_acc,
+                         "tried_accounts": sorted(tried)}), now=now)
+        if (failure.counts_against_budget and max_attempts
+                and task["repair_count"] + 1 >= max_attempts):
+            conn.execute(
+                "UPDATE tasks SET status='deferred' WHERE task_id=?"
+                " AND task_revision=?",
+                (task["task_id"], task["task_revision"]))
+        elif next_acc is not None:
+            # dispatch_pass/select_account has no tried-set input, so the
+            # failover pick is pinned as an exact selector for the retry
+            conn.execute(
+                "UPDATE tasks SET account_selector=? WHERE task_id=?"
+                " AND task_revision=?",
+                (json.dumps({"mode": "exact", "id": next_acc}),
+                 task["task_id"], task["task_revision"]))
+        else:
+            # pool exhausted (or exact selector): never re-dispatch an
+            # already-tried account
+            conn.execute(
+                "UPDATE tasks SET status='waiting' WHERE task_id=?"
+                " AND task_revision=?",
+                (task["task_id"], task["task_revision"]))
+    return failure
+
+
+def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
+                    pending):
+    if col.get("outcome") == "completed" and res.ok:
+        res = res.expect(
+            project_id=project_id, task_id=att["task_id"],
+            task_revision=f"{att['task_id']}-r{att['task_revision']}",
+            attempt_id=att["attempt_id"],
+            candidate_sha=res.doc["candidate_sha"])
+        if res.ok:
+            pending.append((att, res))
+            return {"attempt_id": att["attempt_id"],
+                    "task_id": att["task_id"], "role": "worker",
+                    "candidate_sha": res.doc["candidate_sha"]}
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
+            "role": "worker", "error_class": failure.error_class}
+
+
+def _collect_critic(conn, att, res, col, log_text, policy, project_id, now,
+                    pending):
+    # convention: critic tasks are named critic-<task>-r<rev>-<attempt>,
+    # reviewing the submission made by that worker attempt
+    m = _CRITIC_TASK.match(att["task_id"])
+    sub_sha = None
+    if col.get("outcome") == "completed" and res.ok:
+        expected = {"project_id": project_id, "gate": "task"}
+        if m:
+            expected["subject_revision"] = f"{m.group(1)}-r{m.group(2)}"
+            srow = conn.execute(
+                "SELECT candidate_sha FROM submissions WHERE attempt_id=?",
+                (m.group(3),)).fetchone()
+            sub_sha = srow["candidate_sha"] if srow else None
+            if res.doc.get("candidate_sha") is not None and sub_sha:
+                expected["candidate_sha"] = sub_sha
+        res = res.expect(**expected)
+        if res.ok and m:
+            # criteria_revision may be a bare rev ("1") or a subject
+            # revision ("t1-r1"); both bind the same task revision
+            crit = str(res.doc["criteria_revision"])
+            norm = crit.rpartition("-r")[2] if "-r" in crit else crit
+            if norm != m.group(2):
+                res = replace(
+                    res, error=outputs.BINDING_MISMATCH,
+                    detail=f"criteria_revision: expected rev {m.group(2)},"
+                           f" got {crit!r}")
+        if res.ok:
+            pending.append((att, res, sub_sha,
+                            m.group(1) if m else None,
+                            int(m.group(2)) if m else None))
+            return {"attempt_id": att["attempt_id"],
+                    "task_id": att["task_id"], "role": "critic",
+                    "verdict": res.doc["verdict"]}
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
+            "role": "critic", "error_class": failure.error_class}
+
+
+def _finish_critic_attempt(conn, att, now):
+    with tx(conn):
+        conn.execute(
+            "UPDATE attempts SET state='completed', updated_at=?"
+            " WHERE attempt_id=?", (str(now), att["attempt_id"]))
+        conn.execute(
+            "UPDATE tasks SET status='delivered' WHERE task_id=?"
+            " AND task_revision=?",
+            (att["task_id"], att["task_revision"]))
+        scheduler.release_slots(conn, att["attempt_id"])
+        accounts.record_attempt_usage(conn, att, now)
+
+
+def _critic_task_id(task, sub_attempt_id):
+    """Critic task id for a submission: round 0 is plain, each
+    INCONCLUSIVE review retry (reviews_used > 0) gets a -k suffix so a
+    new critic task is queued instead of reusing the delivered one."""
+    cid = (f"critic-{task['task_id']}-r{task['task_revision']}"
+           f"-{sub_attempt_id}")
+    if task["reviews_used"]:
+        cid += f"-{task['reviews_used']}"
+    return cid
+
+
+def _queue_critics(conn, project_id, policy, now):
+    """Step 6: verified worker tasks either auto-approve (tier with no
+    critic pool) or get a critic task for their latest submission.
+    Idempotent on an existing critic task id; called again from step 7
+    after an INCONCLUSIVE verdict so the review retry dispatches in the
+    same tick."""
+    queued = []
+    for task in conn.execute(
+            "SELECT * FROM tasks WHERE project_id=? AND role='worker'"
+            " AND status='verified' ORDER BY task_id",
+            (project_id,)).fetchall():
+        latest = conn.execute(
+            "SELECT max(task_revision) AS r FROM tasks"
+            " WHERE task_id=? AND project_id=?",
+            (task["task_id"], project_id)).fetchone()["r"]
+        if task["task_revision"] != latest:
+            continue                            # superseded revision
+        tier = _tier(task["risk"], policy)
+        pool_name = policy_mod.critic_pool(policy, tier)
+        if pool_name is None:
+            # tier needs no critic: straight to approved for integration
+            with tx(conn):
+                cur = conn.execute(
+                    "UPDATE tasks SET status='approved' WHERE task_id=?"
+                    " AND task_revision=? AND status='verified'",
+                    (task["task_id"], task["task_revision"]))
+                if cur.rowcount:
+                    record_event(
+                        conn, "task.auto_approved", "coordinator",
+                        project_id=project_id,
+                        payload=json.dumps({"task_id": task["task_id"],
+                                            "tier": tier}), now=now)
+            continue
+        sub = conn.execute(
+            "SELECT s.* FROM submissions s JOIN attempts a"
+            " ON s.attempt_id=a.attempt_id WHERE a.task_id=?"
+            " AND a.task_revision=? ORDER BY s.created_at DESC LIMIT 1",
+            (task["task_id"], task["task_revision"])).fetchone()
+        if sub is None:
+            continue
+        critic_id = _critic_task_id(task, sub["attempt_id"])
+        if conn.execute("SELECT 1 FROM tasks WHERE task_id=?",
+                        (critic_id,)).fetchone():
+            continue                            # already queued (idempotent)
+        selector = {"mode": "pool", "name": pool_name}
+        if task["reviews_used"]:
+            # a review retry prefers a critic that has not yet reviewed
+            # this submission; a single-member pool falls back to the
+            # pool pick, which selects the same member again
+            prefix = (f"critic-{task['task_id']}-r{task['task_revision']}"
+                      f"-{sub['attempt_id']}%")
+            tried = {r[0] for r in conn.execute(
+                "SELECT DISTINCT account_id FROM attempts WHERE task_id"
+                " LIKE ? AND account_id IS NOT NULL", (prefix,))}
+            nxt = accounts.next_pool_member(
+                conn, selector, None, project_id=project_id, role="critic",
+                backend=task["backend"], tried_accounts=tried, now=now or 0)
+            if nxt:
+                selector = {"mode": "exact", "id": nxt}
+        with tx(conn):
+            contracts.add_task(
+                conn, task_id=critic_id, task_revision=1,
+                project_id=project_id, goal_revision=task["goal_revision"],
+                milestone_revision=task["milestone_revision"],
+                outcome_id=task["outcome_id"], role="critic",
+                backend=task["backend"], account_selector=selector,
+                base_sha=sub["candidate_sha"],
+                criterion_ids=json.loads(task["criterion_ids"]), now=now)
+            conn.execute(
+                "UPDATE tasks SET status='eligible', risk=?"
+                " WHERE task_id=? AND task_revision=?",
+                (tier, critic_id, 1))
+        queued.append(critic_id)
+    return queued
+
+
+def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
+         workdirs_dir=None):
+    """One coordinator pass over the project. Idempotent: with no new
+    runner output or due deadline a second tick changes nothing."""
+    if policy is None:
+        policy = policy_mod.load_policy()
+    data_dir = _data_dir(conn)
+    if canonical_repo is None:
+        for cand in (os.path.join(data_dir, "repos", f"{project_id}.git"),
+                     os.path.join(data_dir, "..", "canon.git")):
+            if os.path.isdir(cand):
+                canonical_repo = cand
+                break
+    canon_ok = bool(canonical_repo) and os.path.isdir(canonical_repo)
+    if workdirs_dir is None:
+        workdirs_dir = os.path.join(data_dir, "workdirs")
+    if conn.execute("SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
+        scheduler.ensure_worker_slots(conn)
+
+    report = TickReport()
+
+    # 1. deadline defaults
+    report.defaults_applied = decisions.apply_due_defaults(conn, now=now)
+
+    # 2. reconcile-on-restart: orphaned attempts, then pending promotions
+    report.reconciled = scheduler.reconcile(conn, runners, now=now)
+    report.promotions_reconciled = (
+        promotion.reconcile_promotions(conn, canon=canonical_repo, now=now)
+        if canon_ok else dict(_EMPTY_PROMO))
+
+    # 3. collect finished attempt output
+    pending_workers, pending_critics = [], []
+    for att in conn.execute(
+            "SELECT * FROM attempts WHERE project_id=? AND state='running'"
+            " ORDER BY created_at, attempt_id", (project_id,)).fetchall():
+        runner = runners.get(att["runner"] or att["backend"])
+        if runner is None or att["external_handle"] is None:
+            continue
+        col = runner.collect(att["external_handle"])
+        info = runner.inspect(att["external_handle"])
+        if (col.get("outcome") == "unknown"
+                and info.get("status") == "running"):
+            continue                                # still running
+        output_text = (col.get("output") if col.get("output") is not None
+                       else info.get("output", ""))
+        log_text = (col.get("log") if col.get("log") is not None
+                    else info.get("log", ""))
+        if att["role"] not in ("worker", "critic"):
+            continue
+        res = outputs.parse_output(att["role"], output_text)
+        if att["role"] == "worker":
+            entry = _collect_worker(conn, att, res, col, log_text, policy,
+                                    project_id, now, pending_workers)
+        else:
+            entry = _collect_critic(conn, att, res, col, log_text, policy,
+                                    project_id, now, pending_critics)
+        report.collected.append(entry)
+
+    # 4. submission receipts for valid worker output
+    for att, res in pending_workers:
+        try:
+            sid = scheduler.submit_candidate(
+                conn, attempt_id=att["attempt_id"],
+                candidate_sha=res.doc["candidate_sha"],
+                idempotency_key=f"autopilot-{att['attempt_id']}",
+                report_digest=scheduler.packet_digest(res.doc), now=now)
+        except ScopePilotError as e:
+            # superseded revision or stale fence: the attempt can never
+            # submit, so finish it and free its slots instead of
+            # re-collecting and re-failing on every tick
+            with tx(conn):
+                scheduler.release_slots(conn, att["attempt_id"])
+                conn.execute(
+                    "UPDATE attempts SET state='abandoned', updated_at=?"
+                    " WHERE attempt_id=?", (str(now), att["attempt_id"]))
+                if att["account_id"]:
+                    accounts.record_attempt_usage(conn, att, now)
+                trow = conn.execute(
+                    "SELECT status FROM tasks WHERE task_id=?"
+                    " AND task_revision=?",
+                    (att["task_id"], att["task_revision"])).fetchone()
+                latest = conn.execute(
+                    "SELECT max(task_revision) AS r FROM tasks"
+                    " WHERE task_id=?", (att["task_id"],)).fetchone()["r"]
+                if (trow is not None and att["task_revision"] == latest
+                        and trow["status"] == "in_progress"):
+                    # fence went stale on the live revision: re-queue it
+                    conn.execute(
+                        "UPDATE tasks SET status='eligible' WHERE task_id=?"
+                        " AND task_revision=?",
+                        (att["task_id"], att["task_revision"]))
+                record_event(conn, "submit.failed", "coordinator",
+                             project_id=project_id,
+                             attempt_id=att["attempt_id"],
+                             payload=json.dumps({"error": str(e)}), now=now)
+            continue
+        report.submitted.append(sid)
+
+    # 5. objective verification of pending submissions
+    if canon_ok:
+        for att in conn.execute(
+                "SELECT a.* FROM attempts a JOIN tasks t"
+                " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
+                " WHERE a.project_id=? AND a.state='submitted'"
+                " AND t.status='in_progress'"
+                " ORDER BY a.created_at, a.attempt_id",
+                (project_id,)).fetchall():
+            seen = conn.execute(
+                "SELECT 1 FROM events WHERE attempt_id=? AND kind IN"
+                " ('submission.verified','submission.rejected')",
+                (att["attempt_id"],)).fetchone()
+            if seen:
+                continue
+            out = gates.verify_submission(
+                conn, canonical_repo=canonical_repo,
+                workdirs_dir=workdirs_dir, attempt_id=att["attempt_id"],
+                now=now)
+            if not out["problems"]:
+                conn.execute(
+                    "UPDATE attempts SET state='completed', updated_at=?"
+                    " WHERE attempt_id=?", (str(now), att["attempt_id"]))
+            report.verified.append({
+                "attempt_id": att["attempt_id"], "task_id": att["task_id"],
+                "problems": out["problems"],
+                "check_results": out["check_results"]})
+
+    # 6. a critic task per verified submission whose tier needs one
+    report.critics_queued = _queue_critics(conn, project_id, policy, now)
+
+    # 7. consume critic verdicts collected this tick
+    for att, res, sub_sha, target_id, target_rev in pending_critics:
+        doc = res.doc
+        blocking = res.blocking_findings()
+        verdict = doc["verdict"]
+        if verdict == "PASS" and blocking:
+            verdict = "CHANGES_REQUIRED"
+        crit_ev = doc.get("criterion_evidence") or {}
+        ttask = conn.execute(
+            "SELECT status, criterion_ids, reviews_used FROM tasks"
+            " WHERE task_id=? AND task_revision=?",
+            (target_id, target_rev)).fetchone() if target_id else None
+        if target_id is not None:
+            latest_rev = conn.execute(
+                "SELECT max(task_revision) AS r FROM tasks"
+                " WHERE task_id=? AND project_id=?",
+                (target_id, project_id)).fetchone()["r"]
+            if latest_rev is not None and target_rev != latest_rev:
+                # reviewed revision was superseded mid-review: retire the
+                # critic attempt without failing over onto a doomed subject
+                _finish_critic_attempt(conn, att, now)
+                continue
+        if (ttask is not None and doc.get("adjudicates") is None
+                and ttask["status"] != "verified"):
+            # crash after record_verdict committed (or an external verdict
+            # already moved the subject out of 'verified'): finish the
+            # critic attempt idempotently instead of failing over
+            _finish_critic_attempt(conn, att, now)
+            continue
+        csha = doc.get("candidate_sha") or sub_sha
+        if target_id is not None:
+            latest_sub = conn.execute(
+                "SELECT s.candidate_sha FROM submissions s JOIN attempts a"
+                " ON s.attempt_id=a.attempt_id WHERE a.task_id=?"
+                " AND a.task_revision=? ORDER BY s.created_at DESC LIMIT 1",
+                (target_id, target_rev)).fetchone()
+            if latest_sub is None or (csha and latest_sub["candidate_sha"] != csha):
+                # pending submission moved (or none exists): retire the
+                # stale critic attempt instead of failing over
+                _finish_critic_attempt(conn, att, now)
+                continue
+        already = conn.execute(
+            "SELECT 1 FROM events WHERE kind='verdict.consumed'"
+            " AND attempt_id=?",
+            (att["attempt_id"],)).fetchone()
+        if already is not None:
+            _finish_critic_attempt(conn, att, now)
+            if verdict == "INCONCLUSIVE":
+                report.critics_queued += _queue_critics(
+                    conn, project_id, policy, now)
+            continue
+        cids = json.loads(ttask["criterion_ids"]) if ttask else []
+        if (verdict == "INCONCLUSIVE" and ttask
+                and ttask["reviews_used"] >= 1):
+            # the single review retry is spent: record it as a terminal
+            # verdict so the task recycles instead of wedging 'verified'
+            verdict = "CHANGES_REQUIRED"
+        if verdict == "PASS" and not crit_ev and cids:
+            ev_ids = [r[0] for r in conn.execute(
+                "SELECT result_id FROM check_results WHERE sha=?",
+                (csha,))]
+            crit_ev = {c: ev_ids or ["verified"] for c in cids}
+        crit = str(doc["criteria_revision"])
+        crit_norm = crit.rpartition("-r")[2] if "-r" in crit else crit
+        try:
+            vid = gates.record_verdict(
+                conn, review_job_id=doc["review_job_id"], gate=doc["gate"],
+                project_id=project_id,
+                subject_revision=doc["subject_revision"],
+                criteria_revision=crit_norm, verdict=verdict,
+                criterion_evidence=crit_ev, findings=doc.get("findings"),
+                base_sha=doc.get("base_sha"),
+                candidate_sha=csha,
+                evidence_manifest_digest=doc.get("evidence_manifest_digest"),
+                adjudicates=doc.get("adjudicates"), now=now)
+        except (ScopePilotError, ValueError) as e:
+            record_event(conn, "verdict.failed", "coordinator",
+                         project_id=project_id, attempt_id=att["attempt_id"],
+                         payload=json.dumps(
+                             {"review_job_id": doc.get("review_job_id"),
+                              "error": str(e)}), now=now)
+            bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
+            _fail_attempt(conn, att, bad, "", policy, project_id, now)
+            continue
+        with tx(conn):
+            record_event(conn, "verdict.consumed", "coordinator",
+                         project_id=project_id, attempt_id=att["attempt_id"],
+                         payload=json.dumps({"verdict_id": vid}), now=now)
+        _finish_critic_attempt(conn, att, now)
+        report.verdicts_recorded.append(vid)
+        if verdict == "INCONCLUSIVE":
+            # reviews_used is now 1 and the task is still 'verified':
+            # queue the one allowed review retry so step 9 can dispatch
+            # it on this same tick (step 6 covers a crash between the
+            # two on the next tick)
+            report.critics_queued += _queue_critics(
+                conn, project_id, policy, now)
+
+    # 8. serial staging integration of approved tasks
+    if canon_ok:
+        prow = conn.execute(
+            "SELECT staging_ref FROM projects WHERE project_id=?",
+            (project_id,)).fetchone()
+        staging_ref = prow["staging_ref"] if prow else "refs/heads/staging"
+        for task in conn.execute(
+                "SELECT * FROM tasks WHERE project_id=? AND role='worker'"
+                " AND status='approved' ORDER BY task_id, task_revision",
+                (project_id,)).fetchall():
+            try:
+                merged = promotion.integrate(
+                    conn, canon=canonical_repo, workdirs_dir=workdirs_dir,
+                    project_id=project_id, task_id=task["task_id"],
+                    task_revision=task["task_revision"],
+                    staging_ref=staging_ref, now=now)
+            except ScopePilotError as e:
+                record_event(conn, "integration.failed", "coordinator",
+                             project_id=project_id,
+                             payload=json.dumps(
+                                 {"task_id": task["task_id"],
+                                  "error": str(e)}), now=now)
+                continue
+            report.integrated.append({
+                "task_id": task["task_id"],
+                "task_revision": task["task_revision"],
+                "staging_sha": merged})
+
+    # 9. dispatch pass
+    report.dispatched = scheduler.dispatch_pass(conn, project_id, runners,
+                                                now=now)
+    return report
+
+
+def _emit_alerts(conn, project_id, now):
+    fn = getattr(alerts, "emit_if_changed", None) if alerts else None
+    if fn:
+        fn(conn, project_id, now=now)
+
+
+def run_forever(data_dir, project_id, *, interval_s=2.0, once=False,
+                policy=None, runners=None, clock=None, max_ticks=None,
+                conn=None):
+    """Daemon loop: tick every interval_s until SIGTERM/SIGINT or
+    max_ticks. An exclusive pid lock in data_dir refuses a second daemon;
+    a signal during a tick lets it finish before exiting."""
+    own_conn = False
+    if conn is None and hasattr(data_dir, "execute"):
+        conn, data_dir = data_dir, None
+    if conn is None:
+        conn = connect(data_dir)
+        migrate(conn)
+        own_conn = True
+    if data_dir is None:
+        data_dir = _data_dir(conn)
+    if runners is None:
+        runners = {"fake": FakeRunner(
+                       os.path.join(data_dir, "fake-runner.json")),
+                   "local": LocalRunner(
+                       os.path.join(data_dir, "local-runner.json"))}
+    clock = clock or Clock()
+
+    lock_path = os.path.join(data_dir, "autopilot.pid")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        raise Conflict("autopilot already running") from e
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+
+    stop = {"flag": False}
+
+    def _handler(signum, frame):
+        stop["flag"] = True
+
+    old_handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.signal(sig, _handler)
+    except ValueError:
+        pass                                    # not on the main thread
+
+    reports = []
+    try:
+        while True:
+            reports.append(tick(conn, project_id, runners,
+                                now=clock.now(), policy=policy))
+            _emit_alerts(conn, project_id, clock.now())
+            if (once or stop["flag"]
+                    or (max_ticks and len(reports) >= max_ticks)):
+                break
+            deadline = time.time() + interval_s
+            while not stop["flag"] and time.time() < deadline:
+                time.sleep(min(0.05, deadline - time.time()))
+    finally:
+        for sig, h in old_handlers.items():
+            signal.signal(sig, h)
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
+        os.close(fd)
+        if own_conn:
+            conn.close()
+    return reports
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="scopepilot.autopilot")
+    p.add_argument("--data-dir", default=".scopepilot")
+    p.add_argument("--project", required=True)
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--policy")
+    args = p.parse_args(argv)
+    try:
+        run_forever(args.data_dir, args.project, interval_s=args.interval,
+                    once=args.once,
+                    policy=(policy_mod.load_policy(args.policy)
+                            if args.policy else None))
+    except ScopePilotError as e:
+        print(f"scopepilot-autopilot: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

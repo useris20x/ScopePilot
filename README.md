@@ -6,10 +6,10 @@ ship after it passes independent, versioned gates.
 
 The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
 (which names the system "Goalweave"). Status: **all four spec increments
-implemented at engineering-evidence level — 200 tests, S1/U1–U3/I2–I11,
-plus structured role output (schemas, parser, failure classification,
-pool failover) pending its M3 scheduler wiring, and M4 policy-as-data,
-quota probes and the spend guard.**
+implemented at engineering-evidence level — 234 tests, S1/U1–U3/I2–I11,
+plus M3 autopilot daemon, change-only alerts and full scheduler wiring
+(structured role output, failover, verification, critic pipeline, serial
+staging integration), and M4 policy-as-data, quota probes and the spend guard.**
 
 ## What it does
 
@@ -131,11 +131,12 @@ or ineligible; an *exact* selector never substitutes. It complements
 `accounts.select_account` (which ranks by load and doesn't know what was
 tried): the failover pick is what makes a retry land on a fresh identity.
 
-**Scope (M3).** These APIs are delivered and integration-tested but not
-yet wired into `scheduler.py`/`cli.py` — today no coordinator code calls
-`parse_output`, `classify_failure` or `next_pool_member`. M3 connects
-runner collection → parse/bind → classify → failover-dispatch inside the
-attempt lifecycle.
+**Delivered in M3.** `scopepilot.autopilot` connects the full attempt
+lifecycle: runner collection → `outputs.parse_output` validation →
+`outputs.classify_failure` → `accounts.next_pool_member` failover with
+`tried_accounts` tracking → `scheduler.submit_candidate` → objective
+verification → critic queueing and verdict ingestion → serial staging
+integration.
 
 ## Policy (`policy.toml`), quota probes and spend guard
 
@@ -201,6 +202,141 @@ member; once a cooldown lapses the account is eligible again.
 integration-tested but not yet wired into `scheduler.py`/`cli.py` — no
 coordinator code calls them yet.
 
+## Autopilot daemon (`scopepilot.autopilot`) and change-only alerts
+
+M3 delivers the autonomous coordinator loop, change-only progress monitoring,
+and systemd daemon management.
+
+### The 9-step tick kernel
+
+`autopilot.tick(conn, project_id, runners, *, now, policy=None) -> TickReport`
+executes one deterministic, idempotent coordinator cycle across the project.
+If no runner output is pending and no deadline is due, a second tick changes
+nothing. The 9 ordered steps:
+
+1. **`decisions.apply_due_defaults`** — applies configured deadline defaults
+   to pending decision requests whose timeout has elapsed.
+2. **`scheduler.reconcile` and `promotion.reconcile_promotions`** — crash
+   reconciliation: reattaches running attempts against runner evidence (or
+   quarantines/releases them) and retries interrupted staging promotions or
+   accepted CAS publications.
+3. **Runner output collection and `outputs.parse_output` validation** — inspects
+   and collects finished runner handles; parses role JSON output with
+   `outputs.parse_output(role, text)` and validates schema compliance and
+   subject bindings (`Result.expect`). On invalid output or execution failure:
+   - Classifies failure via `outputs.classify_failure(result, log_text)`:
+     provider quota sets health to `cooldown` (1h cooldown window);
+     auth failure marks account `expired`.
+   - Fails attempt via `scheduler.stop_attempt(conn, att_id, final_state="failed")`.
+   - Tracks `tried_accounts` across all attempts for the current task revision.
+   - Pool failover: selects the next eligible pool member via
+     `accounts.next_pool_member(..., tried_accounts=tried)` and pins it as an
+     exact selector (`{"mode": "exact", "id": next_acc}`) on the task for the
+     next attempt. If the pool is exhausted or selector was exact, sets task status
+     to `waiting`.
+   - Budget guard: infrastructure and provider losses (`counts_against_budget=False`)
+     do **not** increment `repair_count` or burn the task's attempt budget.
+     Unexplained or malformed outputs (`incorrect_result`) increment `repair_count`;
+     when `repair_count >= max_attempts`, the task is marked `deferred`.
+4. **`scheduler.submit_candidate`** — generates submission receipts with candidate
+   SHAs and report digests for valid completed worker reports
+   (`idempotency_key=f"autopilot-{att['attempt_id']}"`).
+5. **`gates.verify_submission`** — runs objective verification against the
+   canonical repository in throwaway worktrees with scrubbed environment for
+   all unverified submissions.
+6. **Critic task queueing per tier** — evaluates verified worker tasks against
+   `policy.critic_pool(policy, tier)`:
+   - If critic pool is `"none"` (allowed for Tier C cosmetic/low-risk tasks),
+     skips critic review and auto-approves the task (`task.status='approved'`).
+   - For Tiers A and B, queues an idempotent critic review task
+     (`critic-<task>-r<rev>-<attempt>`) with a pool selector pointing to the
+     configured critic pool.
+7. **`gates.record_verdict`** — consumes collected critic verdicts, binding
+   evidence to criteria and candidate SHAs. Open P1/P2 blocking findings
+   (`res.blocking_findings()`) strictly enforce that a reported `PASS`
+   downgrades to `CHANGES_REQUIRED`.
+8. **`promotion.integrate`** — serial integration of approved worker tasks into
+   `refs/heads/staging`.
+9. **`scheduler.dispatch_pass`** — atomic dispatch pass: reserves account slot,
+   worker slot, fence, and dispatch intent for eligible tasks within concurrency
+   limits.
+
+`TickReport` tracks outcomes per step (`defaults_applied`, `reconciled`,
+`promotions_reconciled`, `collected`, `submitted`, `verified`, `critics_queued`,
+`verdicts_recorded`, `integrated`, `dispatched`) and provides `.did_work` and
+`.idle` status properties.
+
+### Daemon loop and process lifecycle
+
+`autopilot.run_forever(data_dir, project_id, *, interval_s=2.0, once=False, ...)`
+wraps `tick()` in a persistent daemon:
+
+- **Exclusive PID lock** — opens `<data_dir>/autopilot.pid` with non-blocking
+  `fcntl.flock(LOCK_EX | LOCK_NB)` and writes the running PID. Raises
+  `Conflict` if another daemon instance is already active for the data directory.
+- **Graceful termination** — traps `SIGTERM` and `SIGINT` via a signal handler
+  flag. When a signal is received during a tick, the tick finishes completely
+  before exiting cleanly, removing the PID lock file.
+- **Tick pacing** — runs ticks every `interval_s` (default 2.0s), sleeping in
+  short 50ms slices so shutdown signals respond promptly. If `once=True` is set,
+  exits immediately after a single tick.
+
+### CLI entry point
+
+```sh
+python3 -m scopepilot.autopilot --data-dir D --project P [--once] [--interval S] [--policy PATH]
+```
+
+### Systemd user unit template
+
+The bundled service template at
+[`scopepilot/templates/scopepilot-autopilot.service`](scopepilot/templates/scopepilot-autopilot.service)
+enables background supervision under `systemd --user`:
+
+```ini
+[Unit]
+Description=ScopePilot Autopilot Daemon (%i)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 -m scopepilot.autopilot --data-dir %h/.scopepilot --project %i
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+```
+
+To install and enable supervision for project `notes-b`:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp scopepilot/templates/scopepilot-autopilot.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now scopepilot-autopilot@notes-b.service
+```
+
+### Change-only alerts (`scopepilot.alerts`)
+
+`scopepilot/alerts.py` provides progress notifications without log flooding:
+
+- **`state_snapshot(conn, project_id)`** extracts the canonical status of all tasks,
+  promotions, and milestone verdicts.
+- **`state_digest(conn, project_id)`** computes a deterministic SHA-256 hex digest
+  of the sorted canonical state snapshot.
+- **`emit_if_changed(conn, project_id, ...)`** compares the current digest against
+  the last recorded digest (read from the SQLite event log or in-memory tracker).
+  Only when task or milestone statuses change does it:
+  1. Emit a single-line alert to stdout / stream:
+     ```text
+     scopepilot alert [notes-b] digest=3a8f9c12b704 tasks=t1:delivered,t2:staged milestones=M1:in_progress
+     ```
+  2. Atomically record an `alert.state_changed` event in the coordinator DB.
+  When the state set is unchanged, emission is completely suppressed.
+
 ## Quick start
 
 ```sh
@@ -217,15 +353,22 @@ python3 -m scopepilot --data-dir .scopepilot run start --project notes-b
 python3 -m scopepilot --data-dir .scopepilot run status --project notes-b
 ```
 
-There is no daemon — each CLI invocation is one coordinator action over
-the SQLite data dir. Full walkthrough of every command is in the repo
-history (`git log`) and exercised end-to-end by
-`tests/test_d_release.py`.
+Coordinator actions can be executed manually step-by-step via the CLI
+or driven autonomously by the M3 autopilot daemon:
+
+```sh
+# Run one tick pass or run continuously
+python3 -m scopepilot.autopilot --data-dir .scopepilot --project notes-b --once
+python3 -m scopepilot.autopilot --data-dir .scopepilot --project notes-b --interval 2.0
+```
+
+- Full walkthrough of every command is in the repo history (`git log`)
+and exercised end-to-end by `tests/test_d_release.py` and `tests/test_m3_tick.py`.
 
 ## Tests
 
 ```sh
-python3 -m pytest tests/ -m "not live"   # everything (200 tests)
+python3 -m pytest tests/ -m "not live"   # everything (234 tests)
 python3 -m pytest tests/ -m smoke        # S1 only
 ```
 
@@ -244,9 +387,6 @@ persists on disk so it survives simulated coordinator restarts.
 - Live release evidence (real accounts, second-workstation AO handoff,
   canaries, provider-verified assurance) is pending by design — it needs
   credentials, not more code.
-- Output parse/classify/failover exists (`outputs.py`,
-  `accounts.next_pool_member`) but is not yet called by the scheduler —
-  M3 wires it into the attempt lifecycle.
 - Distributed scheduling, dashboards and transcript sync are out of
   scope per the spec.
 
@@ -265,11 +405,13 @@ scopepilot/
   promotion.py  staging integrate, CAS publish, backup/restore
   milestone.py  milestone gate → publish
   runners.py    Runner protocol, FakeRunner, AcpxRunner stub
-  outputs.py    role-output parse/bind/classify (M3 wires it in)
+  outputs.py    role-output parse/bind/classify
+  autopilot.py  9-step tick kernel, daemon loop, pid lock, CLI
+  alerts.py     change-only state digests + alert emission
   policy.py     policy loading, routing selectors, spend guard
   quota.py      provider quota probes (classify → cooldown/expired)
-  templates/    project skeleton + default policy.toml
+  templates/    project skeleton, policy.toml, scopepilot-autopilot.service
   schemas/      bundled JSON schemas + stdlib validator
   cli.py        `scopepilot` command
-tests/          helpers.py + S/U/I/D test files
+tests/          helpers.py + S/U/I/D + M3 test files
 ```

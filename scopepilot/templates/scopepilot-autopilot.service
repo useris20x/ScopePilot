@@ -1,0 +1,14 @@
+[Unit]
+Description=ScopePilot Autopilot Daemon (%i)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 -m scopepilot.autopilot --data-dir %h/.scopepilot --project %i
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
