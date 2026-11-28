@@ -9,9 +9,10 @@ account's isolated profile with a subscription ``opencode-go/*`` model.
 The per-account HOME probed here is exactly the one ``AcpxRunner.start``
 builds for the same account: ``<data>/profiles/acpx/<account_id>/home``
 (runners.py; cli._all_runners constructs AcpxRunner with
-``<data>/profiles/acpx``). credential_ref is opaque enrolment metadata and
-is never consulted for HOME selection, so a successful probe cannot
-diverge from the HOME the runner will actually use.
+``<data>/profiles/acpx``). credential_ref is verified against the
+convention HOME via ``os.path.samefile``, but is never consulted for HOME
+selection, so a successful probe cannot diverge from the HOME the runner
+will actually use.
 
 Agent/profile usability mirrors acpx 0.23.0 resolution
 (dist/cli.js loadResolvedConfig + input-file resolveInvocationCommand):
@@ -49,7 +50,9 @@ DEFAULT_CANARY_AGENT = "opencode"
 DEFAULT_CANARY_MODEL = "opencode-go/kimi-k3.1-pro"
 
 _ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ")
-_SEMVER = re.compile(r"\d+\.\d+\.\d+[\w.\-]*")
+# Content-safe semver pattern: strictly extracts major.minor.patch numeric version.
+# Suffixes are excluded so child output cannot leak secret tokens into persisted evidence.
+_SEMVER = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 
 # acpx 0.23.0 built-in agent argv (agent-registry AGENT_ARGV_REGISTRY).
 # With no config.agents override the pinned agent resolves to this argv
@@ -57,6 +60,15 @@ _SEMVER = re.compile(r"\d+\.\d+\.\d+[\w.\-]*")
 _BUILTIN_AGENT_ARGV = {
     "opencode": ["npx", "-y", "--package=opencode-ai", "--",
                  "opencode", "acp"],
+    "codex": ["npx", "-y", "--package=@agentclientprotocol/codex-acp", "--",
+              "codex-acp"],
+    "claude": ["npx", "-y", "--package=@agentclientprotocol/claude-agent-acp", "--",
+               "claude-agent-acp"],
+}
+# Built-in agents with packageExecFallback: true in acpx 0.23.0 BUILT_IN_AGENT_PACKAGES
+_BUILTIN_PACKAGE_EXEC_AGENTS = {
+    "codex": "@agentclientprotocol/codex-acp",
+    "claude": "@agentclientprotocol/claude-agent-acp",
 }
 
 # acpx config validation bounds (toTimerMilliseconds: the millisecond
@@ -154,7 +166,7 @@ def _probe_version(bin_path, flag, env, timeout_s):
     m = _SEMVER.search(r["stdout"]) or _SEMVER.search(r["stderr"])
     if not m:
         return None, "unparseable-version", r["stderr_digest"]
-    return m.group(0), None, r["stderr_digest"]
+    return m.group(1), None, r["stderr_digest"]
 
 
 def _combos(conn):
@@ -162,7 +174,7 @@ def _combos(conn):
     grant tuples that advertise them."""
     rows = conn.execute(
         "SELECT a.account_id, a.alias, a.provider, a.harness, a.lifecycle,"
-        " a.health, a.enabled, a.assurance, a.launcher,"
+        " a.health, a.enabled, a.assurance, a.launcher, a.credential_ref,"
         " g.backend, g.project_id, g.role"
         " FROM accounts a JOIN account_grants g ON g.account_id=a.account_id"
         " WHERE g.backend IN ('acpx','local')"
@@ -260,7 +272,7 @@ def _mcp_error(servers):
         if not isinstance(s.get("name"), str) or not s["name"].strip():
             return f"mcpServers[{i}]-name-empty"
         stype = s.get("type", "stdio")
-        if stype not in _ACPX_MCP_TYPES:
+        if not isinstance(stype, str) or stype not in _ACPX_MCP_TYPES:
             return f"mcpServers[{i}]-type-invalid"
         if stype in ("http", "sse"):
             if not isinstance(s.get("url"), str) or not s["url"].strip():
@@ -287,13 +299,13 @@ def _config_error(data):
     if v is not None and (not isinstance(v, str) or not v.strip()):
         return "defaultAgent-invalid"
     v = data.get("defaultPermissions")
-    if v is not None and v not in _ACPX_PERMISSION_MODES:
+    if v is not None and (not isinstance(v, str) or v not in _ACPX_PERMISSION_MODES):
         return "defaultPermissions-invalid"
     v = data.get("nonInteractivePermissions")
-    if v is not None and v not in _ACPX_NONINTERACTIVE:
+    if v is not None and (not isinstance(v, str) or v not in _ACPX_NONINTERACTIVE):
         return "nonInteractivePermissions-invalid"
     v = data.get("authPolicy")
-    if v is not None and v not in _ACPX_AUTH_POLICIES:
+    if v is not None and (not isinstance(v, str) or v not in _ACPX_AUTH_POLICIES):
         return "authPolicy-invalid"
     v = data.get("ttl")
     if v is not None and (not _is_number(v)
@@ -308,7 +320,7 @@ def _config_error(data):
                           or v <= 0):
         return "queueMaxDepth-invalid"
     v = data.get("format")
-    if v is not None and v not in _ACPX_FORMATS:
+    if v is not None and (not isinstance(v, str) or v not in _ACPX_FORMATS):
         return "format-invalid"
     agents = data.get("agents")
     if agents is not None:
@@ -353,18 +365,77 @@ def _resolve_executable(argv, search_path):
     return found
 
 
+def _resolve_builtin_agent(agent_name, search_path):
+    """Mirror acpx 0.23.0 agent launch resolution:
+    - For packageExecFallback agents (_BUILTIN_PACKAGE_EXEC_AGENTS: codex, claude),
+      checks resolveBuiltInAgentLaunch (installed package in node_modules or node
+      with adjacent npm-cli.js), falling back to npx.
+    - For all other built-in agents (including opencode), resolveBuiltInAgentLaunch
+      returns undefined, so acpx strictly spawns argv[0] (npx). Never falls back to
+      standalone binary or npm.
+    -> (executable_name, resolved_path_or_None)
+    """
+    wanted = agent_name.strip().lower()
+    if wanted in _BUILTIN_PACKAGE_EXEC_AGENTS:
+        node = shutil.which("node", path=search_path)
+        if node:
+            node_dir = os.path.dirname(node)
+            pkg_name = _BUILTIN_PACKAGE_EXEC_AGENTS[wanted]
+            pkg_dir = os.path.normpath(
+                os.path.join(node_dir, "..", "lib", "node_modules", pkg_name))
+            npm_cli = os.path.normpath(
+                os.path.join(node_dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"))
+            alt_npm_cli = os.path.normpath(
+                os.path.join(node_dir, "node_modules", "npm", "bin", "npm-cli.js"))
+            if os.path.isdir(pkg_dir) or os.path.isfile(npm_cli) or os.path.isfile(alt_npm_cli):
+                return "node", node
+        npx = shutil.which("npx", path=search_path)
+        if npx:
+            return "npx", npx
+        argv = _BUILTIN_AGENT_ARGV.get(wanted, ["npx"])
+        exe_name = os.path.basename(argv[0])
+        return exe_name, shutil.which(exe_name, path=search_path)
+
+    argv = _BUILTIN_AGENT_ARGV.get(wanted, [wanted])
+    exe_name = os.path.basename(argv[0])
+    return exe_name, _resolve_executable(argv, search_path)
+
+
 def _profile_info(profile_dir, agent=DEFAULT_CANARY_AGENT,
-                  search_path=None):
+                  search_path=None, credential_ref=None):
     """Non-credentialed profile check mirroring acpx 0.23.0 resolution:
     a present config must satisfy every parsed field; the pinned agent
     resolves from config.agents when overridden, else from the built-in
     registry; the resolved executable must exist on the probe PATH.
+    Credential ref, when enrolled, must bind to the convention HOME.
     Auth contents are never read."""
     if search_path is None:
         search_path = os.environ.get("PATH", "")
     info = {"present": bool(profile_dir and os.path.isdir(profile_dir)),
             "usable": False, "config": "absent", "agents": [],
             "auth_configured": False}
+
+    if credential_ref:
+        cref_path = os.path.abspath(credential_ref)
+        if not os.path.exists(cref_path):
+            info["credential_binding"] = "absent"
+            info["binding_error"] = "credential-ref-not-found"
+            return info
+        if not (profile_dir and (os.path.exists(profile_dir) or os.path.islink(profile_dir))):
+            info["credential_binding"] = "absent"
+            info["binding_error"] = "home-not-found"
+            return info
+        try:
+            if not os.path.samefile(profile_dir, cref_path):
+                info["credential_binding"] = "mismatched"
+                info["binding_error"] = "credential-binding-mismatch"
+                return info
+        except OSError:
+            info["credential_binding"] = "mismatched"
+            info["binding_error"] = "credential-binding-mismatch"
+            return info
+        info["credential_binding"] = "ok"
+
     data = {}
     if info["present"]:
         cfg = os.path.join(profile_dir, ".acpx", "config.json")
@@ -377,7 +448,10 @@ def _profile_info(profile_dir, agent=DEFAULT_CANARY_AGENT,
             if not isinstance(data, dict):
                 info["config"] = "invalid"
                 return info
-            err = _config_error(data)
+            try:
+                err = _config_error(data)
+            except Exception:
+                err = "config-invalid"
             if err:
                 info["config"] = "invalid"
                 info["config_error"] = err
@@ -397,15 +471,20 @@ def _profile_info(profile_dir, agent=DEFAULT_CANARY_AGENT,
         if err:
             info["agent_error"] = err
             return info
+        info["agent_executable"] = os.path.basename(argv[0])
+        resolved = _resolve_executable(argv, search_path)
+        info["executable_found"] = bool(resolved)
+        if not resolved:
+            info["agent_error"] = "agent-executable-not-found"
+            return info
     else:
         info["agent_source"] = "builtin"
-        argv = list(_BUILTIN_AGENT_ARGV.get(wanted, [wanted]))
-    info["agent_executable"] = os.path.basename(argv[0])
-    resolved = _resolve_executable(argv, search_path)
-    info["executable_found"] = bool(resolved)
-    if not resolved:
-        info["agent_error"] = "agent-executable-not-found"
-        return info
+        prog, resolved = _resolve_builtin_agent(wanted, search_path)
+        info["agent_executable"] = prog
+        info["executable_found"] = bool(resolved)
+        if not resolved:
+            info["agent_error"] = "agent-executable-not-found"
+            return info
     info["usable"] = True
     return info
 
@@ -445,10 +524,16 @@ def _parse_acp_stream(stdout):
     carries a string ``stopReason`` (mirroring acpx's
     parsePromptStopReason); any message with an ``error`` member — from
     the agent or from acpx's own error formatter — is failure evidence.
+    Correlated stops bind terminal responses to the prompt session that
+    received the assistant response.
     """
     parts = []
-    stops = []
     errors = 0
+    prompt_sessions = {}
+    session_chunks = {}
+    session_stops = {}
+    standalone_stops = []
+
     for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -459,23 +544,65 @@ def _parse_acp_stream(stdout):
             continue
         if not isinstance(msg, dict):
             continue
+        is_jsonrpc = (msg.get("jsonrpc") == "2.0")
         if msg.get("error") is not None:
             errors += 1
         result = msg.get("result")
-        if ("id" in msg and isinstance(result, dict)
-                and isinstance(result.get("stopReason"), str)):
-            stops.append(result["stopReason"])
-        if msg.get("method") != "session/update":
+        if is_jsonrpc and "id" in msg and isinstance(result, dict) \
+                and isinstance(result.get("stopReason"), str):
+            stop = result["stopReason"]
+            sid = result.get("sessionId") or prompt_sessions.get(msg["id"])
+            if sid:
+                session_stops.setdefault(sid, []).append(stop)
+            else:
+                standalone_stops.append((msg["id"], stop))
+
+        if not is_jsonrpc:
             continue
-        params = msg.get("params")
-        update = params.get("update") if isinstance(params, dict) else None
-        if not isinstance(update, dict) \
-                or update.get("sessionUpdate") != "agent_message_chunk":
-            continue
-        content = update.get("content")
-        if (isinstance(content, dict) and content.get("type") == "text"
-                and isinstance(content.get("text"), str)):
-            parts.append(content["text"])
+
+        method = msg.get("method")
+        if method == "session/prompt":
+            req_id = msg.get("id")
+            params = msg.get("params")
+            sid = params.get("sessionId") if isinstance(params, dict) else None
+            if req_id is not None:
+                prompt_sessions[req_id] = sid
+        elif method == "session/update":
+            params = msg.get("params")
+            sid = params.get("sessionId") if isinstance(params, dict) else None
+            update = params.get("update") if isinstance(params, dict) else None
+            if not isinstance(update, dict) \
+                    or update.get("sessionUpdate") != "agent_message_chunk":
+                continue
+            content = update.get("content")
+            if (isinstance(content, dict) and content.get("type") == "text"
+                    and isinstance(content.get("text"), str)):
+                text = content["text"]
+                parts.append(text)
+                if sid:
+                    session_chunks.setdefault(sid, []).append(text)
+                    for pid, psid in list(prompt_sessions.items()):
+                        if psid is None:
+                            prompt_sessions[pid] = sid
+
+    for pid, stop in standalone_stops:
+        sid = prompt_sessions.get(pid)
+        if sid:
+            session_stops.setdefault(sid, []).append(stop)
+        elif pid in prompt_sessions:
+            session_stops.setdefault(f"_req_{pid}", []).append(stop)
+
+    stops = []
+    if session_chunks:
+        for sid in session_chunks:
+            stops.extend(session_stops.get(sid, []))
+    elif prompt_sessions:
+        for pid, sid in prompt_sessions.items():
+            if sid and sid in session_stops:
+                stops.extend(session_stops[sid])
+            elif f"_req_{pid}" in session_stops:
+                stops.extend(session_stops[f"_req_{pid}"])
+
     return {"assistant": "".join(parts), "stop_reasons": stops,
             "rpc_errors": errors}
 
@@ -484,8 +611,9 @@ def _canary(*, home, acpx_bin, agent, model, timeout_s):
     """Authenticated canary: one harmless prompt through the pinned acpx
     agent against the same per-account HOME AcpxRunner uses. Success
     requires a parsed assistant response carrying the synthetic token
-    AND a successful terminal result (stopReason end_turn) with no
-    JSON-RPC error or non-success terminal result and exit code zero.
+    AND a successful terminal result (stopReason end_turn) correlated
+    with the prompt session, with no JSON-RPC error or non-success
+    terminal result and exit code zero.
     Returns (canary_result, diagnostics)."""
     if not acpx_bin:
         return "failed", {"detail": "acpx binary not found"}
@@ -507,8 +635,8 @@ def _canary(*, home, acpx_bin, agent, model, timeout_s):
     seen = token in stream["assistant"]
     terminal_ok = bool(stream["stop_reasons"]) and all(
         s == _SUCCESS_STOP for s in stream["stop_reasons"])
-    diag = {"exit_code": r["rc"], "assistant_response": bool(
-                stream["assistant"]),
+    diag = {"exit_code": r["rc"],
+            "assistant_response": bool(stream["assistant"]),
             "token_seen": seen,
             "terminal_stops": [s if s in _KNOWN_STOPS else "<other>"
                                for s in stream["stop_reasons"]],
@@ -568,48 +696,54 @@ def run_readiness(conn, data_dir, *, canary=False,
                 rec["diagnostics"]["ao_version_error"] = ao_err
                 if ao_sdig:
                     rec["diagnostics"]["ao_stderr"] = ao_sdig
-            if backend == "acpx":
-                home = _account_home(row["account_id"], data_dir)
-                pinfo = _profile_info(home, agent=canary_agent,
-                                      search_path=probe_path)
-                rec["diagnostics"]["profile"] = pinfo
-                version, err, sdig = _probe_version(
-                    acpx_bin, "--version",
-                    _probe_env(home=home), timeout_s)
-                rec["adapter_version"] = version
-                if err:
-                    rec["diagnostics"]["acpx_version_error"] = err
-                    if sdig:
-                        rec["diagnostics"]["acpx_stderr"] = sdig
-                rec["backend_ready"] = bool(
-                    version == PINNED_ACPX_VERSION and pinfo["usable"])
-                if canary:
-                    # The real canary may only run the pinned adapter
-                    # against a usable resolved agent; anything else is
-                    # recorded failed, never silently ok.
-                    if version != PINNED_ACPX_VERSION:
-                        result, detail = "failed", {
-                            "refused": "adapter-version-mismatch",
-                            "adapter_version": version}
-                    elif not pinfo["usable"]:
-                        result, detail = "failed", {
-                            "refused": "profile-not-usable"}
-                    else:
-                        # AcpxRunner creates this HOME on start; mirror
-                        # that so the canary sees the same directory the
-                        # first real attempt would.
-                        os.makedirs(home, mode=0o700, exist_ok=True)
-                        os.chmod(home, 0o700)
-                        result, detail = _canary(
-                            home=home, acpx_bin=acpx_bin,
-                            agent=canary_agent, model=canary_model,
-                            timeout_s=canary_timeout_s)
-                    rec["canary_result"] = result
-                    rec["diagnostics"]["canary"] = detail
-            else:
-                st = _local_status(row["launcher"])
-                rec["diagnostics"]["launcher"] = st
-                rec["backend_ready"] = st["ready"]
+            try:
+                if backend == "acpx":
+                    home = _account_home(row["account_id"], data_dir)
+                    cref = row["credential_ref"]
+                    pinfo = _profile_info(home, agent=canary_agent,
+                                          search_path=probe_path,
+                                          credential_ref=cref)
+                    rec["diagnostics"]["profile"] = pinfo
+                    version, err, sdig = _probe_version(
+                        acpx_bin, "--version",
+                        _probe_env(home=home), timeout_s)
+                    rec["adapter_version"] = version
+                    if err:
+                        rec["diagnostics"]["acpx_version_error"] = err
+                        if sdig:
+                            rec["diagnostics"]["acpx_stderr"] = sdig
+                    rec["backend_ready"] = bool(
+                        version == PINNED_ACPX_VERSION and pinfo["usable"])
+                    if canary:
+                        # The real canary may only run the pinned adapter
+                        # against a usable resolved agent; anything else is
+                        # recorded failed, never silently ok.
+                        if version != PINNED_ACPX_VERSION:
+                            result, detail = "failed", {
+                                "refused": "adapter-version-mismatch",
+                                "adapter_version": version}
+                        elif not pinfo["usable"]:
+                            result, detail = "failed", {
+                                "refused": "profile-not-usable"}
+                        else:
+                            # AcpxRunner creates this HOME on start; mirror
+                            # that so the canary sees the same directory the
+                            # first real attempt would.
+                            os.makedirs(home, mode=0o700, exist_ok=True)
+                            os.chmod(home, 0o700)
+                            result, detail = _canary(
+                                home=home, acpx_bin=acpx_bin,
+                                agent=canary_agent, model=canary_model,
+                                timeout_s=canary_timeout_s)
+                        rec["canary_result"] = result
+                        rec["diagnostics"]["canary"] = detail
+                else:
+                    st = _local_status(row["launcher"])
+                    rec["diagnostics"]["launcher"] = st
+                    rec["backend_ready"] = st["ready"]
+            except Exception as e:
+                rec["backend_ready"] = False
+                rec["diagnostics"]["probe_error"] = _sanitize(str(e))
             records.append(rec)
     with tx(conn):
         for rec in records:

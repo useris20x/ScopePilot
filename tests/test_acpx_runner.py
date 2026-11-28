@@ -1,12 +1,17 @@
-"""AC-1/AC-2/AC-5: AcpxRunner against an executable fake `acpx` harness.
+"""AC-1/AC-2/AC-4/AC-5: AcpxRunner against an executable fake `acpx`
+harness inside the real D-12 bubblewrap sandbox.
 
 The fake emulates the installed acpx 0.23.0 CLI surface the runner uses:
 `--version`, global options before the agent, and `opencode` subcommands
-prompt/-s/-f/cancel/status. It records argv/env/cwd/HOME/session into a
-capture dir so tests can assert isolation without a live provider.
+prompt/-s/-f/cancel/status. It records argv/env/cwd/HOME/uid/session and
+PROBE= path-visibility results into a capture dir — remapped by the
+runner to <inbox>/.acpx-capture inside the sandbox and synced back to
+this test dir — so tests can assert sandbox isolation without a live
+provider.
 """
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -15,10 +20,11 @@ import time
 import pytest
 
 from scopepilot.runners import (ACPX_VERSION, AcpxRunner,
-                                _classify_events, _pid_alive)
+                                _classify_events, _pid_alive,
+                                _sanitize_event_line)
 
-# names the fake harness may receive; extra_env refuses anything not
-# explicitly allowlisted (F2)
+# names the fake harness may receive; they are in ScopePilot's fixed
+# TRUSTED_ENV — anything else extra_env/env_allowlist offers is refused
 FAKE_ENV = ("ACPX_FAKE_CAPTURE", "ACPX_FAKE_SLEEP", "ACPX_FAKE_DELAY")
 
 
@@ -26,7 +32,9 @@ FAKE_ACPX = """#!/bin/sh
 # Fake acpx harness for scopepilot tests. Version baked in at write time.
 cap="${ACPX_FAKE_CAPTURE:-/tmp/acpx-fake-capture}"
 mkdir -p "$cap" 2>/dev/null
-me="$cap/$$"
+# capture files are named by uuid, not pid: inside --unshare-pid every
+# sandboxed invocation is pid 1 and would overwrite the others
+me="$cap/$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo $$)"
 if [ "${1:-}" = "--version" ]; then
     printf '%s\\n' "__VERSION__"
     exit 0
@@ -74,6 +82,7 @@ done
     printf 'cwd_opt=%s\\n' "$cwd"
     printf 'pwd=%s\\n' "$(pwd)"
     printf 'home=%s\\n' "$HOME"
+    printf 'uid=%s\\n' "$(id -u 2>/dev/null)"
     printf 'session=%s\\n' "$session"
     printf 'pfile=%s\\n' "$pfile"
 } > "$me.$cmd.meta"
@@ -82,10 +91,31 @@ case "$cmd" in
     prompt|exec)
         prompt="$(cat "$pfile" 2>/dev/null)$rest"
         printf '%s\\n' "$prompt" > "$me.prompt.txt"
+        # PROBE=<path> tokens: record whether each path is visible
+        # from inside this process (the sandbox rootfs, if any)
+        for tok in $prompt; do
+            case "$tok" in
+                PROBE=*)
+                    p="${tok#PROBE=}"
+                    if [ -e "$p" ]; then r="exists"; else r="missing"; fi
+                    printf '%s=%s\\n' "$p" "$r" >> "$me.$cmd.probe" ;;
+            esac
+        done
         case "$prompt" in
             *SCENARIO=sleep*)
                 sleep "${ACPX_FAKE_SLEEP:-30}"
                 printf '%s\\n' '{"result":{"stopReason":"end_turn"}}' ;;
+            *SCENARIO=secrets_sleep*)
+                printf '%s\\n' '{"error":{"message":"authentication failed: credential is CANARYSECRETVALUE","detail":"token sk-RUNNINGSECRET123456"}}'
+                printf '%s\\n' 'stderr auth failed: sk-RUNNINGSECRET123456 PUREALPHASECRETTOKEN' >&2
+                sleep "${ACPX_FAKE_SLEEP:-30}" ;;
+            *SCENARIO=alpha_secret*)
+                printf '%s\\n' '{"error":{"message":"authentication failed: credential is CANARYSECRETVALUE"}}'
+                printf '%s\\n' 'stderr auth failed: bearer CANARYSECRETVALUE' >&2
+                exit 1 ;;
+            *SCENARIO=key_secret*)
+                printf '%s\\n' '{"CANARYSECRETKEY":"x","params":{"sk-LEAKEDKEY123456":1},"error":{"code":"authentication failed: unauthorized"}}'
+                exit 1 ;;
             *SCENARIO=decision*)
                 printf '%s\\n' '{"method":"session/request_permission","params":{"id":"perm-1"}}' ;;
             *SCENARIO=rate*)
@@ -109,6 +139,10 @@ case "$cmd" in
             *SCENARIO=unlabelled_secret*)
                 printf '%s\\n' '{"error":{"message":"authentication failed: credential is CANARYVALUE123"}}'
                 printf '%s\\n' 'provider dump: secret material CANARYRAWTOKEN456xyz end' >&2
+                exit 1 ;;
+            *SCENARIO=delayed_fail*)
+                sleep "${ACPX_FAKE_DELAY:-2}"
+                printf '%s\\n' '{"result":{"stopReason":"end_turn"}}'
                 exit 1 ;;
             *SCENARIO=delayed*)
                 sleep "${ACPX_FAKE_DELAY:-2}"
@@ -135,6 +169,32 @@ exit 0
 """
 
 
+_BWRAP_CHECKED = None
+
+
+def require_sandbox():
+    """Skip integration tests where rootless bwrap cannot run."""
+    global _BWRAP_CHECKED
+    if _BWRAP_CHECKED is None:
+        bwrap = shutil.which("bwrap")
+        ok = False
+        if bwrap:
+            r = subprocess.run(
+                [bwrap, "--unshare-user", "--uid", "1500",
+                 "--ro-bind", "/", "/", "/bin/true"],
+                capture_output=True, text=True)
+            ok = r.returncode == 0
+        _BWRAP_CHECKED = ok
+    if not _BWRAP_CHECKED:
+        pytest.skip("rootless bubblewrap unavailable")
+
+
+@pytest.fixture(autouse=True)
+def _needs_sandbox(request):
+    if request.node.get_closest_marker("integration"):
+        require_sandbox()
+
+
 def write_fake_acpx(path, version="0.23.0"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(FAKE_ACPX.replace("__VERSION__", version))
@@ -156,9 +216,11 @@ def capture(tmp_path):
 
 def make_runner(tmp_path, fake, capture_dir, **kw):
     kw.setdefault("env_allowlist", FAKE_ENV)
+    extra = {"ACPX_FAKE_CAPTURE": str(capture_dir)}
+    extra.update(kw.pop("extra_env", {}))
     return AcpxRunner(
         str(tmp_path / "profiles"), acpx_path=fake,
-        extra_env={"ACPX_FAKE_CAPTURE": str(capture_dir)}, **kw)
+        extra_env=extra, **kw)
 
 
 def make_packet(tmp_path, account="acct-a", attempt="att-1",
@@ -220,13 +282,17 @@ def test_ac1_start_argv_session_and_completion(tmp_path, fake_acpx, capture):
     [meta_path] = capture.glob("*.prompt.meta")
     meta = dict(kv.split("=", 1)
                 for kv in meta_path.read_text().strip().splitlines())
+    # non-git workdir -> inbox defaults under the attempt dir
+    attempt_dir = os.path.join(str(tmp_path / "profiles"), "acct-a",
+                               "attempts", "att-1")
+    inbox = os.path.join(attempt_dir, "inbox")
     assert meta["agent"] == "opencode"            # pinned agent
     assert meta["session"] == "sp-acct-a-att-1"   # attempt-specific name
     assert meta["cwd_opt"] == os.path.realpath(packet["cwd"])
     assert meta["pwd"] == os.path.realpath(packet["cwd"])
-    assert meta["home"] == os.path.join(
-        str(tmp_path / "profiles"), "acct-a", "home")
-    assert meta["pfile"].endswith("prompt.txt")
+    assert meta["uid"] == "1500"                  # D-12 sandbox uid
+    assert meta["home"] == os.path.join(inbox, "home")
+    assert meta["pfile"] == os.path.join(inbox, "attempt", "prompt.txt")
 
     # exact ordered argv (arguments after the binary): global options
     # precede the pinned agent
@@ -234,8 +300,7 @@ def test_ac1_start_argv_session_and_completion(tmp_path, fake_acpx, capture):
         "--format", "json", "--cwd",
         os.path.realpath(packet["cwd"]), "--model", "fake-model-1",
         "opencode", "prompt", "-s", "sp-acct-a-att-1", "-f",
-        os.path.join(str(tmp_path / "profiles"), "acct-a", "attempts",
-                     "att-1", "prompt.txt")]
+        os.path.join(inbox, "attempt", "prompt.txt")]
 
     env_text = b""
     for p in capture.glob("*.prompt.env"):
@@ -254,18 +319,30 @@ def test_ac1_start_argv_session_and_completion(tmp_path, fake_acpx, capture):
 
 @pytest.mark.integration
 def test_ac1_inspect_send_answer_collect_flow(tmp_path, fake_acpx, capture):
+    profile_dir = str(tmp_path / "profiles")
     runner = make_runner(tmp_path, fake_acpx, capture)
     packet = make_packet(tmp_path)
     handle = runner.start(packet)
     assert runner.inspect(handle)["session"] == "sp-acct-a-att-1"
     wait_status(runner, handle)
 
-    runner.send_answer(handle, "decision: proceed SCENARIO=done")
+    # the answer's PROBE proves the follow-up prompt also ran inside
+    # the sandbox: the account's coordinator-side profile home is
+    # invisible to it (ancestors of the bound inbox exist as empty
+    # scaffolds; sibling leaves do not)
+    profile_home = os.path.join(profile_dir, "acct-a", "home")
+    runner.send_answer(handle, "decision: proceed SCENARIO=done "
+                             f"PROBE={profile_home}")
     pmetas = metas(capture, "prompt")
     assert len(pmetas) == 2                       # start + answer prompts
     assert all(m["session"] == "sp-acct-a-att-1" for m in pmetas)
+    assert all(m["uid"] == "1500" for m in pmetas)
     prompts = list(capture.glob("*.prompt.txt"))
     assert any("decision: proceed" in p.read_text() for p in prompts)
+    [probe_file] = capture.glob("*.prompt.probe")
+    assert dict(l.rsplit("=", 1)
+                for l in probe_file.read_text().splitlines()
+                )[profile_home] == "missing"
 
     assert runner.collect(handle)["outcome"] == "completed"
 
@@ -303,10 +380,16 @@ def test_ac2_pinned_version_is_literal():
 def test_ac2_version_mismatch_refused(tmp_path, capture):
     bad = write_fake_acpx(tmp_path / "badbin" / "acpx", version="9.9.9")
     runner = make_runner(tmp_path, bad, capture)
+    runner._save({"handles": {}})      # handles.json already on disk
     with pytest.raises(RuntimeError, match="version mismatch"):
         runner.start(make_packet(tmp_path))
-    # refused before launch: no attempt files, no recorded handle
-    assert runner.probe("att-1") in ("never", "unknown")
+    # refused before launch: the attempt dir created during start()
+    # must be removed (M1C-F1) — with handles.json on disk a leftover
+    # dir would probe 'unknown' (quarantine) instead of 'never'
+    attempt_dir = os.path.join(str(tmp_path / "profiles"), "acct-a",
+                               "attempts", "att-1")
+    assert not os.path.exists(attempt_dir)
+    assert runner.probe("att-1") == "never"
 
 
 @pytest.mark.unit
@@ -677,17 +760,20 @@ def test_ac2_extra_env_rejects_unapproved_names(tmp_path, fake_acpx,
 
 
 @pytest.mark.unit
-def test_ac2_extra_env_needs_explicit_allowlist(tmp_path, fake_acpx):
-    """AC-2/F2: the allowlist is per-name; a name not granted is refused,
-    and reserved/secret-looking names can never be granted."""
+def test_ac2_env_allowlist_is_fixed_scopepilot_owned(tmp_path, fake_acpx):
+    """AC-2/F2: the ONLY allowlist is ScopePilot's fixed TRUSTED_ENV —
+    env_allowlist can no longer authorize anything. An arbitrary name
+    is refused even when 'granted' through env_allowlist, and a bare
+    env_allowlist entry outside the fixed set is refused by itself."""
     r = AcpxRunner(str(tmp_path / "p"), acpx_path=fake_acpx,
-                   extra_env={"MY_SAFE_VAR": "v"})
-    with pytest.raises(RuntimeError, match="refusing"):
-        r._env("/tmp/x")
+                   extra_env={"ACPX_FAKE_CAPTURE": "v"})
+    # a TRUSTED_ENV name needs no env_allowlist entry at all
+    assert r._env("/tmp/x")["ACPX_FAKE_CAPTURE"] == "v"
     r = AcpxRunner(str(tmp_path / "p"), acpx_path=fake_acpx,
                    extra_env={"MY_SAFE_VAR": "v"},
                    env_allowlist=("MY_SAFE_VAR",))
-    assert r._env("/tmp/x")["MY_SAFE_VAR"] == "v"
+    with pytest.raises(RuntimeError, match="refusing"):
+        r._env("/tmp/x")
     r = AcpxRunner(str(tmp_path / "p"), acpx_path=fake_acpx,
                    extra_env={"HOME": "/evil"},
                    env_allowlist=("HOME",))
@@ -698,6 +784,28 @@ def test_ac2_extra_env_needs_explicit_allowlist(tmp_path, fake_acpx):
                    env_allowlist=("MY_TOKEN",))
     with pytest.raises(RuntimeError, match="refusing"):
         r._env("/tmp/x")
+    r = AcpxRunner(str(tmp_path / "p"), acpx_path=fake_acpx,
+                   env_allowlist=("NODE_OPTIONS",))
+    with pytest.raises(RuntimeError, match="refusing"):
+        r._env("/tmp/x")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", [
+    # the critic's F2 counterexample: a caller passing a dangerous or
+    # unapproved name in BOTH extra_env and env_allowlist previously
+    # self-authorized it — every one must now be refused
+    "NODE_OPTIONS", "HTTPS_PROXY", "SSL_CERT_FILE", "LD_PRELOAD",
+    "HOME", "PATH", "OPENAI_API_KEY",
+])
+def test_ac2_extra_env_explicit_grant_still_refused(tmp_path, fake_acpx,
+                                                    capture, name):
+    runner = AcpxRunner(
+        str(tmp_path / "profiles"), acpx_path=fake_acpx,
+        extra_env={"ACPX_FAKE_CAPTURE": str(capture), name: "injected"},
+        env_allowlist=(name,))
+    with pytest.raises(RuntimeError, match="refusing"):
+        runner.start(make_packet(tmp_path))
 
 
 # -- AC-2/F6: arbitrary provider secrets never reach logs or detail ------
@@ -742,7 +850,7 @@ os._exit(0)   # hard exit mid-attempt — simulates coordinator death
 @pytest.mark.integration
 def test_ac1_output_survives_coordinator_death(tmp_path, fake_acpx,
                                                capture):
-    """AC-1/A3/F9: the child writes straight to its private files, so a
+    """AC-1/A3/F9: the detached supervisor owns the child's pipes, so a
     coordinator process that exits mid-attempt cannot take the child's
     output stream with it; a reconstructed runner recovers the result."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -765,4 +873,261 @@ def test_ac1_output_survives_coordinator_death(tmp_path, fake_acpx,
     wait_status(r2, handle, timeout=20)
     out = r2.collect(handle)
     assert out["status"] == "exited"
+    assert out["exit_code"] == 0
     assert out["outcome"] == "completed"
+
+
+@pytest.mark.integration
+def test_ac1_nonzero_exit_after_coordinator_death_vetoes_completed(
+        tmp_path, fake_acpx, capture):
+    """AC-1/F1: a completion marker followed by a nonzero exit must
+    classify 'unknown' — the supervisor durably writes the child's exit
+    code so a reconstructed runner does not lose it (pre-F1 rc stayed
+    None and the same stream was reported 'completed')."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    profile = tmp_path / "profiles"
+    packet = make_packet(tmp_path, prompt="work SCENARIO=delayed_fail")
+    proc = subprocess.run(
+        [sys.executable, "-c", COORD_LAUNCH, str(profile), fake_acpx,
+         str(capture), repo, json.dumps(packet)],
+        capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    handle = proc.stdout.strip().splitlines()[-1]
+    assert handle == "acpx-att-1"
+
+    r2 = AcpxRunner(
+        str(profile), acpx_path=fake_acpx,
+        extra_env={"ACPX_FAKE_CAPTURE": str(capture)},
+        env_allowlist=FAKE_ENV)
+    wait_status(r2, handle, timeout=20)
+    out = r2.collect(handle)
+    assert out["status"] == "exited"
+    assert out["exit_code"] == 1          # recovered from exit_code file
+    assert out["outcome"] == "unknown"    # nonzero exit vetoes 'completed'
+
+
+# -- AC-4/D-12: the launch really runs inside the bubblewrap sandbox -----
+
+@pytest.mark.integration
+def test_ac4_launch_wrapped_in_sandbox(tmp_path, fake_acpx, capture):
+    """AC-4/D-12: start() wraps the acpx launch in sandbox_argv — the
+    child runs as uid 1500 with HOME=<inbox>/home, the bound worktree
+    is its cwd, and the coordinator's profile dir is invisible inside.
+    Without the wrap this goes red: the fake would see uid!=1500, the
+    old profile HOME, and every probed path."""
+    profile_dir = str(tmp_path / "profiles")
+    inbox_dir = str(tmp_path / "ib-att-1")
+    worktree = tmp_path / "ws-acct-a-att-1"
+    runner = make_runner(tmp_path, fake_acpx, capture)
+    packet = make_packet(
+        tmp_path, inbox=inbox_dir,
+        prompt=("x SCENARIO=sleep "
+                f"PROBE={profile_dir} "
+                f"PROBE={os.path.join(profile_dir, 'acct-a', 'home')} "
+                f"PROBE={worktree} "
+                f"PROBE={inbox_dir}/home"))
+    handle = runner.start(packet)
+    try:
+        state = runner._load()["handles"][handle]
+        assert state["inbox"] == os.path.realpath(inbox_dir)
+        assert state["home"] == state["inbox"] + "/home"
+        deadline = time.monotonic() + 20
+        meta = probes = None
+        while time.monotonic() < deadline:
+            runner.inspect(handle)              # triggers capture sync
+            m = metas(capture, "prompt")
+            if m:
+                meta = m[0]
+                probes = dict(
+                    l.rsplit("=", 1)
+                    for p in capture.glob("*.prompt.probe")
+                    for l in p.read_text().splitlines())
+                if probes:
+                    break
+            time.sleep(0.05)
+        assert meta, "no prompt meta captured"
+        assert probes is not None
+        assert meta["uid"] == "1500"             # sandboxed uid
+        assert meta["home"] == state["home"]
+        assert meta["home"].startswith(state["inbox"] + os.sep)
+        assert meta["cwd_opt"] == os.path.realpath(packet["cwd"])
+        # control: every probed path really exists on the host
+        for path in (profile_dir,
+                     os.path.join(profile_dir, "acct-a", "home"),
+                     str(worktree), f"{inbox_dir}/home"):
+            assert os.path.exists(path), path
+        # ...but inside the sandbox only bound paths are visible
+        assert probes[profile_dir] == "missing"
+        assert probes[os.path.join(profile_dir, "acct-a", "home")] \
+            == "missing"
+        assert probes[str(worktree)] == "exists"
+        assert probes[f"{inbox_dir}/home"] == "exists"
+    finally:
+        runner.cancel(handle)
+
+
+# -- AC-2/F6+A4: live sanitization, before and after collect -------------
+
+@pytest.mark.integration
+def test_ac2_running_child_output_redacted_on_disk(tmp_path, fake_acpx,
+                                                   capture):
+    """AC-2/F6/A4: while the child is still running, labelled and
+    unlabelled provider secrets must already be absent from the
+    persisted log files — the supervisor sanitizes each line in memory
+    before it is written (pre-F6 raw stdout/stderr hit disk)."""
+    runner = make_runner(tmp_path, fake_acpx, capture,
+                         extra_env={"ACPX_FAKE_SLEEP": "60"})
+    handle = runner.start(
+        make_packet(tmp_path, prompt="x SCENARIO=secrets_sleep"))
+    state = runner._load()["handles"][handle]
+    try:
+        deadline = time.monotonic() + 20
+        log = err = ""
+        while time.monotonic() < deadline:
+            assert runner.inspect(handle)["status"] == "running"
+            log = open(state["log_path"], errors="replace").read()
+            err = open(state["err_path"], errors="replace").read()
+            if "<redacted>" in log and "<redacted>" in err:
+                break
+            time.sleep(0.05)
+        assert "<redacted>" in log and "<redacted>" in err
+        for needle in ("RUNNINGSECRET", "CANARYSECRETVALUE",
+                       "PUREALPHASECRETTOKEN"):
+            assert needle not in log, needle
+            assert needle not in err, needle
+    finally:
+        runner.cancel(handle)
+    assert runner.collect(handle)["outcome"] == "permanent_failure"
+
+
+@pytest.mark.integration
+def test_ac2_allletter_secret_redacted_post_collect(tmp_path, fake_acpx,
+                                                    capture):
+    """AC-2/F6/A4: an unlabelled all-letter secret (CANARYSECRETVALUE —
+    invisible to the old letter+digit regex) is absent from both log
+    files and the returned detail after collect()."""
+    runner = make_runner(tmp_path, fake_acpx, capture)
+    handle = runner.start(
+        make_packet(tmp_path, prompt="x SCENARIO=alpha_secret"))
+    wait_status(runner, handle)
+    out = runner.collect(handle)
+    assert out["outcome"] == "permanent_failure"
+    state = runner._load()["handles"][handle]
+    for f in (state["log_path"], state["err_path"]):
+        text = open(f, errors="replace").read()
+        assert "CANARYSECRETVALUE" not in text
+        assert "<redacted>" in text
+    assert "CANARYSECRETVALUE" not in (out["detail"] or "")
+
+
+@pytest.mark.unit
+def test_ac2_sanitizer_redacts_secret_json_keys():
+    """AC-2/F6/M1C-F2: provider secrets in JSON object KEY positions
+    are redacted too — keys are allowlisted to the protocol marker
+    vocabulary, so a provider echoing credential material as an object
+    key cannot leak it into events.ndjson (keys previously passed
+    through verbatim)."""
+    line = ('{"CANARYSECRETKEY": "x", '
+            '"params": {"sk-LEAKEDKEY123456": 1}, '
+            '"error": {"code": "authentication failed: unauthorized"}}')
+    clean = _sanitize_event_line(line)
+    assert "CANARYSECRETKEY" not in clean
+    assert "sk-LEAKEDKEY123456" not in clean
+    event = json.loads(clean)
+    assert event["<redacted>"] == "<redacted>"
+    assert event["params"] == {"<redacted>": 1}
+    # marker keys survive so classification still works
+    assert event["error"]["code"] == \
+        "authentication failed: unauthorized"
+    assert _classify_events([event])[0] == "permanent_failure"
+
+
+@pytest.mark.integration
+def test_ac2_json_key_secret_redacted_end_to_end(tmp_path, fake_acpx,
+                                                 capture):
+    """AC-2/F6/M1C-F2: a provider line carrying secrets in JSON key
+    positions is sanitized by the supervisor before it reaches
+    events.ndjson — the key allowlist keeps the marker vocabulary so
+    the error evidence still classifies as permanent_failure."""
+    runner = make_runner(tmp_path, fake_acpx, capture)
+    handle = runner.start(
+        make_packet(tmp_path, prompt="x SCENARIO=key_secret"))
+    wait_status(runner, handle)
+    out = runner.collect(handle)
+    assert out["outcome"] == "permanent_failure"
+    state = runner._load()["handles"][handle]
+    log = open(state["log_path"], errors="replace").read()
+    assert "CANARYSECRETKEY" not in log
+    assert "sk-LEAKEDKEY123456" not in log
+    assert "<redacted>" in log
+
+
+# -- INTEG-F4: probe must not report 'never' for a spawned attempt -------
+
+@pytest.mark.integration
+def test_f4_probe_unknown_after_spawn_without_handle(tmp_path, fake_acpx,
+                                                     capture):
+    """INTEG-F4: with handles.json already populated by an earlier
+    attempt, a start that spawns and then dies before the handle is
+    saved leaves the attempt dir behind — probe() reports 'unknown',
+    never 'never' (a false 'never' would free slots under a live
+    child)."""
+    runner = AcpxRunner(
+        str(tmp_path / "profiles"), acpx_path=fake_acpx,
+        extra_env={"ACPX_FAKE_CAPTURE": str(capture),
+                   "ACPX_FAKE_SLEEP": "60"},
+        env_allowlist=FAKE_ENV)
+    h1 = runner.start(make_packet(tmp_path, attempt="att-first",
+                                  prompt="work"))
+    wait_status(runner, h1)
+    assert runner.probe("att-first") == "launched"
+
+    def boom(state):
+        raise RuntimeError("persist failed")
+
+    runner._save = boom          # die right after the spawn
+    try:
+        with pytest.raises(RuntimeError, match="persist failed"):
+            runner.start(make_packet(tmp_path, attempt="att-second",
+                                     prompt="x SCENARIO=sleep"))
+        assert runner.probe("att-second") == "unknown"
+        # and the earlier attempt's record still resolves normally
+        assert runner.probe("att-first") == "launched"
+        assert runner.probe("never-started") == "never"
+    finally:
+        for proc in runner._procs.values():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+@pytest.mark.integration
+def test_f4_prespawn_failure_removes_attempt_dir(tmp_path, fake_acpx,
+                                                 capture):
+    """INTEG-F4/M1C-F1: a start refused BEFORE the spawn must remove the
+    attempt dir it already created — with handles.json populated by an
+    earlier attempt, the refused attempt probes 'never' so the
+    scheduler fails closed. Without the pre-spawn rmtree the orphaned
+    dir would probe 'unknown' and quarantine the attempt's slots."""
+    profile = str(tmp_path / "profiles")
+    extra = {"ACPX_FAKE_CAPTURE": str(capture)}
+    runner = AcpxRunner(profile, acpx_path=fake_acpx,
+                        extra_env=extra, env_allowlist=FAKE_ENV)
+    h0 = runner.start(make_packet(tmp_path, attempt="att-0",
+                                  prompt="work"))
+    wait_status(runner, h0)
+    assert runner.probe("att-0") == "launched"
+
+    # a second runner on the same profile whose acpx reports the wrong
+    # version: start() creates the attempt dir then is refused at the
+    # version check, before anything is spawned
+    bad = write_fake_acpx(tmp_path / "badbin" / "acpx", version="9.9.9")
+    refused = AcpxRunner(profile, acpx_path=bad, extra_env=extra,
+                         env_allowlist=FAKE_ENV)
+    attempt_dir = os.path.join(profile, "acct-a", "attempts", "att-1")
+    with pytest.raises(RuntimeError, match="version mismatch"):
+        refused.start(make_packet(tmp_path, attempt="att-1"))
+    assert not os.path.exists(attempt_dir)      # pre-spawn cleanup ran
+    assert refused.probe("att-1") == "never"    # not 'unknown'
+    # the earlier attempt's record still resolves normally
+    assert runner.probe("att-0") == "launched"
