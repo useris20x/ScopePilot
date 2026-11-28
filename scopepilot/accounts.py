@@ -275,6 +275,50 @@ def select_account(conn, selector, *, project_id, role, backend,
     raise ValueError(f"unknown selector mode: {mode}")
 
 
+def next_pool_member(conn, selector, failed_account, *, project_id, role,
+                     backend, tried_accounts, min_assurance="none", now=0.0):
+    """Failover pick: next eligible pool member after failed_account.
+
+    Members are scanned in stable account_id order starting just after
+    failed_account and wrapping to the head of the list. Wraparound is
+    required because select_account ranks by (load, account_id), so its
+    pick can sit anywhere in the member order and position alone cannot
+    say what was already tried. The first member passing eligibility()
+    and absent from tried_accounts wins; failed_account (when not None)
+    always counts as tried. Returns None once every member is tried or
+    ineligible.
+
+    tried_accounts is required and must hold every account already
+    attempted for this dispatch, or earlier members may be revisited.
+    failed_account may be None (scan starts at the head) or a non-member
+    (order is plain account_id). An exact selector waits for that
+    identity and never substitutes, so it returns None.
+    """
+    mode = selector.get("mode")
+    if mode == "exact":
+        return None
+    if mode != "pool":
+        raise ValueError(f"unknown selector mode: {mode}")
+    rows = conn.execute(
+        "SELECT account_id FROM pools WHERE pool_name=? ORDER BY account_id",
+        (selector["name"],)).fetchall()
+    tried = set(tried_accounts)
+    if failed_account is not None:
+        tried.add(failed_account)
+    members = [r["account_id"] for r in rows]
+    if failed_account in members:
+        start = members.index(failed_account) + 1
+        members = members[start:] + members[:start]
+    for account_id in members:
+        if account_id in tried:
+            continue
+        if eligibility(conn, account_id, project_id=project_id, role=role,
+                       backend=backend, min_assurance=min_assurance,
+                       now=now) is None:
+            return account_id
+    return None
+
+
 def _get(conn, account_id):
     row = conn.execute(
         "SELECT * FROM accounts WHERE account_id=?", (account_id,)

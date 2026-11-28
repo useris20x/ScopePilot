@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:scopepilot:schema:critic-verdict",
+  "title": "ScopePilot critic verdict",
+  "description": "Critic verdict bound to a task, plan, integration or milestone subject: verdict, per-criterion evidence, findings and recorded assumptions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "review_job_id", "gate", "project_id",
+               "subject_revision", "criteria_revision", "verdict",
+               "findings", "assumptions"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "review_job_id": {"type": "string", "minLength": 1},
+    "gate": {"enum": ["plan", "task", "integration", "milestone"]},
+    "project_id": {"type": "string", "minLength": 1},
+    "subject_revision": {"type": "string", "minLength": 1,
+                         "description": "Subject binding, e.g. T-save-r2, a milestone revision or a plan digest."},
+    "criteria_revision": {"type": "string", "minLength": 1,
+                          "description": "Revision of the criteria the verdict was issued against."},
+    "base_sha": {"type": "string"},
+    "candidate_sha": {"type": "string"},
+    "evidence_manifest_digest": {"type": "string"},
+    "adjudicates": {"type": "string",
+                    "description": "verdict_id this verdict adjudicates."},
+    "verdict": {"enum": ["PASS", "CHANGES_REQUIRED", "INCONCLUSIVE"]},
+    "criterion_evidence": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": {"type": "array",
+                               "items": {"type": "string", "minLength": 1}},
+      "description": "criterion_id -> check result IDs or artifact references."},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "rule", "evidence", "consequence", "clearance",
+                     "owner"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "rule": {"type": "string", "minLength": 1,
+                   "description": "Criterion or scope rule the finding cites."},
+          "severity": {"enum": ["P1", "P2", "P3"], "default": "P2",
+                       "description": "P1 blocker, P2 material, P3 optional. Absent severity means P2."},
+          "status": {"enum": ["open", "resolved"], "default": "open",
+                     "description": "Open findings hold the gate; resolved findings are cleared by a later verdict. Absent status means open."},
+          "evidence": {"type": "string", "minLength": 1,
+                       "description": "Evidence reference."},
+          "consequence": {"type": "string", "minLength": 1,
+                          "description": "Observed consequence."},
+          "clearance": {"type": "string", "minLength": 1,
+                        "description": "Condition that clears the finding."},
+          "owner": {"type": "string", "minLength": 1,
+                    "description": "Repair owner."}
+        }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "claim", "status"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "stage": {"type": "string",
+                    "description": "Origin stage that introduced the assumption."},
+          "claim": {"type": "string", "minLength": 1},
+          "status": {"enum": ["open", "confirmed", "refuted"]},
+          "evidence": {"type": "string"}
+        }
+      }
+    }
+  }
+}

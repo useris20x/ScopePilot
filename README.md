@@ -6,7 +6,9 @@ ship after it passes independent, versioned gates.
 
 The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
 (which names the system "Goalweave"). Status: **all four spec increments
-implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
+implemented at engineering-evidence level — 135 tests, S1/U1–U3/I2–I11,
+plus structured role output (schemas, parser, failure classification,
+pool failover) pending its M3 scheduler wiring.**
 
 ## What it does
 
@@ -56,6 +58,10 @@ implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
 - **Handoff** — an attempt can be fenced and re-queued under a new fence
   for a supervised backend (AO-style), which submits through identical
   gates after operator attach.
+- **Role output** — every role ends with one strict JSON artifact
+  (worker report, critic verdict, plan) validated against bundled
+  schemas. Unusable or misbound output is classified, charged or spared
+  against the task budget, and routed to the next eligible pool member.
 
 ## How a release flows
 
@@ -72,6 +78,63 @@ receipt --project ...                        (immutable event log)
 
 Every transition writes one atomic DB outcome and an event; `receipt`
 shows the whole chain (`task.proposed → … → promotion.applied`).
+
+## Structured role output
+
+Spec §6.2: an attempt's approval comes from a validated role artifact,
+not a backend exit code. `scopepilot/outputs.py` + `scopepilot/schemas/`
+implement the parse → bind → classify path.
+
+**Schemas** (`scopepilot/schemas/*.schema.json`, shipped as package data,
+validated by a stdlib validator — no dependency):
+
+| Schema | Role | Binds | Carries |
+|---|---|---|---|
+| `worker_report` | worker | project, task, task_revision, attempt, candidate_sha | changed files, AC→code→test map, observed checks, risks |
+| `critic_verdict` | critic | project, review job, gate, subject/criteria revisions, base+candidate SHAs | verdict, findings (severity P1/P2/P3, status open/resolved), assumptions |
+| `plan` | pm, architect | project, goal_revision | milestones + tasks with ACs, owned paths, deadlines |
+
+**Parsing** — `outputs.parse_output(role, text)` judges only the *final*
+JSON object candidate in the text (prose and fenced blocks before it
+are noise) and returns a `Result`. `Result.error` is `None` or one of
+`empty` / `not_json` / `schema_invalid` / `binding_mismatch`. The last
+candidate is authoritative: a trailing malformed `{...}` gives
+`not_json`, a trailing strict-JSON object that fails the role schema
+gives `schema_invalid` — neither ever falls back to an earlier valid
+object — and non-strict JSON (single quotes, trailing commas, `NaN`) is
+rejected. Callers then verify subject binding
+with `Result.expect(task_id=…, task_revision=…, …)` — a valid doc bound
+to another subject is `binding_mismatch`. Schema defaults apply during
+validation: a finding without severity counts as **P2**, without status
+as **open**; only open P1/P2 findings block a gate
+(`Result.blocking_findings()`).
+
+**Failure classification** — `outputs.classify_failure(result, log_text)`
+returns `quota | auth | model | timeout | infra | incorrect_result`.
+An evidenced provider-side signature in the adapter log (429, 401,
+unknown model, timeout, connection refused, …) returns
+`counts_against_budget=False` — infrastructure losses don't burn the
+task's attempt budget. An empty/unusable artifact, a misbound artifact
+(even if the log *mentions* quota), or an unexplained failure is
+`incorrect_result` and always counts.
+
+**Pool failover** — `accounts.next_pool_member(conn, selector,
+failed_account, *, project_id, role, backend, tried_accounts, …)`
+returns the next eligible member of a pool selector in stable
+`account_id` order starting after `failed_account` and wrapping,
+skipping members that are disabled, cooled, revoked, capped or in
+`tried_accounts` — a required keyword argument with no default: every
+account already attempted for the dispatch must be listed or earlier
+members may be revisited. It returns `None` once every member is tried
+or ineligible; an *exact* selector never substitutes. It complements
+`accounts.select_account` (which ranks by load and doesn't know what was
+tried): the failover pick is what makes a retry land on a fresh identity.
+
+**Scope (M3).** These APIs are delivered and integration-tested but not
+yet wired into `scheduler.py`/`cli.py` — today no coordinator code calls
+`parse_output`, `classify_failure` or `next_pool_member`. M3 connects
+runner collection → parse/bind → classify → failover-dispatch inside the
+attempt lifecycle.
 
 ## Quick start
 
@@ -97,7 +160,7 @@ history (`git log`) and exercised end-to-end by
 ## Tests
 
 ```sh
-python3 -m pytest tests/ -m "not live"   # everything (41 tests)
+python3 -m pytest tests/ -m "not live"   # everything (135 tests)
 python3 -m pytest tests/ -m smoke        # S1 only
 ```
 
@@ -116,8 +179,11 @@ persists on disk so it survives simulated coordinator restarts.
 - Live release evidence (real accounts, second-workstation AO handoff,
   canaries, provider-verified assurance) is pending by design — it needs
   credentials, not more code.
-- Distributed scheduling, dashboards, transcript sync and provider
-  failover are out of scope per the spec.
+- Output parse/classify/failover exists (`outputs.py`,
+  `accounts.next_pool_member`) but is not yet called by the scheduler —
+  M3 wires it into the attempt lifecycle.
+- Distributed scheduling, dashboards and transcript sync are out of
+  scope per the spec.
 
 ## Layout
 
@@ -134,6 +200,8 @@ scopepilot/
   promotion.py  staging integrate, CAS publish, backup/restore
   milestone.py  milestone gate → publish
   runners.py    Runner protocol, FakeRunner, AcpxRunner stub
+  outputs.py    role-output parse/bind/classify (M3 wires it in)
+  schemas/      bundled JSON schemas + stdlib validator
   cli.py        `scopepilot` command
 tests/          helpers.py + S/U/I/D test files
 ```

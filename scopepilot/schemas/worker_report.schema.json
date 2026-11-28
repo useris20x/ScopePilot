@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:scopepilot:schema:worker-report",
+  "title": "ScopePilot worker report",
+  "description": "Structured report a Worker submits with its candidate: changed files, AC-to-code-to-test mapping, observed check results and risks. Authoritative check result IDs come from the verifier; reported results are supplemental.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project_id", "task_id", "task_revision",
+               "attempt_id", "candidate_sha", "changed_files", "ac_map",
+               "checks", "risks"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "project_id": {"type": "string", "minLength": 1},
+    "task_id": {"type": "string", "minLength": 1},
+    "task_revision": {"type": "string", "minLength": 1,
+                      "pattern": "-r[0-9]+$",
+                      "description": "Subject revision, e.g. T-save-r2."},
+    "attempt_id": {"type": "string", "minLength": 1},
+    "candidate_sha": {"type": "string", "minLength": 1},
+    "summary": {"type": "string"},
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "change"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "change": {"enum": ["added", "modified", "deleted", "renamed"]},
+          "old_path": {"type": "string", "minLength": 1,
+                       "description": "Previous path when change is renamed."}
+        }
+      }
+    },
+    "ac_map": {
+      "type": "array",
+      "description": "Acceptance-criterion to code-to-test mapping.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion_id", "code", "tests"],
+        "properties": {
+          "criterion_id": {"type": "string", "minLength": 1},
+          "code": {"type": "array",
+                   "items": {"type": "string", "minLength": 1},
+                   "description": "Paths implementing the criterion."},
+          "tests": {"type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Paths covering the criterion."},
+          "evidence": {"type": "array",
+                       "items": {"type": "string", "minLength": 1},
+                       "default": [],
+                       "description": "Check result IDs or artifact references."},
+          "notes": {"type": "string"}
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "description": "Worker-observed check results; verifier results are authoritative.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["spec", "exit_status"],
+        "properties": {
+          "spec": {"type": "string", "minLength": 1,
+                   "description": "check-id@version."},
+          "exit_status": {"type": "integer"},
+          "status": {"enum": ["pass", "fail", "timeout", "skipped"]},
+          "result_id": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "risks": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "default": []
+    }
+  }
+}
