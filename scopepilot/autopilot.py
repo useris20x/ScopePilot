@@ -543,7 +543,8 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
                 base_sha=doc.get("base_sha"),
                 candidate_sha=csha,
                 evidence_manifest_digest=doc.get("evidence_manifest_digest"),
-                adjudicates=doc.get("adjudicates"), now=now)
+                adjudicates=doc.get("adjudicates"),
+                attempt_id=att["attempt_id"], now=now)
         except (ScopePilotError, ValueError) as e:
             record_event(conn, "verdict.failed", "coordinator",
                          project_id=project_id, attempt_id=att["attempt_id"],
@@ -553,10 +554,6 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
             bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
             _fail_attempt(conn, att, bad, "", policy, project_id, now)
             continue
-        with tx(conn):
-            record_event(conn, "verdict.consumed", "coordinator",
-                         project_id=project_id, attempt_id=att["attempt_id"],
-                         payload=json.dumps({"verdict_id": vid}), now=now)
         _finish_critic_attempt(conn, att, now)
         report.verdicts_recorded.append(vid)
         if verdict == "INCONCLUSIVE":

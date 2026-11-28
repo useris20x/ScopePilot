@@ -449,6 +449,144 @@ def test_ac1_crash_after_record_verdict_completes_critic_without_duplicates(
     assert do_tick(env, policy).idle
 
 
+def test_ac_f4_crash_after_atomic_inconclusive_verdict_replays_cleanly(env):
+    """AC-F4 (AC-1 step 7): the verdict.consumed marker now commits in
+    record_verdict's own transaction. Simulated crash: an INCONCLUSIVE
+    verdict was recorded with attempt_id while the critic attempt stayed
+    'running'. The next tick finishes the attempt without a second
+    record_verdict call — the verdict stays INCONCLUSIVE and exactly
+    one retry critic is queued."""
+    from scopepilot import gates
+    canon, base, seed = make_repo(env.tmp_path)
+    worker_pool(env, 1)
+    make_account(env, "c1", pools=("critics",), grants=(CGRANT,))
+    make_task(env, "t1", selector=pool("workers"), base_sha=base,
+              allowed_paths=["src/x.py"], criteria=("AC-1",))
+    policy = load_policy()
+
+    att = attempt_row(env, do_tick(env, policy).dispatched["launched"][0])
+    sha = push_candidate(seed, att["attempt_id"], {"src/x.py": "x = 1\n"},
+                         base=base)
+    finish(env, att, json.dumps(report_for(att, candidate_sha=sha)))
+    r2 = do_tick(env, policy)
+    critic_id = r2.critics_queued[0]
+    catt = attempt_row(env, r2.dispatched["launched"][0])
+    finish(env, catt, json.dumps(verdict_for(
+        "t1", 1, sha, verdict="INCONCLUSIVE", criterion_evidence={})))
+
+    # crash window: verdict + marker committed atomically by
+    # record_verdict, but the critic attempt was left 'running'
+    gates.record_verdict(
+        env.conn, review_job_id="R-t1", gate="task", project_id="p1",
+        subject_revision="t1-r1", criteria_revision="1",
+        verdict="INCONCLUSIVE", candidate_sha=sha,
+        attempt_id=catt["attempt_id"], now=env.clock.now())
+    assert attempt_row(env, catt["attempt_id"])["state"] == "running"
+
+    r3 = do_tick(env, policy)
+    # the marker makes the replay a no-op: no second record_verdict, the
+    # stored verdict is still INCONCLUSIVE, and exactly one review retry
+    # critic task was queued (reviews_used is now 1)
+    assert r3.verdicts_recorded == []
+    assert r3.critics_queued == [f"critic-t1-r1-{att['attempt_id']}-1"]
+    rows = env.conn.execute("SELECT verdict FROM verdicts").fetchall()
+    assert [v["verdict"] for v in rows] == ["INCONCLUSIVE"]
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='verdict.failed'"
+    ).fetchone()[0] == 0
+    assert attempt_row(env, catt["attempt_id"])["state"] == "completed"
+    assert task_row(env, critic_id)["status"] == "delivered"
+    task = task_row(env, "t1")
+    assert task["status"] == "verified" and task["reviews_used"] == 1
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE role='critic'"
+    ).fetchone()[0] == 2                     # original + retry critic
+    assert do_tick(env, policy).idle
+
+
+def test_ac_f5_crash_after_atomic_adjudicating_verdict_replays_cleanly(env):
+    """AC-F5 (AC-1 step 7): same crash for an adjudicating verdict. The
+    replay must not re-run record_verdict — a second adjudication would
+    raise 'already adjudicated once' and fail over. Exactly one new
+    verdict row (beyond the prerequisite verdict) and no failover."""
+    from scopepilot import gates
+    canon, base, seed = make_repo(env.tmp_path)
+    worker_pool(env, 1)
+    make_account(env, "c1", pools=("critics",), grants=(CGRANT,))
+    make_task(env, "t1", selector=pool("workers"), base_sha=base,
+              allowed_paths=["src/x.py"], criteria=("AC-1",))
+    policy = load_policy()
+
+    att = attempt_row(env, do_tick(env, policy).dispatched["launched"][0])
+    sha = push_candidate(seed, att["attempt_id"], {"src/x.py": "x = 1\n"},
+                         base=base)
+    finish(env, att, json.dumps(report_for(att, candidate_sha=sha)))
+    r2 = do_tick(env, policy)
+    catt1 = attempt_row(env, r2.dispatched["launched"][0])
+
+    # prerequisite verdict: the first review is INCONCLUSIVE, so the
+    # retry critic adjudicates it with a deciding PASS
+    finish(env, catt1, json.dumps(verdict_for(
+        "t1", 1, sha, verdict="INCONCLUSIVE", criterion_evidence={})))
+    r3 = do_tick(env, policy)
+    (v1,) = r3.verdicts_recorded
+    catt2 = attempt_row(env, r3.dispatched["launched"][0])
+    finish(env, catt2, json.dumps(verdict_for(
+        "t1", 1, sha, review_job_id="R-t1-adj", adjudicates=v1)))
+
+    # crash window: adjudicating verdict + marker committed atomically;
+    # catt2 left 'running'
+    gates.record_verdict(
+        env.conn, review_job_id="R-t1-adj", gate="task", project_id="p1",
+        subject_revision="t1-r1", criteria_revision="1", verdict="PASS",
+        criterion_evidence={"AC-1": ["cr-x"]}, candidate_sha=sha,
+        adjudicates=v1, attempt_id=catt2["attempt_id"],
+        now=env.clock.now())
+    assert attempt_row(env, catt2["attempt_id"])["state"] == "running"
+
+    r4 = do_tick(env, policy)
+    assert r4.verdicts_recorded == []
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM verdicts").fetchone()[0] == 2
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='verdict.failed'"
+    ).fetchone()[0] == 0                     # no duplicate adjudication
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE role='critic'"
+    ).fetchone()[0] == 2                     # no failover critic attempt
+    assert attempt_row(env, catt2["attempt_id"])["state"] == "completed"
+    assert task_row(env, "t1")["status"] == "staged"
+    assert do_tick(env, policy).idle
+
+
+def test_ac_f6_verdict_and_consumed_marker_commit_atomically(
+        env, monkeypatch):
+    """AC-F6 (AC-1 step 7): verdict.consumed is written inside
+    record_verdict's transaction — an exception before COMMIT persists
+    neither the verdict row nor the marker event."""
+    from scopepilot import gates
+    make_project(env, "p1")
+    real_record_event = gates.record_event
+
+    def boom(conn, kind, actor, **kw):
+        if kind == "verdict.consumed":
+            raise RuntimeError("crash inside verdict tx")
+        return real_record_event(conn, kind, actor, **kw)
+
+    monkeypatch.setattr(gates, "record_event", boom)
+    with pytest.raises(RuntimeError, match="crash inside verdict tx"):
+        gates.record_verdict(
+            env.conn, review_job_id="R-m1", gate="milestone",
+            project_id="p1", subject_revision="M1",
+            criteria_revision="M1", verdict="PASS",
+            attempt_id="att-1", now=env.clock.now())
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind LIKE 'verdict.%'"
+    ).fetchone()[0] == 0
+
+
 def test_ac1_superseded_revision_mid_critic_retires_critic_without_failover(
         env):
     """AC-1 step 7 (M3-CRITIC F3): if a task is revised while its critic

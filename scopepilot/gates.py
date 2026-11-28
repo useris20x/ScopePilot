@@ -71,7 +71,7 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
                    criteria_revision, verdict, criterion_evidence=None,
                    findings=None, base_sha=None, candidate_sha=None,
                    evidence_manifest_digest=None, adjudicates=None,
-                   now=None):
+                   attempt_id=None, now=None):
     """Consume a Critic verdict. Stale SHAs, wrong subjects, superseded
     criteria revisions and missing criterion coverage are rejected (§5)."""
     if gate == "task":
@@ -155,6 +155,13 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
                      project_id=project_id,
                      payload=json.dumps({"subject": subject_revision,
                                          "verdict": verdict}), now=now)
+        if attempt_id is not None:
+            # the consuming attempt's replay marker lives in this same
+            # transaction: a crash can never leave a verdict committed
+            # without its marker (or a marker without its verdict)
+            record_event(conn, "verdict.consumed", "coordinator",
+                         project_id=project_id, attempt_id=attempt_id,
+                         payload=json.dumps({"verdict_id": vid}), now=now)
     return vid
 
 
