@@ -228,7 +228,32 @@ CREATE TABLE decisions (
 );
 """
 
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2}
+SCHEMA_V3 = """
+CREATE TABLE promotions (
+    intent_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    milestone_revision TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    expected_old TEXT NOT NULL,
+    new_sha TEXT NOT NULL,
+    marker_ref TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('pending', 'applied', 'unapplied', 'held', 'failed')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE UNIQUE INDEX uq_promotion_target
+    ON promotions(project_id, milestone_revision, target_ref)
+    WHERE status IN ('pending', 'applied');
+"""
+
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
+
+
+def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
+    out = sqlite3.connect(dest_path)
+    conn.backup(out)
+    out.close()
 
 
 def connect(data_dir: str) -> sqlite3.Connection:

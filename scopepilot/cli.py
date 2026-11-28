@@ -1,8 +1,10 @@
 import argparse
 import json
+import os
 import sys
 
-from . import accounts, contracts, decisions, gates, gitops, scheduler, verifier
+from . import accounts, contracts, decisions, gates, gitops, handoff
+from . import promotion, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -146,6 +148,33 @@ def main(argv=None):
     c.add_argument("--report-digest", default="")
     c = ssub.add_parser("stop")
     c.add_argument("--id", required=True)
+    c = ssub.add_parser("handoff")
+    c.add_argument("--id", required=True)
+    c.add_argument("--backend", required=True, choices=["acpx", "ao", "fake"])
+    c.add_argument("--reason", required=True)
+    c.add_argument("--checkpoint")
+    c = ssub.add_parser("attach")
+    c.add_argument("--id", required=True)
+    c.add_argument("--external-session", required=True)
+    c.add_argument("--account", required=True)
+
+    sp = sub.add_parser("integrate")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--task", required=True)
+    sp.add_argument("--revision", type=int, required=True)
+
+    sp = sub.add_parser("publish")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--milestone-rev", required=True)
+
+    sp = sub.add_parser("promotion")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    ssub.add_parser("reconcile")
+
+    sp = sub.add_parser("backup")
+    sp.add_argument("--dest", required=True)
+    sp = sub.add_parser("restore")
+    sp.add_argument("--from", dest="src", required=True)
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -303,6 +332,48 @@ def _dispatch(args, conn, clock):
     if args.cmd == "attempt" and args.sub == "stop":
         scheduler.stop_attempt(conn, args.id, now=now)
         return {"attempt_id": args.id, "state": "stopped"}
+
+    if args.cmd == "attempt" and args.sub == "handoff":
+        return {"successor": handoff.handoff(
+            conn, attempt_id=args.id, to_backend=args.backend,
+            reason=args.reason, checkpoint_sha=args.checkpoint, now=now)}
+
+    if args.cmd == "attempt" and args.sub == "attach":
+        handoff.attach(conn, attempt_id=args.id,
+                       external_session=args.external_session,
+                       account_id=args.account, now=now)
+        return {"attempt_id": args.id, "state": "running"}
+
+    if args.cmd == "integrate":
+        return {"staging_sha": promotion.integrate(
+            conn, canon=f"{args.data_dir}/repos/{args.project}.git",
+            workdirs_dir=f"{args.data_dir}/workdirs",
+            project_id=args.project, task_id=args.task,
+            task_revision=args.revision, now=now)}
+
+    if args.cmd == "publish":
+        return {"intent_id": promotion.publish(
+            conn, canon=f"{args.data_dir}/repos/{args.project}.git",
+            project_id=args.project,
+            milestone_revision=args.milestone_rev, now=now)}
+
+    if args.cmd == "promotion" and args.sub == "reconcile":
+        repos = f"{args.data_dir}/repos"
+        out = {}
+        for repo in os.listdir(repos) if os.path.isdir(repos) else []:
+            canon = os.path.join(repos, repo)
+            r = promotion.reconcile_promotions(conn, canon=canon, now=now)
+            for k, v in r.items():
+                out.setdefault(k, []).extend(v)
+        return out
+
+    if args.cmd == "backup":
+        promotion.backup(args.data_dir, args.dest)
+        return {"backup": args.dest}
+
+    if args.cmd == "restore":
+        promotion.restore(args.src, args.data_dir)
+        return {"restored": args.data_dir}
 
     if args.cmd == "reconcile":
         return scheduler.reconcile(conn, _all_runners(args), now=now)

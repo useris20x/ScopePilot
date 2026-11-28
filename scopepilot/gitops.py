@@ -16,10 +16,18 @@ esac
 """
 
 
-def git(*args, cwd=None):
+def git(*args, cwd=None, _stdin=None):
     return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ["git", *args], cwd=cwd, input=_stdin, check=True,
+        capture_output=True, text=True
     ).stdout.strip()
+
+
+def rev_parse_or_none(repo, ref):
+    try:
+        return git("rev-parse", "--verify", "-q", ref, cwd=repo)
+    except subprocess.CalledProcessError:
+        return None
 
 
 def init_canonical(repos_dir: str, project_id: str) -> str:
