@@ -3,6 +3,7 @@ import os
 import shlex
 import signal
 import subprocess
+import tempfile
 from typing import Protocol
 
 OUTCOMES = ("completed", "needs_decision", "retryable_failure",
