@@ -107,6 +107,24 @@ def test_localrunner_process_lifecycle(env):
     assert runner.inspect(handle)["status"] == "exited"
 
 
+def test_localrunner_packet_file_placeholder(env):
+    """{packet_file} writes the packet JSON and substitutes the path."""
+    runner = LocalRunner(str(env.tmp_path / "local.json"))
+    handle = runner.start({
+        "attempt_id": "atp", "task_id": "t1", "task_revision": 1,
+        "base_sha": None, "allowed_paths": [],
+        "launcher": "sleep 30 --file {packet_file}"})
+    pid = runner.inspect(handle)["pid"]
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        argv = f.read().decode().split("\0")
+    pf = argv[argv.index("--file") + 1]
+    assert pf.endswith(".json")
+    packet = json.loads(open(pf).read())
+    assert packet["packet"]["attempt_id"] == "atp"
+    assert "implement the task contract" in packet["prompt"]
+    runner.cancel(handle)
+
+
 def test_localrunner_no_launcher_rejected(env):
     runner = LocalRunner(str(env.tmp_path / "local.json"))
     with pytest.raises(RuntimeError, match="launcher"):

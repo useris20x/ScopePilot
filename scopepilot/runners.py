@@ -123,8 +123,17 @@ class LocalRunner:
         if not launcher:
             raise RuntimeError("account has no launcher configured")
         prompt = self._prompt(packet)
-        argv = [a.replace("{packet}", prompt)
-                for a in shlex.split(launcher)]
+        argv = []
+        packet_file = None
+        if "{packet_file}" in launcher:
+            fd, packet_file = tempfile.mkstemp(
+                dir=os.path.dirname(self.state_path) or ".",
+                prefix="packet-", suffix=".json", text=True)
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps({"prompt": prompt, "packet": packet}))
+        for arg in shlex.split(launcher):
+            argv.append(arg.replace("{packet}", prompt)
+                        .replace("{packet_file}", packet_file or ""))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": os.environ.get("HOME", "/tmp"),
                "TERM": os.environ.get("TERM", "xterm"),
