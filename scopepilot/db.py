@@ -1,0 +1,216 @@
+import os
+import sqlite3
+import stat
+from contextlib import contextmanager
+
+DB_NAME = "scopepilot.db"
+
+SCHEMA_V1 = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    goal_revision TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT '',
+    journey TEXT NOT NULL DEFAULT '',
+    accepted_ref TEXT NOT NULL DEFAULT 'refs/heads/accepted',
+    staging_ref TEXT NOT NULL DEFAULT 'refs/heads/staging',
+    worker_slot_limit INTEGER NOT NULL DEFAULT 2,
+    policy TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE accounts (
+    account_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    alias TEXT NOT NULL UNIQUE,
+    authorized_owner TEXT NOT NULL,
+    credential_ref TEXT,
+    assurance TEXT NOT NULL DEFAULT 'none'
+        CHECK (assurance IN ('none', 'operator-attested', 'provider-verified')),
+    verification_type TEXT,
+    verified_at TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'enrolled'
+        CHECK (lifecycle IN ('enrolled', 'active', 'draining', 'revoked')),
+    health TEXT NOT NULL DEFAULT 'ok'
+        CHECK (health IN ('ok', 'cooldown', 'expired')),
+    cooldown_until REAL,
+    capacity INTEGER NOT NULL DEFAULT 1 CHECK (capacity >= 1),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE pools (
+    pool_name TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    PRIMARY KEY (pool_name, account_id)
+);
+
+CREATE TABLE account_grants (
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    project_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('pm', 'architect', 'worker', 'critic')),
+    backend TEXT NOT NULL CHECK (backend IN ('acpx', 'ao', 'fake')),
+    PRIMARY KEY (account_id, project_id, role, backend)
+);
+
+CREATE TABLE tasks (
+    task_id TEXT NOT NULL,
+    task_revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    goal_revision TEXT NOT NULL,
+    milestone_revision TEXT NOT NULL,
+    outcome_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    backend TEXT NOT NULL CHECK (backend IN ('acpx', 'ao', 'fake')),
+    base_sha TEXT,
+    allowed_paths TEXT NOT NULL DEFAULT '[]',
+    mandatory_checks TEXT NOT NULL DEFAULT '[]',
+    dependencies TEXT NOT NULL DEFAULT '[]',
+    account_selector TEXT NOT NULL,
+    risk TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN (
+        'proposed', 'eligible', 'reserved', 'in_progress', 'waiting',
+        'verified', 'approved', 'staged', 'delivered', 'deferred', 'closed')),
+    active_fence INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, task_revision)
+);
+
+CREATE TABLE fences (
+    fence INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE attempts (
+    attempt_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    task_revision INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    account_id TEXT REFERENCES accounts(account_id),
+    state TEXT NOT NULL CHECK (state IN (
+        'queued', 'reserved', 'running', 'waiting_decision', 'cancelling',
+        'stopped', 'quarantined', 'submitted', 'completed', 'failed', 'abandoned')),
+    base_sha TEXT,
+    checkpoint_sha TEXT,
+    packet_digest TEXT,
+    fence INTEGER,
+    external_handle TEXT,
+    runner TEXT,
+    heartbeat_at REAL,
+    deadline_at REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_attempts_task ON attempts(task_id, task_revision);
+CREATE INDEX idx_attempts_state ON attempts(state);
+
+CREATE TABLE account_slots (
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    attempt_id TEXT REFERENCES attempts(attempt_id),
+    PRIMARY KEY (account_id, ordinal)
+);
+CREATE UNIQUE INDEX uq_account_slot_attempt
+    ON account_slots(attempt_id) WHERE attempt_id IS NOT NULL;
+
+CREATE TABLE worker_slots (
+    ordinal INTEGER PRIMARY KEY CHECK (ordinal >= 0),
+    attempt_id TEXT REFERENCES attempts(attempt_id)
+);
+CREATE UNIQUE INDEX uq_worker_slot_attempt
+    ON worker_slots(attempt_id) WHERE attempt_id IS NOT NULL;
+
+CREATE TABLE dispatch_intents (
+    intent_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id),
+    packet_digest TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'launched', 'abandoned')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE submissions (
+    submission_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    candidate_sha TEXT NOT NULL,
+    report_digest TEXT,
+    fence INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    attempt_id TEXT,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_events_project ON events(project_id);
+"""
+
+MIGRATIONS = {1: SCHEMA_V1}
+
+
+def connect(data_dir: str) -> sqlite3.Connection:
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    os.chmod(data_dir, stat.S_IRWXU)
+    conn = sqlite3.connect(os.path.join(data_dir, DB_NAME), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
+    now = str(clock.now()) if clock else ""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations"
+        " (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+    ran = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for version in sorted(MIGRATIONS):
+            if version in applied:
+                continue
+            for stmt in MIGRATIONS[version].split(";"):
+                if stmt.strip():
+                    conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (version, now),
+            )
+            ran.append(version)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return ran
+
+
+@contextmanager
+def tx(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def record_event(conn, kind, actor, *, project_id=None, attempt_id=None,
+                 payload="{}", now=None):
+    conn.execute(
+        "INSERT INTO events (project_id, attempt_id, kind, actor, payload, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (project_id, attempt_id, kind, actor, payload, str(now or "")),
+    )

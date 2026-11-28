@@ -1,0 +1,60 @@
+import json
+
+from scopepilot import accounts
+
+
+def make_project(env, project_id="p1"):
+    env.conn.execute(
+        "INSERT OR IGNORE INTO projects"
+        " (project_id, owner, goal_revision, created_at)"
+        " VALUES (?, 'owner', 'G1', ?)",
+        (project_id, str(env.clock.now())))
+
+
+def make_account(env, account_id, *, pools=(), grants=(), capacity=1,
+                 assurance="provider-verified"):
+    accounts.enroll(env.conn, account_id=account_id, provider="claude",
+                    harness="claude-code", alias=account_id,
+                    owner="admin", capacity=capacity, now=env.clock.now())
+    accounts.verify(env.conn, account_id, assurance=assurance,
+                    verification_type="canary", now=env.clock.now())
+    for project_id, role, backend in grants:
+        accounts.grant(env.conn, account_id, project_id, role, backend)
+    for p in pools:
+        accounts.add_to_pool(env.conn, p, account_id)
+
+
+def make_task(env, task_id, *, selector, project_id="p1", role="worker",
+              backend="fake", base_sha=None):
+    make_project(env, project_id)
+    env.conn.execute(
+        "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
+        " milestone_revision, outcome_id, role, backend, base_sha,"
+        " account_selector, status, created_at)"
+        " VALUES (?, 1, ?, 'G1', 'M1', 'O1', ?, ?, ?, ?, 'eligible', ?)",
+        (task_id, project_id, role, backend, base_sha,
+         json.dumps(selector), str(env.clock.now())))
+
+
+def exact(account_id):
+    return {"mode": "exact", "id": account_id}
+
+
+def pool(name):
+    return {"mode": "pool", "name": name}
+
+
+def task_row(env, task_id):
+    return env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+
+
+def attempt_row(env, attempt_id):
+    return env.conn.execute(
+        "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+
+
+def free_account_slots(env, account_id):
+    return env.conn.execute(
+        "SELECT COUNT(*) FROM account_slots WHERE account_id=?"
+        " AND attempt_id IS NULL", (account_id,)).fetchone()[0]
