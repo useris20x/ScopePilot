@@ -2,7 +2,7 @@ import argparse
 import json
 import sys
 
-from . import accounts, gitops, scheduler
+from . import accounts, contracts, decisions, gates, gitops, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -68,6 +68,66 @@ def main(argv=None):
     c.add_argument("--allowed-paths", default="[]")
     c.add_argument("--checks", default="[]")
     c.add_argument("--dependencies", default="[]")
+    c.add_argument("--criteria", default="[]")
+
+    sp = sub.add_parser("plan")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("approve")
+    c.add_argument("--project", required=True)
+    c.add_argument("--milestone-rev", required=True)
+
+    sp = sub.add_parser("check")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("define")
+    c.add_argument("--id", required=True)
+    c.add_argument("--version", type=int, default=1)
+    c.add_argument("--project", required=True)
+    c.add_argument("--argv", required=True, help="JSON array")
+    c.add_argument("--timeout", type=int, default=60)
+    c = ssub.add_parser("run")
+    c.add_argument("--spec", required=True, help="check-id@version")
+    c.add_argument("--project", required=True)
+    c.add_argument("--sha", required=True)
+
+    sp = sub.add_parser("gate")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("verdict")
+    c.add_argument("--review-job", required=True)
+    c.add_argument("--gate", required=True,
+                   choices=["plan", "task", "integration", "milestone"])
+    c.add_argument("--project", required=True)
+    c.add_argument("--subject", required=True, help="e.g. T-save-r2")
+    c.add_argument("--criteria-rev", required=True)
+    c.add_argument("--verdict", required=True,
+                   choices=["PASS", "CHANGES_REQUIRED", "INCONCLUSIVE"])
+    c.add_argument("--candidate-sha")
+    c.add_argument("--evidence", default="{}")
+    c.add_argument("--findings", default="[]")
+    c.add_argument("--adjudicates")
+
+    sp = sub.add_parser("submission")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("verify")
+    c.add_argument("--attempt", required=True)
+    c.add_argument("--project", required=True)
+
+    sp = sub.add_parser("decision")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("ask")
+    c.add_argument("--project", required=True)
+    c.add_argument("--class", dest="klass", required=True,
+                   choices=["implementation", "technical", "product", "owner"])
+    c.add_argument("--owner", required=True)
+    c.add_argument("--deadline", type=float)
+    c.add_argument("--default")
+    c.add_argument("--default-authorized", action="store_true")
+    c.add_argument("--task", action="append", default=[])
+    c.add_argument("--retain-execution", action="store_true")
+    c = ssub.add_parser("answer")
+    c.add_argument("--id", required=True)
+    c.add_argument("--text", required=True)
+    c.add_argument("--by", default="owner")
+    ssub.add_parser("tick")
 
     sp = sub.add_parser("run")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -158,17 +218,71 @@ def _dispatch(args, conn, clock):
         sel = json.loads(args.selector)
         if sel.get("mode") not in ("exact", "pool"):
             raise ScopePilotError("selector mode must be exact|pool")
-        conn.execute(
-            "INSERT INTO tasks (task_id, task_revision, project_id,"
-            " goal_revision, milestone_revision, outcome_id, role, backend,"
-            " base_sha, allowed_paths, mandatory_checks, dependencies,"
-            " account_selector, status, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'eligible',?)",
-            (args.id, args.revision, args.project, args.goal_rev,
-             args.milestone_rev, args.outcome_id, args.role, args.backend,
-             args.base_sha, args.allowed_paths, args.checks, args.dependencies,
-             args.selector, str(now)))
-        return {"task_id": args.id, "status": "eligible"}
+        contracts.add_task(
+            conn, task_id=args.id, task_revision=args.revision,
+            project_id=args.project, goal_revision=args.goal_rev,
+            milestone_revision=args.milestone_rev, outcome_id=args.outcome_id,
+            role=args.role, backend=args.backend, account_selector=sel,
+            base_sha=args.base_sha,
+            allowed_paths=json.loads(args.allowed_paths),
+            mandatory_checks=json.loads(args.checks),
+            dependencies=json.loads(args.dependencies),
+            criterion_ids=json.loads(args.criteria), now=now)
+        return {"task_id": args.id, "status": "proposed"}
+
+    if args.cmd == "plan" and args.sub == "approve":
+        return {"eligible": contracts.approve_plan(
+            conn, args.project, milestone_revision=args.milestone_rev,
+            now=now)}
+
+    if args.cmd == "check" and args.sub == "define":
+        repo = f"{args.data_dir}/repos/{args.project}.git"
+        return {"env_digest": verifier.define_check(
+            conn, project_id=args.project, check_id=args.id,
+            version=args.version, argv=json.loads(args.argv),
+            repo_path=repo, timeout_s=args.timeout, now=now)}
+
+    if args.cmd == "check" and args.sub == "run":
+        r = verifier.run_check(
+            conn, canonical_repo=f"{args.data_dir}/repos/{args.project}.git",
+            sha=args.sha, check_spec=args.spec,
+            workdirs_dir=f"{args.data_dir}/workdirs",
+            project_id=args.project, now=now)
+        return dict(r)
+
+    if args.cmd == "gate" and args.sub == "verdict":
+        vid = gates.record_verdict(
+            conn, review_job_id=args.review_job, gate=args.gate,
+            project_id=args.project, subject_revision=args.subject,
+            criteria_revision=args.criteria_rev, verdict=args.verdict,
+            criterion_evidence=json.loads(args.evidence),
+            findings=json.loads(args.findings),
+            candidate_sha=args.candidate_sha,
+            adjudicates=args.adjudicates, now=now)
+        return {"verdict_id": vid}
+
+    if args.cmd == "submission" and args.sub == "verify":
+        return gates.verify_submission(
+            conn, canonical_repo=f"{args.data_dir}/repos/{args.project}.git",
+            workdirs_dir=f"{args.data_dir}/workdirs",
+            attempt_id=args.attempt, now=now)
+
+    if args.cmd == "decision":
+        if args.sub == "ask":
+            qid = decisions.ask(
+                conn, project_id=args.project, decision_class=args.klass,
+                owner=args.owner, deadline=args.deadline,
+                default_action=args.default,
+                default_authorized=args.default_authorized,
+                affected_tasks=args.task,
+                stop_execution=not args.retain_execution, now=now)
+            return {"question_id": qid}
+        if args.sub == "answer":
+            decisions.answer(conn, args.id, text=args.text,
+                             answered_by=args.by, now=now)
+            return {"question_id": args.id, "status": "answered"}
+        if args.sub == "tick":
+            return {"defaulted": decisions.apply_due_defaults(conn, now=now)}
 
     if args.cmd == "run" and args.sub == "start":
         scheduler.ensure_worker_slots(conn, args.worker_slots)

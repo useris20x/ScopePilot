@@ -1,6 +1,7 @@
 import json
+import os
 
-from scopepilot import accounts
+from scopepilot import accounts, gitops
 
 
 def make_project(env, project_id="p1"):
@@ -25,14 +26,19 @@ def make_account(env, account_id, *, pools=(), grants=(), capacity=1,
 
 
 def make_task(env, task_id, *, selector, project_id="p1", role="worker",
-              backend="fake", base_sha=None):
+              backend="fake", base_sha=None, allowed_paths=(), checks=(),
+              criteria=(), deps=()):
     make_project(env, project_id)
     env.conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"
+        " allowed_paths, mandatory_checks, dependencies, criterion_ids,"
         " account_selector, status, created_at)"
-        " VALUES (?, 1, ?, 'G1', 'M1', 'O1', ?, ?, ?, ?, 'eligible', ?)",
+        " VALUES (?, 1, ?, 'G1', 'M1', 'O1', ?, ?, ?, ?, ?, ?, ?, ?,"
+        " 'eligible', ?)",
         (task_id, project_id, role, backend, base_sha,
+         json.dumps(list(allowed_paths)), json.dumps(list(checks)),
+         json.dumps(list(deps)), json.dumps(list(criteria)),
          json.dumps(selector), str(env.clock.now())))
 
 
@@ -58,3 +64,43 @@ def free_account_slots(env, account_id):
     return env.conn.execute(
         "SELECT COUNT(*) FROM account_slots WHERE account_id=?"
         " AND attempt_id IS NULL", (account_id,)).fetchone()[0]
+
+
+def make_repo(tmp_path, files=None):
+    """Canonical bare repo + a seed commit. Returns (canonical, head_sha,
+    seed_workdir)."""
+    canon = str(tmp_path / "canon.git")
+    gitops.init_canonical(str(tmp_path), "canon")   # creates canon.git
+    canon = str(tmp_path / "canon.git")
+    seed = str(tmp_path / "seed")
+    gitops.git("clone", canon, seed)
+    for name, content in (files or {"README.md": "x\n"}).items():
+        p = os.path.join(seed, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(content)
+    gitops.git("add", "-A", cwd=seed)
+    gitops.git("-c", "user.email=t@t", "-c", "user.name=t",
+               "commit", "-m", "seed", cwd=seed)
+    head = gitops.git("rev-parse", "HEAD", cwd=seed)
+    # coordinator-side write: fetch objects + move the staging ref locally,
+    # so the update hook (which only gates pushes) is not involved
+    gitops.git("fetch", seed, "HEAD:refs/heads/staging", cwd=canon)
+    return canon, head, seed
+
+
+def push_candidate(seed, attempt_id, files, message="candidate"):
+    """Commit files in the seed workdir and push to the attempt namespace.
+    Returns the candidate SHA (now reachable in canonical)."""
+    for name, content in files.items():
+        p = os.path.join(seed, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(content)
+    gitops.git("add", "-A", cwd=seed)
+    gitops.git("-c", "user.email=t@t", "-c", "user.name=t",
+               "commit", "-m", message, cwd=seed)
+    sha = gitops.git("rev-parse", "HEAD", cwd=seed)
+    gitops.git("push", "origin",
+               f"HEAD:{gitops.attempt_ref(attempt_id)}", cwd=seed)
+    return sha

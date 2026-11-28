@@ -151,6 +151,11 @@ def dispatch_pass(conn, project_id, runners: dict, *, now=None):
         if runner is None:
             waiting.append((task["task_id"], "no-runner"))
             continue
+        unstaged = [d for d in json.loads(task["dependencies"])
+                    if not _dep_staged(conn, task["project_id"], d)]
+        if unstaged:
+            waiting.append((task["task_id"], f"dependency-unstaged:{unstaged}"))
+            continue
         try:
             with tx(conn):
                 attempt, reason = reserve(conn, task, now=now)
@@ -186,6 +191,13 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         task = conn.execute(
             "SELECT active_fence FROM tasks WHERE task_id=? AND task_revision=?",
             (att["task_id"], att["task_revision"])).fetchone()
+        latest = conn.execute(
+            "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?",
+            (att["task_id"],)).fetchone()["r"]
+        if latest != att["task_revision"]:
+            raise FenceError(
+                f"attempt {attempt_id} is on superseded revision "
+                f"r{att['task_revision']} (current r{latest})")
         if att["state"] not in ("running", "waiting_decision"):
             raise FenceError(f"attempt {attempt_id} is {att['state']}")
         if att["fence"] != task["active_fence"]:
@@ -261,6 +273,14 @@ def reconcile(conn, runners: dict, *, now=None):
                          attempt_id=att["attempt_id"],
                          payload=json.dumps({"probe": probe}), now=now)
     return report
+
+
+def _dep_staged(conn, project_id, dep_task_id):
+    row = conn.execute(
+        "SELECT status FROM tasks WHERE task_id=? AND project_id=?"
+        " ORDER BY task_revision DESC LIMIT 1",
+        (dep_task_id, project_id)).fetchone()
+    return row is not None and row["status"] in ("staged", "delivered")
 
 
 def release_slots(conn, attempt_id):

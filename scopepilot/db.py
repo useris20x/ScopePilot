@@ -154,7 +154,81 @@ CREATE TABLE events (
 CREATE INDEX idx_events_project ON events(project_id);
 """
 
-MIGRATIONS = {1: SCHEMA_V1}
+SCHEMA_V2 = """
+ALTER TABLE tasks ADD COLUMN criterion_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN repair_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN reviews_used INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE check_definitions (
+    check_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    argv TEXT NOT NULL,
+    fixture_digest TEXT NOT NULL DEFAULT '',
+    env_digest TEXT NOT NULL DEFAULT '',
+    timeout_s INTEGER NOT NULL DEFAULT 60,
+    expected_exit INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (check_id, version)
+);
+
+CREATE TABLE check_results (
+    result_id TEXT PRIMARY KEY,
+    check_id TEXT NOT NULL,
+    check_version INTEGER NOT NULL,
+    sha TEXT NOT NULL,
+    env_digest TEXT,
+    fixture_digest TEXT,
+    exit_status INTEGER,
+    log_digest TEXT,
+    ran_at TEXT,
+    runner TEXT
+);
+CREATE INDEX idx_check_results_sha ON check_results(sha);
+
+CREATE TABLE verdicts (
+    verdict_id TEXT PRIMARY KEY,
+    review_job_id TEXT NOT NULL,
+    gate TEXT NOT NULL CHECK (gate IN
+        ('plan', 'task', 'integration', 'milestone')),
+    project_id TEXT NOT NULL,
+    subject_revision TEXT NOT NULL,
+    criteria_revision TEXT NOT NULL,
+    base_sha TEXT,
+    candidate_sha TEXT,
+    evidence_manifest_digest TEXT,
+    verdict TEXT NOT NULL CHECK (verdict IN
+        ('PASS', 'CHANGES_REQUIRED', 'INCONCLUSIVE')),
+    criterion_evidence TEXT NOT NULL DEFAULT '{}',
+    findings TEXT NOT NULL DEFAULT '[]',
+    adjudicates TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE decisions (
+    question_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    decision_class TEXT NOT NULL CHECK (decision_class IN
+        ('implementation', 'technical', 'product', 'owner')),
+    authority_ref TEXT,
+    owner TEXT NOT NULL,
+    options TEXT NOT NULL DEFAULT '[]',
+    recommendation TEXT,
+    default_action TEXT,
+    default_authorized INTEGER NOT NULL DEFAULT 0,
+    deadline REAL,
+    affected_tasks TEXT NOT NULL DEFAULT '[]',
+    condition TEXT,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'answered', 'defaulted', 'cancelled')),
+    answer TEXT,
+    answered_by TEXT,
+    answered_at REAL,
+    created_at TEXT NOT NULL
+);
+"""
+
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2}
 
 
 def connect(data_dir: str) -> sqlite3.Connection:
