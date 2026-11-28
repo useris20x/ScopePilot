@@ -4,7 +4,7 @@ import os
 import sys
 
 from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import promotion, scheduler, verifier
+from . import milestone, promotion, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -166,6 +166,14 @@ def main(argv=None):
     sp = sub.add_parser("publish")
     sp.add_argument("--project", required=True)
     sp.add_argument("--milestone-rev", required=True)
+
+    sp = sub.add_parser("milestone")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("accept")
+    c.add_argument("--project", required=True)
+    c.add_argument("--milestone-rev", required=True)
+    c.add_argument("--journey-check")
+    c.add_argument("--by", default="pm")
 
     sp = sub.add_parser("promotion")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -356,6 +364,13 @@ def _dispatch(args, conn, clock):
             conn, canon=f"{args.data_dir}/repos/{args.project}.git",
             project_id=args.project,
             milestone_revision=args.milestone_rev, now=now)}
+
+    if args.cmd == "milestone" and args.sub == "accept":
+        return {"intent_id": milestone.accept(
+            conn, canon=f"{args.data_dir}/repos/{args.project}.git",
+            workdirs_dir=f"{args.data_dir}/workdirs",
+            project_id=args.project, milestone_revision=args.milestone_rev,
+            journey_check=args.journey_check, accepted_by=args.by, now=now)}
 
     if args.cmd == "promotion" and args.sub == "reconcile":
         repos = f"{args.data_dir}/repos"

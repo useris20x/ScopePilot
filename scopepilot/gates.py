@@ -71,18 +71,26 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
                    now=None):
     """Consume a Critic verdict. Stale SHAs, wrong subjects, superseded
     criteria revisions and missing criterion coverage are rejected (§5)."""
-    task_id, rev = _parse_subject(subject_revision)
-    task = conn.execute(
-        "SELECT * FROM tasks WHERE task_id=? AND task_revision=?"
-        " AND project_id=?", (task_id, rev, project_id)).fetchone()
-    if task is None:
-        raise Conflict(f"verdict subject {subject_revision} not found")
-    latest = conn.execute(
-        "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?"
-        " AND project_id=?", (task_id, project_id)).fetchone()["r"]
-    if int(criteria_revision) != latest:
-        raise Conflict(
-            f"verdict on prior criteria revision {criteria_revision}")
+    if gate == "task":
+        task_id, rev = _parse_subject(subject_revision)
+        task = conn.execute(
+            "SELECT * FROM tasks WHERE task_id=? AND task_revision=?"
+            " AND project_id=?", (task_id, rev, project_id)).fetchone()
+        if task is None:
+            raise Conflict(f"verdict subject {subject_revision} not found")
+        latest = conn.execute(
+            "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?"
+            " AND project_id=?", (task_id, project_id)).fetchone()["r"]
+        if int(criteria_revision) != latest:
+            raise Conflict(
+                f"verdict on prior criteria revision {criteria_revision}")
+    else:
+        # other gates name their own subject (milestone rev, plan digest);
+        # the criteria revision is that same subject's revision
+        task, task_id, rev = None, subject_revision, 0
+        if str(criteria_revision) != subject_revision:
+            raise Conflict(
+                f"verdict on prior criteria revision {criteria_revision}")
     if adjudicates is not None:
         prior = conn.execute(
             "SELECT 1 FROM verdicts WHERE verdict_id=?", (adjudicates,)
@@ -114,8 +122,8 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
             if missing:
                 raise Conflict(
                     f"PASS lacks evidence for criteria {missing}")
-    if verdict == "INCONCLUSIVE" and task["reviews_used"] >= 1:
-        raise Conflict("review retry allowance exhausted")
+        if verdict == "INCONCLUSIVE" and task["reviews_used"] >= 1:
+            raise Conflict("review retry allowance exhausted")
     vid = f"v-{uuid.uuid4().hex[:8]}"
     with tx(conn):
         conn.execute(

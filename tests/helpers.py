@@ -89,9 +89,11 @@ def make_repo(tmp_path, files=None):
     return canon, head, seed
 
 
-def push_candidate(seed, attempt_id, files, message="candidate"):
+def push_candidate(seed, attempt_id, files, message="candidate", base=None):
     """Commit files in the seed workdir and push to the attempt namespace.
     Returns the candidate SHA (now reachable in canonical)."""
+    if base:
+        gitops.git("checkout", "-B", f"att-{attempt_id}", base, cwd=seed)
     for name, content in files.items():
         p = os.path.join(seed, name)
         os.makedirs(os.path.dirname(p), exist_ok=True)
