@@ -1,0 +1,125 @@
+# ScopePilot
+
+A local coordinator that orchestrates coding agents (PM, Architect,
+Worker, Critic) against an approved project goal — and only lets work
+ship after it passes independent, versioned gates.
+
+The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
+(which names the system "Goalweave"). Status: **all four spec increments
+implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
+
+## What it does
+
+- **Accounts** — enroll/verify/drain/revoke provider accounts with role +
+  backend grants, assurance levels, capacity, cooldowns. Dispatch picks an
+  *exact* account or a named *pool* member — an exact selector never
+  silently falls back.
+- **Scheduling** — one atomic transaction reserves the account slot, the
+  global worker slot, a monotonic **fence**, and the dispatch intent.
+  After a crash, `reconcile` reattaches, releases, or quarantines attempts
+  based on runner evidence.
+- **Contracts** — versioned task contracts (goal → milestone → task →
+  criterion → check → evidence). Dependency cycles, cross-project deps and
+  outcome-less tasks are rejected. Revising a task invalidates old
+  verdicts and fences.
+- **Decisions** — four authority classes; deadline-based defaults fire
+  only when authorized. Pausing a task stops execution and frees its slot
+  so unrelated work keeps moving.
+- **Trusted verification** — check definitions live in coordinator state,
+  never in the worker-writable tree. Checks run in throwaway worktrees
+  with a scrubbed environment; results bind to
+  SHA + check + env + fixture digests.
+- **Gates** — submissions are validated for ancestry and allowed-path
+  scope *before* checks run. Critic verdicts (PASS / CHANGES_REQUIRED /
+  INCONCLUSIVE) are rejected on stale SHAs, wrong subjects, superseded
+  criteria revisions and missing criterion coverage. Disputes get exactly
+  one adjudication.
+- **Git promotion** — workers push only into `refs/scopepilot/attempts/*`
+  (enforced by an update hook). Approved candidates integrate serially
+  into `refs/heads/staging`. Publication to `refs/heads/accepted` is a
+  compare-and-swap plus a unique marker ref in one git transaction, and is
+  reconciled after interruption. Backup/restore covers DB + repos.
+- **Handoff** — an attempt can be fenced and re-queued under a new fence
+  for a supervised backend (AO-style), which submits through identical
+  gates after operator attach.
+
+## How a release flows
+
+```text
+task add → plan approve → run start          (proposed → eligible → reserved → running)
+worker pushes candidate → attempt submit     (fence + idempotency check)
+submission verify                            (ancestry + scope + mandatory checks)
+gate verdict --gate task ... --verdict PASS  (critic)
+integrate                                    (serial merge → staging ref)
+gate verdict --gate milestone ...            (bound to exact staging SHA)
+milestone accept --journey-check ... --by pm (journey check → PM accept → CAS publish)
+receipt --project ...                        (immutable event log)
+```
+
+Every transition writes one atomic DB outcome and an event; `receipt`
+shows the whole chain (`task.proposed → … → promotion.applied`).
+
+## Quick start
+
+```sh
+python3 -m scopepilot --data-dir .scopepilot project create \
+  --id notes-b --owner you --goal-rev G1
+python3 -m scopepilot --data-dir .scopepilot account enroll \
+  --id worker-a --alias wa --provider claude --harness claude-code \
+  --owner you --grant notes-b:worker:fake
+python3 -m scopepilot --data-dir .scopepilot account verify \
+  --id worker-a --assurance operator-attested
+python3 -m scopepilot --data-dir .scopepilot task add ...
+python3 -m scopepilot --data-dir .scopepilot plan approve --project notes-b --milestone-rev M1
+python3 -m scopepilot --data-dir .scopepilot run start --project notes-b
+python3 -m scopepilot --data-dir .scopepilot run status --project notes-b
+```
+
+There is no daemon — each CLI invocation is one coordinator action over
+the SQLite data dir. Full walkthrough of every command is in the repo
+history (`git log`) and exercised end-to-end by
+`tests/test_d_release.py`.
+
+## Tests
+
+```sh
+python3 -m pytest tests/ -m "not live"   # everything (41 tests)
+python3 -m pytest tests/ -m smoke        # S1 only
+```
+
+Markers mirror spec §9: `smoke`, `unit`, `integration`, `live`.
+Integration tests use real `git`, real SQLite, disposable repos,
+`FakeClock` for controlled time and `FakeRunner` — a provider double that
+persists on disk so it survives simulated coordinator restarts.
+
+## Not done / caveats
+
+- `acpx` and `Orchestrator.inc` runners are stubs: neither is installed
+  here, and adapters must be built against pinned real versions
+  (spec §6.2/§6.3). Until then only the `fake` backend launches.
+- Verifier executes checks as the current uid with a scrubbed env
+  (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
+- Live release evidence (real accounts, second-workstation AO handoff,
+  canaries, provider-verified assurance) is pending by design — it needs
+  credentials, not more code.
+- Distributed scheduling, dashboards, transcript sync and provider
+  failover are out of scope per the spec.
+
+## Layout
+
+```
+scopepilot/
+  db.py         schema v1-v3, migrations, tx, sqlite backup
+  accounts.py   registry, grants, pools, selection
+  scheduler.py  slots, fences, dispatch intents, submissions, reconcile
+  contracts.py  task contracts, dep validation, plan approval
+  decisions.py  decision classes, deadlines, defaults
+  verifier.py   trusted checks + result binding
+  gates.py      submission pipeline + critic verdicts
+  handoff.py    fence+queue successor, operator attach
+  promotion.py  staging integrate, CAS publish, backup/restore
+  milestone.py  milestone gate → publish
+  runners.py    Runner protocol, FakeRunner, AcpxRunner stub
+  cli.py        `scopepilot` command
+tests/          helpers.py + S/U/I/D test files
+```
