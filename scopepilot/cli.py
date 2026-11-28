@@ -4,7 +4,7 @@ import os
 import sys
 
 from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import milestone, promotion, scheduler, verifier
+from . import milestone, promotion, readiness, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -203,6 +203,10 @@ def main(argv=None):
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
     c.add_argument("--project", required=True)
+    c = sub.add_parser("readiness")
+    c.add_argument("--canary", action="store_true",
+                   help="run authenticated acpx canaries (opt-in; "
+                        "default records canary_result=skipped)")
 
     args = p.parse_args(argv)
     clock = Clock()
@@ -441,6 +445,10 @@ def _dispatch(args, conn, clock):
             "SELECT event_id, kind, actor, attempt_id, payload, created_at"
             " FROM events WHERE project_id=? ORDER BY event_id",
             (args.project,))]
+
+    if args.cmd == "readiness":
+        return readiness.run_readiness(conn, args.data_dir,
+                                       canary=args.canary, now=now)
     raise ScopePilotError(f"unknown command {args.cmd} {args.sub}")
 
 

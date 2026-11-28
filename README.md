@@ -6,7 +6,9 @@ ship after it passes independent, versioned gates.
 
 The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
 (which names the system "Goalweave"). Status: **all four spec increments
-implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
+implemented at engineering-evidence level — 134 tests (133 non-live plus
+one `live`-marked acpx canary), covering S1/S2, U1–U3, I1–I4/I6/I8, the
+project template, usage limits and the release scenario.**
 
 ## What it does
 
@@ -28,6 +30,13 @@ implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
   `LocalRunner`: pid-tracked spawn, `{packet}` prompt templating,
   cancel/collect. `account discover --enroll` probes PATH and registers
   them.
+- **acpx backend** — `AcpxRunner` runs unattended attempts through the
+  installed `acpx` 0.23.0 (`ao` 0.15.6 is probed for readiness reports):
+  pinned-version check, per-account HOME/profile, allowlisted env,
+  attempt-scoped sessions and candidate refs, verified cancel.
+  `scopepilot readiness` records per-account adapter/AO versions, backend
+  readiness and canary result as `readiness.probe` events; `--canary`
+  opts into the authenticated subscription-model canary.
 - **Scheduling** — one atomic transaction reserves the account slot, the
   global worker slot, a monotonic **fence**, and the dispatch intent.
   After a crash, `reconcile` reattaches, releases, or quarantines attempts
@@ -97,20 +106,26 @@ history (`git log`) and exercised end-to-end by
 ## Tests
 
 ```sh
-python3 -m pytest tests/ -m "not live"   # everything (41 tests)
-python3 -m pytest tests/ -m smoke        # S1 only
+python3 -m pytest tests/ -m "not live"   # everything (133 tests)
+python3 -m pytest tests/ -m smoke        # S1 + live canary (skips unless enrolled)
+python3 -m pytest tests/ -m live         # acpx canary only
 ```
 
 Markers mirror spec §9: `smoke`, `unit`, `integration`, `live`.
 Integration tests use real `git`, real SQLite, disposable repos,
 `FakeClock` for controlled time and `FakeRunner` — a provider double that
-persists on disk so it survives simulated coordinator restarts.
+persists on disk so it survives simulated coordinator restarts. The acpx
+adapter is covered by unit tests against a fake `acpx` binary plus
+integration tests with real processes (I1 account isolation). The `live`
+canary needs `SCOPEPILOT_LIVE_CANARY=1` and
+`SCOPEPILOT_LIVE_ACPX_PROFILE=<enrolled profile dir>`; it skips otherwise.
 
 ## Not done / caveats
 
-- `acpx` and `Orchestrator.inc` runners are stubs: neither is installed
-  here, and adapters must be built against pinned real versions
-  (spec §6.2/§6.3). Until then only the `fake` backend launches.
+- The Orchestrator.inc (AO) runner is not implemented: `ao` 0.15.6 is
+  installed and its version is reported by `readiness`, but supervised
+  handoff remains operator-driven (spec §6.3; the AO runner is milestone
+  M2).
 - Verifier executes checks as the current uid with a scrubbed env
   (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
 - Live release evidence (real accounts, second-workstation AO handoff,
@@ -133,7 +148,8 @@ scopepilot/
   handoff.py    fence+queue successor, operator attach
   promotion.py  staging integrate, CAS publish, backup/restore
   milestone.py  milestone gate → publish
-  runners.py    Runner protocol, FakeRunner, AcpxRunner stub
+  runners.py    Runner protocol, FakeRunner, LocalRunner, AcpxRunner
+  readiness.py  S2 probes: adapter/AO versions, backend readiness, canary
   cli.py        `scopepilot` command
 tests/          helpers.py + S/U/I/D test files
 ```
