@@ -127,6 +127,7 @@ class LocalRunner:
                 for a in shlex.split(launcher)]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                "HOME": os.environ.get("HOME", "/tmp"),
+               "TERM": os.environ.get("TERM", "xterm"),
                "SCOPEPILOT_PACKET": json.dumps(packet)}
         proc = subprocess.Popen(
             argv, env=env, stdin=subprocess.DEVNULL,
