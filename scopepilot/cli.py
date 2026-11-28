@@ -1,14 +1,18 @@
 import argparse
 import json
 import os
+import re
+import shutil
 import sys
 
 from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import milestone, promotion, scheduler, verifier
+from . import milestone, promotion, readiness, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
 from .runners import AcpxRunner, FakeRunner
+
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 def main(argv=None):
@@ -203,6 +207,10 @@ def main(argv=None):
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
     c.add_argument("--project", required=True)
+    c = sub.add_parser("readiness")
+    c.add_argument("--canary", action="store_true",
+                   help="run authenticated acpx canaries (opt-in; "
+                        "default records canary_result=skipped)")
 
     args = p.parse_args(argv)
     clock = Clock()
@@ -236,10 +244,27 @@ def _dispatch(args, conn, clock):
 
     if args.cmd == "account":
         if args.sub == "enroll":
+            if not _ACCOUNT_ID_RE.match(args.id):
+                raise ValueError(f"invalid account_id: {args.id!r}")
+            acpx_base = os.path.abspath(os.path.join(args.data_dir, "profiles", "acpx"))
+            home = os.path.join(acpx_base, args.id, "home")
+            abs_home = os.path.abspath(home)
+            if not abs_home.startswith(acpx_base + os.sep):
+                raise ValueError(f"account home path traversal: {args.id!r}")
             accounts.enroll(conn, account_id=args.id, provider=args.provider,
                             harness=args.harness, alias=args.alias,
                             owner=args.owner, credential_ref=args.credential_ref,
                             capacity=args.capacity, now=now)
+            if args.credential_ref:
+                os.makedirs(os.path.dirname(abs_home), exist_ok=True)
+                if os.path.islink(abs_home) or os.path.exists(abs_home):
+                    if os.path.islink(abs_home):
+                        os.unlink(abs_home)
+                    elif os.path.isdir(abs_home):
+                        shutil.rmtree(abs_home)
+                    else:
+                        os.remove(abs_home)
+                os.symlink(os.path.abspath(args.credential_ref), abs_home)
             if args.launcher:
                 conn.execute("UPDATE accounts SET launcher=? WHERE account_id=?",
                              (args.launcher, args.id))
@@ -441,6 +466,10 @@ def _dispatch(args, conn, clock):
             "SELECT event_id, kind, actor, attempt_id, payload, created_at"
             " FROM events WHERE project_id=? ORDER BY event_id",
             (args.project,))]
+
+    if args.cmd == "readiness":
+        return readiness.run_readiness(conn, args.data_dir,
+                                       canary=args.canary, now=now)
     raise ScopePilotError(f"unknown command {args.cmd} {args.sub}")
 
 

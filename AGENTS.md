@@ -20,16 +20,39 @@ evidence is still open.
 - D: milestone gate (journey check + verdict + PM accept → publish),
   notes release scenario in `tests/test_d_release.py`.
 
-`acpx` and `ao` are not installed on this machine — `AcpxRunner` is a stub
-that raises until the pinned version is enrolled. Do not build adapter
-internals against undocumented behavior.
+M1 replaced the `AcpxRunner` stub with a real adapter: `acpx` 0.23.0 and
+`ao` 0.15.6 are installed, and `start` refuses unless `acpx --version`
+reports the pinned 0.23.0. The runner spawns `acpx --format json` with the
+`opencode` agent, session `sp-<account>-<attempt>`, an absolute `--cwd`
+(the isolated per-attempt worktree clone), and an allowlisted env;
+`cancel` verifies child termination. Every worker process runs inside
+`scopepilot/sandbox.py` (D-12): a rootless `bwrap` namespace
+(`--unshare-user --uid 1500`, private pid/ipc/uts/cgroup namespaces,
+shared network) whose rootfs starts empty — only the attempt's worktree
+and push inbox are bound read-write, plus fixed read-only executable
+roots. HOME is a per-attempt `<inbox>/home` created inside the bound
+inbox; the child environment is the fixed `TRUSTED_ENV` allowlist (env
+values that look like credential material are refused outright). A
+detached supervisor sanitizes provider output (canaries/secrets never
+reach logs), harvests events, and writes a durable `exit_code` file so
+`collect`/`probe` recover evidence across coordinator restarts. There is
+still no AO runner — supervised handoff stays operator-driven.
+
+`scopepilot readiness` (S2) probes every enrolled account holding an
+`acpx`/`local` backend grant and appends one `readiness.probe` event per
+record: adapter and AO versions, backend readiness, profile/launcher
+checks, assurance and `canary_result` (`ok`/`failed`/`skipped`), printed
+as JSON. `--canary` opts into the authenticated acpx canary (pinned
+`opencode` agent, `opencode-go/*` subscription model only). Live provider
+evidence remains open.
 
 ## Commands
 
 ```sh
 python3 -m pytest tests/ -m "not live"   # all engineering tests
-python3 -m pytest tests/ -m smoke        # S1 readiness only
+python3 -m pytest tests/ -m smoke        # S1 (+ live canary, skips unenrolled)
 python3 -m scopepilot --data-dir .scopepilot <cmd>   # CLI
+python3 -m scopepilot --data-dir .scopepilot readiness [--canary]  # S2 probes
 ```
 
 Test layout mirrors spec §9: `smoke`, `unit`, `integration`, `live`.
@@ -43,7 +66,25 @@ Test layout mirrors spec §9: `smoke`, `unit`, `integration`, `live`.
   slots are rows in `worker_slots`. Reservation claims both atomically.
 - Submission authority = attempt.fence == task.active_fence. Stop/revoke/
   handoff bumps the fence; late submissions raise FenceError.
-- A quarantined attempt keeps its slots until evidence resolves it.
+- A quarantined attempt keeps its slots until evidence resolves it; a
+  stripped hold is re-bound by the next `reserve`/`reconcile`
+  (`_restore_pending_quarantines`/`_ensure_quarantined_slots`), and task
+  recycling never clobbers a live successor (`_recycle_task_if_unclaimed`).
+- Every reservation carries an authorized `deadline_at` — the project's
+  `attempt_seconds_limit` or `DEFAULT_ATTEMPT_SECONDS_LIMIT` (3600 s);
+  a missing/non-positive deadline fails closed before `runner.start`.
+- The dispatch packet is digest-bound (`packet_digest`): task identity,
+  outcome/journey, the approved `task_spec` text (from `sot_path` or the
+  canonical repo at `base_sha`), allowed paths, criteria and the
+  `check_definitions` argv/exit specs — drift aborts the launch.
+- Worker pushes go to a per-attempt inbox `<data>/inbox/<att>.git`
+  (origin fetch AND push URLs both point there; the clone never spells
+  the canonical path). Its `update` hook admits only
+  `refs/scopepilot/attempts/<att>/*`; `pre-receive` mirrors into
+  canonical before accepting on the host — inside the sandbox canonical
+  is unmounted, so `submit_candidate`/`reconcile` mirror inbox →
+  canonical (`_mirror_attempt_inbox`), failing closed if the candidate
+  SHA is absent.
 - Coordinator-owned refs (staging/accepted) are written only by local
   `update-ref`/`fetch` inside the canonical repo; pushes land only in
   `refs/scopepilot/attempts/*` or `refs/scopepilot/checkpoints/*`

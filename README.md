@@ -6,10 +6,12 @@ ship after it passes independent, versioned gates.
 
 The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
 (which names the system "Goalweave"). Status: **all four spec increments
-implemented at engineering-evidence level — 234 tests, S1/U1–U3/I2–I11,
-plus M3 autopilot daemon, change-only alerts and full scheduler wiring
-(structured role output, failover, verification, critic pipeline, serial
-staging integration), and M4 policy-as-data, quota probes and the spend guard.**
+implemented at engineering-evidence level, covering S1/S2, U1–U3, I1–I11,
+the project template, usage limits, the D-12 worker sandbox, the release
+scenario, plus M3 autopilot daemon, change-only alerts and full scheduler
+wiring (structured role output, failover, verification, critic pipeline,
+serial staging integration), and M4 policy-as-data, quota probes and the
+spend guard.**
 
 ## What it does
 
@@ -31,10 +33,31 @@ staging integration), and M4 policy-as-data, quota probes and the spend guard.**
   `LocalRunner`: pid-tracked spawn, `{packet}` prompt templating,
   cancel/collect. `account discover --enroll` probes PATH and registers
   them.
+- **acpx backend** — `AcpxRunner` runs unattended attempts through the
+  installed `acpx` 0.23.0 (`ao` 0.15.6 is probed for readiness reports):
+  pinned-version check, attempt-scoped sessions and candidate refs,
+  verified cancel. Every worker runs inside `scopepilot/sandbox.py` —
+  a rootless `bwrap` namespace (D-12): uid 1500, private pid/ipc/uts/
+  cgroup namespaces with shared network, an empty rootfs where only the
+  attempt's worktree and push inbox are bound read-write, a per-attempt
+  HOME at `<inbox>/home`, and a fixed `TRUSTED_ENV` child allowlist that
+  refuses credential-looking values. A detached supervisor sanitizes
+  provider output and persists the exit code durably, so `probe`/
+  `collect` recover evidence across coordinator restarts.
+  `scopepilot readiness` records per-account adapter/AO versions, backend
+  readiness and canary result as `readiness.probe` events; `--canary`
+  opts into the authenticated subscription-model canary.
 - **Scheduling** — one atomic transaction reserves the account slot, the
-  global worker slot, a monotonic **fence**, and the dispatch intent.
-  After a crash, `reconcile` reattaches, releases, or quarantines attempts
-  based on runner evidence.
+  global worker slot, a monotonic **fence**, an authorized `deadline_at`
+  (the project's `attempt_seconds_limit` or a mandatory 3600 s default),
+  and the dispatch intent. The start request carries an immutable,
+  digest-bound packet: task identity, the approved `task_spec` text
+  resolved from `sot_path` or the canonical repo at `base_sha`,
+  outcome/journey, allowed paths, criteria and the concrete
+  `check_definitions` argv — drift between reserve and launch aborts the
+  launch. After a crash, `reconcile` reattaches, releases, or quarantines
+  attempts based on runner evidence; ambiguous launches hold their slots
+  quarantined until termination is proven.
 - **Contracts** — versioned task contracts (goal → milestone → task →
   criterion → check → evidence). Dependency cycles, cross-project deps and
   outcome-less tasks are rejected. Revising a task invalidates old
@@ -51,8 +74,15 @@ staging integration), and M4 policy-as-data, quota probes and the spend guard.**
   INCONCLUSIVE) are rejected on stale SHAs, wrong subjects, superseded
   criteria revisions and missing criterion coverage. Disputes get exactly
   one adjudication.
-- **Git promotion** — workers push only into `refs/scopepilot/attempts/*`
-  (enforced by an update hook). Approved candidates integrate serially
+- **Git promotion** — workers push only into a per-attempt inbox
+  (`<data>/inbox/<attempt>.git`; the clone's origin fetch *and* push URLs
+  point there, so it never spells the canonical path) whose update hook
+  admits only `refs/scopepilot/attempts/<attempt>/*`. On the host a
+  `pre-receive` hook mirrors accepted refs into canonical *before* the
+  push is accepted; inside the D-12 sandbox canonical is unmounted, so
+  the coordinator mirrors inbox → canonical in `submit_candidate`/
+  `reconcile`, failing closed when the candidate SHA is absent. Approved
+  candidates integrate serially
   into `refs/heads/staging`. Publication to `refs/heads/accepted` is a
   compare-and-swap plus a unique marker ref in one git transaction, and is
   reconciled after interruption. Backup/restore covers DB + repos.
@@ -368,20 +398,26 @@ and exercised end-to-end by `tests/test_d_release.py` and `tests/test_m3_tick.py
 ## Tests
 
 ```sh
-python3 -m pytest tests/ -m "not live"   # everything (234 tests)
-python3 -m pytest tests/ -m smoke        # S1 only
+python3 -m pytest tests/ -m "not live"   # everything non-live
+python3 -m pytest tests/ -m smoke        # S1 + live canary (skips unless enrolled)
+python3 -m pytest tests/ -m live         # acpx canary only
 ```
 
 Markers mirror spec §9: `smoke`, `unit`, `integration`, `live`.
 Integration tests use real `git`, real SQLite, disposable repos,
 `FakeClock` for controlled time and `FakeRunner` — a provider double that
-persists on disk so it survives simulated coordinator restarts.
+persists on disk so it survives simulated coordinator restarts. The acpx
+adapter is covered by unit tests against a fake `acpx` binary plus
+integration tests with real processes (I1 account isolation). The `live`
+canary needs `SCOPEPILOT_LIVE_CANARY=1` and
+`SCOPEPILOT_LIVE_ACPX_PROFILE=<enrolled profile dir>`; it skips otherwise.
 
 ## Not done / caveats
 
-- `acpx` and `Orchestrator.inc` runners are stubs: neither is installed
-  here, and adapters must be built against pinned real versions
-  (spec §6.2/§6.3). Until then only the `fake` backend launches.
+- The Orchestrator.inc (AO) runner is not implemented: `ao` 0.15.6 is
+  installed and its version is reported by `readiness`, but supervised
+  handoff remains operator-driven (spec §6.3; the AO runner is milestone
+  M2).
 - Verifier executes checks as the current uid with a scrubbed env
   (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
 - Live release evidence (real accounts, second-workstation AO handoff,
@@ -404,7 +440,9 @@ scopepilot/
   handoff.py    fence+queue successor, operator attach
   promotion.py  staging integrate, CAS publish, backup/restore
   milestone.py  milestone gate → publish
-  runners.py    Runner protocol, FakeRunner, AcpxRunner stub
+  runners.py    Runner protocol, FakeRunner, LocalRunner, AcpxRunner
+  sandbox.py    D-12 rootless bwrap worker sandbox (uid 1500, empty rootfs)
+  readiness.py  S2 probes: adapter/AO versions, backend readiness, canary
   outputs.py    role-output parse/bind/classify
   autopilot.py  9-step tick kernel, daemon loop, pid lock, CLI
   alerts.py     change-only state digests + alert emission
