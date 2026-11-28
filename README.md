@@ -16,6 +16,13 @@ implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
   silently falls back. Per-account `enable`/`disable`, and usage caps:
   rolling-5h and weekly attempt-seconds limits plus a per-project seconds
   budget so one project can't burn the quota (`account usage` reports).
+- **Project template** — `project create` always materializes the shipped
+  skeleton (`scopepilot/templates/project`, from
+  `ScopePilot_Project_Template.zip`) into `<data>/sot/<id>` as a fresh git
+  repo: kickoff gates, brief, sources-of-truth table, ADR/risk registers,
+  implementation plan, task packets, check register, runbook. `project.json`
+  is stamped with the project id; the content digest and template commit
+  SHA are recorded on the project row.
 - **Local agents** — backend `local` runs enrolled localhost CLIs
   (claude, devin, antigravity, kiro-cli, codex, opencode, windsurf) through
   `LocalRunner`: pid-tracked spawn, `{packet}` prompt templating,

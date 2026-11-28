@@ -310,6 +310,7 @@ ALTER TABLE tasks_new RENAME TO tasks;
 SCHEMA_V5 = """
 ALTER TABLE projects ADD COLUMN sot_path TEXT;
 ALTER TABLE projects ADD COLUMN template_digest TEXT;
+ALTER TABLE projects ADD COLUMN sot_base_sha TEXT;
 """
 
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
