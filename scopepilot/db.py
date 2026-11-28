@@ -307,7 +307,13 @@ DROP TABLE tasks;
 ALTER TABLE tasks_new RENAME TO tasks;
 """
 
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
+SCHEMA_V5 = """
+ALTER TABLE projects ADD COLUMN sot_path TEXT;
+ALTER TABLE projects ADD COLUMN template_digest TEXT;
+"""
+
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
+              5: SCHEMA_V5}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

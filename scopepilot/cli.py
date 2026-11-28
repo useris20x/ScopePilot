@@ -24,6 +24,8 @@ def main(argv=None):
     c.add_argument("--goal-rev", required=True)
     c.add_argument("--outcome", default="")
     c.add_argument("--journey", default="")
+    c.add_argument("--template", help="skeleton dir (default: built-in)")
+    c.add_argument("--sot-dir", help="source-of-truth destination")
 
     sp = sub.add_parser("account")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -219,13 +221,17 @@ def main(argv=None):
 def _dispatch(args, conn, clock):
     now = clock.now()
     if args.cmd == "project" and args.sub == "create":
+        from . import template
+        sot = args.sot_dir or f"{args.data_dir}/sot/{args.id}"
+        digest = template.materialize(sot, args.id, args.template)
         conn.execute(
             "INSERT INTO projects (project_id, owner, goal_revision, outcome,"
-            " journey, created_at) VALUES (?,?,?,?,?,?)",
+            " journey, sot_path, template_digest, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
             (args.id, args.owner, args.goal_rev, args.outcome, args.journey,
-             str(now)))
+             sot, digest, str(now)))
         gitops.init_canonical(f"{args.data_dir}/repos", args.id)
-        return {"project_id": args.id}
+        return {"project_id": args.id, "sot": sot, "digest": digest}
 
     if args.cmd == "account":
         if args.sub == "enroll":

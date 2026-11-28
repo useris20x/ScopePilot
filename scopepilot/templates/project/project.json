@@ -1,0 +1,14 @@
+{
+  "template_version": 1,
+  "project_id": null,
+  "owner_principal": null,
+  "accepted_ref": "refs/heads/main",
+  "staging_ref_prefix": "refs/heads/staging/",
+  "authorized_policy_ref": null,
+  "approved_brief_revision": null,
+  "trusted_verification_profile": null,
+  "backends": {
+    "unattended": "acpx",
+    "supervised": "orchestrator.inc"
+  }
+}
