@@ -1,0 +1,40 @@
+# ScopePilot default policy: role routing, critic tiers, caps, deadlines
+# and spend limits. spend_limit_usd = 0 refuses every paid model.
+
+spend_limit_usd = 0
+
+[roles]
+pm = { mode = "pool", name = "pms" }
+architect = { mode = "pool", name = "architects" }
+worker = { mode = "pool", name = "workers" }
+critic = { mode = "pool", name = "critics" }
+
+[tiers]
+A = "critics-a"
+B = "critics"
+C = "none"
+
+[caps.agents]
+devin = 2
+devin-kk = 1
+agy = 2
+
+[caps.pools]
+workers = 4
+critics = 2
+
+[deadlines]
+milestone = 8
+task = 3
+critic = 2
+
+[models]
+"swe-2-high" = { paid = false }
+"swe-2-flash-high" = { paid = false }
+"gemini-3.8-flash-high" = { paid = false }
+"gemini-4-argon" = { paid = false }
+"gpt-6.1-terra" = { paid = false }
+"qwen3.5:9b" = { paid = false }
+"swe-2-high-lightning" = { paid = true }
+"claude-opus-5-5-api" = { paid = true }
+"gpt-4o-paid" = { paid = true }

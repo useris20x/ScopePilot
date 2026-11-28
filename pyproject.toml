@@ -17,9 +17,12 @@ scopepilot = "scopepilot.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["scopepilot*"]
+exclude = ["scopepilot.__pycache__", "scopepilot.*.__pycache__"]
+namespaces = true
 
 [tool.setuptools.package-data]
 "scopepilot.schemas" = ["*.schema.json"]
+"scopepilot.templates" = ["policy.toml"]
 
 [tool.pytest.ini_options]
 markers = [

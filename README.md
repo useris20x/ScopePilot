@@ -6,9 +6,10 @@ ship after it passes independent, versioned gates.
 
 The contract it implements is [`Technical_Specification.md`](Technical_Specification.md)
 (which names the system "Goalweave"). Status: **all four spec increments
-implemented at engineering-evidence level — 135 tests, S1/U1–U3/I2–I11,
+implemented at engineering-evidence level — 200 tests, S1/U1–U3/I2–I11,
 plus structured role output (schemas, parser, failure classification,
-pool failover) pending its M3 scheduler wiring.**
+pool failover) pending its M3 scheduler wiring, and M4 policy-as-data,
+quota probes and the spend guard.**
 
 ## What it does
 
@@ -136,6 +137,70 @@ yet wired into `scheduler.py`/`cli.py` — today no coordinator code calls
 runner collection → parse/bind → classify → failover-dispatch inside the
 attempt lifecycle.
 
+## Policy (`policy.toml`), quota probes and spend guard
+
+M4 turns routing, critic-tier, deadline, cap and spend rules into data.
+`scopepilot/policy.py` loads and strictly validates a TOML policy —
+`load_policy(path=None)`; `None` loads the packaged
+`scopepilot/templates/policy.toml`.
+
+**`policy.toml` sections** (the shipped default):
+
+- `spend_limit_usd` — USD cap; the default `0` refuses every paid model.
+- `[roles]` — role → account selector:
+  `{ mode = "pool", name = "workers" }` picks by load from a named pool;
+  `{ mode = "exact", account = "id" }` (or `id = "…"`) pins one identity
+  and never substitutes.
+- `[tiers]` — review tiers `A`/`B`/`C` → critic pool name; `"none"`
+  (allowed for `C` only) means no independent critic.
+- `[caps]` — `[caps.agents]` per-agent and `[caps.pools]` per-pool
+  concurrency caps (positive ints; flat `[caps]` keys also allowed).
+- `[deadlines]` — `milestone`/`task`/`critic` hours (defaults 8/3/2;
+  only the kinds set are overridden).
+- `[models]` — every model the coordinator may route, each a table with
+  `paid = true|false`.
+
+Validation is strict: unknown keys, missing required tables and bad
+values raise `PolicyError` naming the dotted key path
+(`roles.worker.name`, `tiers.D`, `models.x.paid`, …).
+
+**Routing helpers** — `route(policy, role)` returns a copy of the
+selector dict consumed by `accounts.select_account` /
+`accounts.next_pool_member`; `critic_pool(policy, tier)` returns the
+critic pool name or `None` for `"none"`; `deadline_hours(policy, kind)`
+returns the configured or default hours. Unknown roles, tiers and kinds
+raise `PolicyError`.
+
+**Spend guard** — `check_spend(policy, model, projected_usd=0,
+spent_usd=0)` fails closed. It raises `SpendRefused` (a `PolicyError`)
+for a model missing from `[models]`, for a `paid = true` model while
+`spend_limit_usd = 0`, and whenever `spent_usd + projected_usd` crosses
+the limit — so at the default USD 0 only listed free models pass.
+
+**Quota probes** — `quota.probe(conn, account_id, argv, *, now,
+timeout_s=60)` runs the configured probe argv once — `shell=False`, no
+retry loop — captures stdout+stderr and classifies the outcome:
+
+| outcome | signature | DB effect |
+|---|---|---|
+| `available` | exit 0, no failure signature | none |
+| `quota` | 429 / rate-limit / usage-limit patterns | `set_health("cooldown")` |
+| `auth` | 401 / 403 / unauthorized / expired-credential patterns | `set_health("expired")` |
+| `unknown` | other nonzero exit, timeout, exec failure | none |
+
+On `quota` a reset time is parsed from the output (`retry-after: N`,
+"resets in 5m", epoch `reset_at=…`, ISO-8601) and stored as
+`cooldown_until`; with no parseable reset the cooldown defaults to
+`now + 3600`. `ProbeResult` compares equal to its outcome string and
+also supports `["outcome"]` / `.get()` mapping access. A cooled-down or
+expired account fails `accounts.eligibility`, so
+`accounts.next_pool_member` fails the dispatch over to the next pool
+member; once a cooldown lapses the account is eligible again.
+
+**Scope (M4).** `policy.py` and `quota.py` are delivered and
+integration-tested but not yet wired into `scheduler.py`/`cli.py` — no
+coordinator code calls them yet.
+
 ## Quick start
 
 ```sh
@@ -160,7 +225,7 @@ history (`git log`) and exercised end-to-end by
 ## Tests
 
 ```sh
-python3 -m pytest tests/ -m "not live"   # everything (135 tests)
+python3 -m pytest tests/ -m "not live"   # everything (200 tests)
 python3 -m pytest tests/ -m smoke        # S1 only
 ```
 
@@ -201,6 +266,9 @@ scopepilot/
   milestone.py  milestone gate → publish
   runners.py    Runner protocol, FakeRunner, AcpxRunner stub
   outputs.py    role-output parse/bind/classify (M3 wires it in)
+  policy.py     policy loading, routing selectors, spend guard
+  quota.py      provider quota probes (classify → cooldown/expired)
+  templates/    project skeleton + default policy.toml
   schemas/      bundled JSON schemas + stdlib validator
   cli.py        `scopepilot` command
 tests/          helpers.py + S/U/I/D test files
