@@ -5,6 +5,8 @@ from . import gitops, verifier
 from .db import record_event, tx
 from .errors import Conflict, NotFound
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 
 def verify_submission(conn, *, canonical_repo, workdirs_dir, attempt_id,
                       now=None):
@@ -31,7 +33,8 @@ def verify_submission(conn, *, canonical_repo, workdirs_dir, attempt_id,
         problems.append("ancestry-violation")
     if not problems:
         allowed = set(json.loads(task["allowed_paths"]))
-        for p in gitops.changed_paths(canonical_repo, att["base_sha"], sha):
+        base = att["base_sha"] or EMPTY_TREE
+        for p in gitops.changed_paths(canonical_repo, base, sha):
             if p not in allowed:
                 problems.append(f"out-of-scope:{p}")
     results = []
