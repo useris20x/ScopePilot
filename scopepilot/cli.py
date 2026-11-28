@@ -5,8 +5,8 @@ import re
 import shutil
 import sys
 
-from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import milestone, promotion, readiness, scheduler, verifier
+from . import accounts, ao_agent, contracts, decisions, gates, gitops
+from . import handoff, milestone, promotion, readiness, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -203,6 +203,27 @@ def main(argv=None):
     sp.add_argument("--dest", required=True)
     sp = sub.add_parser("restore")
     sp.add_argument("--from", dest="src", required=True)
+
+    sp = sub.add_parser("ao")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("enable")
+    c.add_argument("project")
+    c.add_argument("--harness", default=None)
+    c.add_argument("--rules-file", default=ao_agent.DEFAULT_REPO_RULES_RELPATH)
+    c = ssub.add_parser("disable")
+    c.add_argument("project")
+    c = ssub.add_parser("status")
+    c.add_argument("project")
+    c = ssub.add_parser("spawn-worker")
+    c.add_argument("attempt_id")
+    c.add_argument("--project", default=None)
+    c.add_argument("--harness", default=None,
+                   help="AO harness (default: the enrolled account's "
+                        "harness, else devin)")
+    c.add_argument("--account", default=None,
+                   help="ScopePilot account_id")
+    c.add_argument("--ao-account", default=None,
+                   help="AO subscription account id (claude-code/codex only)")
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -460,6 +481,21 @@ def _dispatch(args, conn, clock):
 
     if args.cmd == "reconcile":
         return scheduler.reconcile(conn, _all_runners(args), now=now)
+
+    if args.cmd == "ao":
+        if args.sub == "enable":
+            return ao_agent.enable(conn, args.project,
+                                   harness=args.harness,
+                                   rules_relpath=args.rules_file, now=now)
+        if args.sub == "disable":
+            return ao_agent.disable(conn, args.project, now=now)
+        if args.sub == "status":
+            return ao_agent.status(conn, args.project)
+        if args.sub == "spawn-worker":
+            return ao_agent.spawn_worker(
+                conn, args.attempt_id, project_id=args.project,
+                harness=args.harness, account_id=args.account,
+                ao_account=args.ao_account, now=now)
 
     if args.cmd == "receipt":
         return [dict(r) for r in conn.execute(

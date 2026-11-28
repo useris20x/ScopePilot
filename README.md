@@ -125,6 +125,49 @@ the SQLite data dir. Full walkthrough of every command is in the repo
 history (`git log`) and exercised end-to-end by
 `tests/test_d_release.py`.
 
+## Use ScopePilot from Orchestrator.inc
+
+ScopePilot can be the orchestrating agent of an Orchestrator.inc (AO)
+project: AO supplies supervised sessions while ScopePilot stays the
+system of record for contracts, dispatch, verification, gates and
+publish. Requires the `ao` CLI (0.15.6 verified; set `AO_BIN` to point
+at a different binary — tests use a fake).
+
+```sh
+# one-time: point the AO project's orchestrator at ScopePilot
+python3 -m scopepilot --data-dir .scopepilot ao enable my-project
+python3 -m scopepilot --data-dir .scopepilot ao status my-project
+
+# spawn a supervised AO worker for a queued/reserved ao-backend attempt
+python3 -m scopepilot --data-dir .scopepilot ao spawn-worker ATTEMPT_ID
+
+# restore the previous orchestrator config
+python3 -m scopepilot --data-dir .scopepilot ao disable my-project
+```
+
+- `ao enable` copies the packaged orchestrator rules
+  (`scopepilot/templates/ao/SCOPEPILOT_ORCHESTRATOR.md`) into the AO
+  project's repo and sets the project's orchestrator agent and rules
+  file via `ao project set-config` field flags, preserving every other
+  saved config key. It snapshots the previous orchestrator config
+  first; `ao disable` restores it and refuses to overwrite config that
+  changed since. `--harness` picks the orchestrator harness (default
+  `claude-code` when `ao agent ls` reports it authorized);
+  `--rules-file` relocates the rules file inside the repo.
+- `ao spawn-worker` maps a queued or reserved `ao`-backend attempt to
+  `ao spawn --kind worker` — project, branch, name and prompt come from
+  the attempt packet, and the worker's base ref is materialized in the
+  AO project's own repository. The AO session id is recorded through
+  the normal attach path, so fencing is never duplicated. The spawned
+  harness must equal the enrolled account's harness (default `devin`)
+  and be authorized in `ao agent ls`; for `claude-code`/`codex` the AO
+  subscription account is verified via `ao account ls` and passed as
+  `--account`.
+- Every `ao` call is an argv-list subprocess with a timeout — no shell,
+  no AO internals. A missing or failing `ao` is a clean error, and an
+  ambiguous spawn failure quarantines the attempt (slots retained)
+  rather than leaking an untracked AO session.
+
 ## Tests
 
 ```sh
@@ -144,10 +187,10 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
 
 ## Not done / caveats
 
-- The Orchestrator.inc (AO) runner is not implemented: `ao` 0.15.6 is
-  installed and its version is reported by `readiness`, but supervised
-  handoff remains operator-driven (spec §6.3; the AO runner is milestone
-  M2).
+- The Orchestrator.inc (AO) integration covers `ao enable|status|spawn-worker|disable`
+  against AO 0.15.6, but the supervised `AoRunner` backend handoff is still
+  pending: `run start` does not dispatch `ao` tasks; spawn them explicitly
+  with `ao spawn-worker`.
 - Verifier executes checks as the current uid with a scrubbed env
   (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
 - Live release evidence (real accounts, second-workstation AO handoff,
