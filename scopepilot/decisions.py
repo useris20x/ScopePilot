@@ -3,7 +3,7 @@ import uuid
 
 from .db import record_event, tx
 from .errors import Conflict, NotFound
-from .scheduler import release_slots
+from .scheduler import _contract_fields, packet_digest, release_slots
 
 
 def ask(conn, *, project_id, decision_class, owner, options=None,
@@ -70,22 +70,26 @@ def answer(conn, question_id, *, text, answered_by, now=None):
                      now=now)
 
 
-def apply_due_defaults(conn, *, now):
+def apply_due_defaults(conn, *, now, project_id=None):
     """Deadline-based defaults: apply only when still authorized; verify
     scope/authority still permits before applying (§4)."""
     applied = []
+    decision_scope = " AND project_id=?" if project_id is not None else ""
+    decision_params = (now, project_id) if project_id is not None else (now,)
     rows = conn.execute(
         "SELECT * FROM decisions WHERE status='open' AND deadline IS NOT NULL"
-        " AND deadline <= ?", (now,)).fetchall()
+        " AND deadline <= ?" + decision_scope, decision_params).fetchall()
     for q in rows:
         with tx(conn):
             if not q["default_authorized"] or not q["default_action"]:
                 continue                      # stays open, work holds
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE decisions SET status='defaulted',"
                 " answer=?, answered_by='deadline-default', answered_at=?"
-                " WHERE question_id=?",
-                (q["default_action"], now, q["question_id"]))
+                " WHERE question_id=? AND project_id=? AND status='open'",
+                (q["default_action"], now, q["question_id"], q["project_id"]))
+            if updated.rowcount != 1:
+                continue
             _resume(conn, q, now)
             record_event(conn, "decision.defaulted", "coordinator",
                          project_id=q["project_id"],
@@ -93,7 +97,137 @@ def apply_due_defaults(conn, *, now):
                              {"question_id": q["question_id"],
                               "default": q["default_action"]}), now=now)
             applied.append(q["question_id"])
+
+    attempt_scope = " AND t.project_id=?" if project_id is not None else ""
+    attempt_params = (now, project_id) if project_id is not None else (now,)
+    overdue = conn.execute(
+        "SELECT a.attempt_id FROM attempts a JOIN tasks t"
+        " ON t.task_id=a.task_id AND t.task_revision=a.task_revision"
+        " WHERE a.deadline_at IS NOT NULL AND a.deadline_at <= ?"
+        " AND a.state IN ('reserved','running')" + attempt_scope,
+        attempt_params).fetchall()
+    now_ts = float(now)
+    for candidate in overdue:
+        with tx(conn):
+            task_scope = " AND t.project_id=?" if project_id is not None else ""
+            attempt_params = ((candidate["attempt_id"], now, project_id)
+                              if project_id is not None else
+                              (candidate["attempt_id"], now))
+            attempt = conn.execute(
+                "SELECT a.*, t.project_id, t.task_revision"
+                " FROM attempts a JOIN tasks t"
+                " ON t.task_id=a.task_id"
+                " AND t.task_revision=a.task_revision"
+                " AND t.active_fence=a.fence"
+                " WHERE a.attempt_id=? AND a.deadline_at IS NOT NULL"
+                " AND a.deadline_at <= ?"
+                " AND a.state IN ('reserved','running')" + task_scope,
+                attempt_params).fetchone()
+            if attempt is None:
+                continue
+
+            attempt_id = attempt["attempt_id"]
+            task_id = attempt["task_id"]
+            first_ref = f"deadline-extend:{task_id}"
+            close_ref = f"deadline-close:{task_id}:{attempt_id}"
+
+            first = conn.execute(
+                "SELECT question_id FROM decisions"
+                " WHERE authority_ref=?", (first_ref,)).fetchone()
+            closed = conn.execute(
+                "SELECT question_id FROM decisions"
+                " WHERE authority_ref=?", (close_ref,)).fetchone()
+            if closed is not None:
+                continue
+
+            extended = _extended_deadline(attempt, now_ts)
+            if first is None and extended > now_ts:
+                task = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id=? AND task_revision=?"
+                    " AND active_fence=?",
+                    (task_id, attempt["task_revision"],
+                     attempt["fence"])).fetchone()
+                if task is None:
+                    continue
+                packet = _contract_fields(
+                    conn, task, attempt_id=attempt_id,
+                    account_id=attempt["account_id"], fence=attempt["fence"],
+                    deadline_at=extended)
+                new_digest = packet_digest(packet)
+                qid = _record_deadline_decision(
+                    conn, attempt, authority_ref=first_ref,
+                    options=["extend", "close"], action="extend",
+                    now=now, deadline_at=extended)
+                updated = conn.execute(
+                    "UPDATE attempts SET deadline_at=?, packet_digest=?,"
+                    " updated_at=?"
+                    " WHERE attempt_id=? AND task_revision=? AND fence=?"
+                    " AND state IN ('reserved','running')",
+                    (extended, new_digest, str(now), attempt_id,
+                     attempt["task_revision"], attempt["fence"]))
+                if updated.rowcount != 1:
+                    raise Conflict(f"attempt {attempt_id} changed during "
+                                   "deadline extension")
+                conn.execute(
+                    "UPDATE dispatch_intents SET packet_digest=?"
+                    " WHERE attempt_id=?", (new_digest, attempt_id))
+                applied.append(qid)
+            else:
+                qid = _record_deadline_decision(
+                    conn, attempt, authority_ref=close_ref,
+                    options=["close"], action="close", now=now)
+                _bump(conn, task_id, attempt["task_revision"], now)
+                conn.execute(
+                    "UPDATE attempts SET state='quarantined', updated_at=?"
+                    " WHERE attempt_id=? AND task_revision=? AND fence=?"
+                    " AND state IN ('reserved','running')",
+                    (str(now), attempt_id, attempt["task_revision"],
+                     attempt["fence"]))
+                conn.execute(
+                    "UPDATE tasks SET status='closed' WHERE task_id=?"
+                    " AND task_revision=?",
+                    (task_id, attempt["task_revision"]))
+                applied.append(qid)
     return applied
+
+
+def _extended_deadline(attempt, now):
+    try:
+        deadline = float(attempt["deadline_at"])
+        created = float(attempt["created_at"])
+        duration = deadline - created
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    return (min(now + duration, created + 2.0 * duration)
+            if duration > 0 else now)
+
+
+def _record_deadline_decision(conn, attempt, *, authority_ref, options,
+                              action, now, deadline_at=None):
+    qid = f"Q-{uuid.uuid4().hex[:8]}"
+    conn.execute(
+        "INSERT INTO decisions (question_id, project_id, decision_class,"
+        " authority_ref, owner, options, recommendation, default_action,"
+        " default_authorized, deadline, affected_tasks, status, answer,"
+        " answered_by, answered_at, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (qid, attempt["project_id"], "technical", authority_ref,
+         "deadline-default", json.dumps(options), action, action, 1, None,
+         json.dumps([attempt["task_id"]]), "defaulted", action,
+         "deadline-default", now, str(now)))
+    payload = {
+        "question_id": qid,
+        "attempt_id": attempt["attempt_id"],
+        "task_revision": attempt["task_revision"],
+        "default": action,
+    }
+    if deadline_at is not None:
+        payload["deadline_at"] = deadline_at
+    record_event(conn, "decision.defaulted", "deadline-default",
+                 project_id=attempt["project_id"],
+                 payload=json.dumps(payload), now=now)
+    return qid
 
 
 def pending(conn, project_id):
