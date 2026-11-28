@@ -38,14 +38,26 @@ def main(argv=None):
     c.add_argument("--pool", action="append", default=[])
     c.add_argument("--grant", action="append", default=[],
                    help="project:role:backend, repeatable")
+    c.add_argument("--launcher", help="argv template; {packet} = prompt")
+    c.add_argument("--limit-5h", type=int, help="max seconds per rolling 5h")
+    c.add_argument("--limit-week", type=int, help="max seconds per week")
     c = ssub.add_parser("verify")
     c.add_argument("--id", required=True)
     c.add_argument("--assurance", required=True,
                    choices=["operator-attested", "provider-verified"])
     c.add_argument("--verification-type", default="manual")
-    for name in ("drain", "revoke", "show"):
+    for name in ("drain", "revoke", "show", "enable", "disable"):
         c = ssub.add_parser(name)
         c.add_argument("--id", required=True)
+    c = ssub.add_parser("limits")
+    c.add_argument("--id", required=True)
+    c.add_argument("--5h", dest="h5", type=int)
+    c.add_argument("--week", type=int)
+    c = ssub.add_parser("usage")
+    c.add_argument("--id")
+    c = ssub.add_parser("discover")
+    c.add_argument("--enroll", action="store_true")
+    c.add_argument("--project", help="grant project:worker:local when enrolling")
     c = ssub.add_parser("health")
     c.add_argument("--id", required=True)
     c.add_argument("--state", required=True, choices=["ok", "cooldown", "expired"])
@@ -63,7 +75,8 @@ def main(argv=None):
     c.add_argument("--outcome-id", required=True)
     c.add_argument("--role", required=True,
                    choices=["pm", "architect", "worker", "critic"])
-    c.add_argument("--backend", required=True, choices=["acpx", "ao", "fake"])
+    c.add_argument("--backend", required=True,
+                   choices=["acpx", "ao", "fake", "local"])
     c.add_argument("--selector", required=True,
                    help='{"mode":"exact","id":...} or {"mode":"pool","name":...}')
     c.add_argument("--base-sha")
@@ -150,7 +163,8 @@ def main(argv=None):
     c.add_argument("--id", required=True)
     c = ssub.add_parser("handoff")
     c.add_argument("--id", required=True)
-    c.add_argument("--backend", required=True, choices=["acpx", "ao", "fake"])
+    c.add_argument("--backend", required=True,
+                   choices=["acpx", "ao", "fake", "local"])
     c.add_argument("--reason", required=True)
     c.add_argument("--checkpoint")
     c = ssub.add_parser("attach")
@@ -219,6 +233,12 @@ def _dispatch(args, conn, clock):
                             harness=args.harness, alias=args.alias,
                             owner=args.owner, credential_ref=args.credential_ref,
                             capacity=args.capacity, now=now)
+            if args.launcher:
+                conn.execute("UPDATE accounts SET launcher=? WHERE account_id=?",
+                             (args.launcher, args.id))
+            if args.limit_5h is not None or args.limit_week is not None:
+                accounts.set_limits(conn, args.id, limit_5h=args.limit_5h,
+                                    limit_week=args.limit_week, now=now)
             for g in args.grant:
                 project_id, role, backend = g.split(":")
                 accounts.grant(conn, args.id, project_id, role, backend)
@@ -235,6 +255,20 @@ def _dispatch(args, conn, clock):
         if args.sub == "revoke":
             accounts.revoke(conn, args.id, now=now)
             return {"account_id": args.id, "lifecycle": "revoked"}
+        if args.sub == "enable":
+            accounts.set_enabled(conn, args.id, True, now=now)
+            return {"account_id": args.id, "enabled": True}
+        if args.sub == "disable":
+            accounts.set_enabled(conn, args.id, False, now=now)
+            return {"account_id": args.id, "enabled": False}
+        if args.sub == "limits":
+            accounts.set_limits(conn, args.id, limit_5h=args.h5,
+                                limit_week=args.week, now=now)
+            return {"account_id": args.id}
+        if args.sub == "usage":
+            return accounts.usage_report(conn, args.id, now=now)
+        if args.sub == "discover":
+            return _discover(args, conn, now)
         if args.sub == "health":
             accounts.set_health(conn, args.id, args.state,
                                 cooldown_until=args.cooldown_until, now=now)
@@ -328,7 +362,9 @@ def _dispatch(args, conn, clock):
             conn, args.project, _all_runners(args), now=now)
 
     if args.cmd == "run" and args.sub == "status":
-        return scheduler.status(conn, args.project)
+        out = scheduler.status(conn, args.project)
+        out["usage"] = accounts.usage_report(conn, now=now)
+        return out
 
     if args.cmd == "attempt" and args.sub == "submit":
         sid = scheduler.submit_candidate(
@@ -402,8 +438,52 @@ def _dispatch(args, conn, clock):
 
 
 def _all_runners(args):
+    from .runners import LocalRunner
     return {"fake": FakeRunner(f"{args.data_dir}/fake-runner.json"),
-            "acpx": AcpxRunner(f"{args.data_dir}/profiles/acpx")}
+            "acpx": AcpxRunner(f"{args.data_dir}/profiles/acpx"),
+            "local": LocalRunner(f"{args.data_dir}/local-runner.json")}
+
+
+# agent_id -> (binary, provider, harness, launcher template or None)
+_KNOWN_LOCAL = {
+    "claude": ("claude", "anthropic", "claude-code", 'claude -p "{packet}"'),
+    "devin": ("devin", "cognition", "devin", None),
+    "antigravity": ("antigravity", "google", "antigravity", None),
+    "kiro": ("kiro-cli", "aws", "kiro", None),
+    "codex": ("codex", "openai", "codex-cli", 'codex exec "{packet}"'),
+    "opencode": ("opencode", "opencode", "opencode",
+                 'opencode run "{packet}"'),
+    "windsurf": ("windsurf", "codeium", "windsurf", None),
+}
+
+
+def _discover(args, conn, now):
+    import shutil
+    found, enrolled = [], []
+    for name, (binary, provider, harness, launcher) in _KNOWN_LOCAL.items():
+        path = shutil.which(binary)
+        if not path:
+            continue
+        found.append({"agent": name, "binary": path})
+        if args.enroll:
+            account_id = f"local-{name}"
+            exists = conn.execute(
+                "SELECT 1 FROM accounts WHERE account_id=?",
+                (account_id,)).fetchone()
+            if exists:
+                continue
+            accounts.enroll(conn, account_id=account_id, provider=provider,
+                            harness=harness, alias=name, owner="operator",
+                            credential_ref=os.path.dirname(path), now=now)
+            if launcher:
+                conn.execute(
+                    "UPDATE accounts SET launcher=? WHERE account_id=?",
+                    (launcher, account_id))
+            if args.project:
+                accounts.grant(conn, account_id, args.project,
+                               "worker", "local")
+            enrolled.append(account_id)
+    return {"found": found, "enrolled": enrolled}
 
 
 if __name__ == "__main__":

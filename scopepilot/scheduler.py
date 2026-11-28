@@ -104,7 +104,14 @@ def launch(conn, runner, attempt, *, now=None):
     reserve transaction; a crash between the two is reconciled on restart."""
     packet = {"attempt_id": attempt["attempt_id"],
               "packet_digest": attempt["packet_digest"],
-              "base_sha": attempt["base_sha"]}
+              "base_sha": attempt["base_sha"],
+              "task_id": attempt["task_id"],
+              "task_revision": attempt["task_revision"]}
+    if attempt["account_id"]:
+        row = conn.execute(
+            "SELECT launcher FROM accounts WHERE account_id=?",
+            (attempt["account_id"],)).fetchone()
+        packet["launcher"] = row["launcher"] if row else None
     try:
         handle = runner.start(packet)
     except Exception as e:
@@ -141,12 +148,35 @@ def launch(conn, runner, attempt, *, now=None):
     return handle
 
 
+def project_usage_seconds(conn, project_id, now):
+    recorded = conn.execute(
+        "SELECT COALESCE(SUM(units),0) FROM usage_records WHERE project_id=?",
+        (project_id,)).fetchone()[0]
+    accrued = 0.0
+    for a in conn.execute(
+            "SELECT created_at FROM attempts WHERE project_id=? AND state IN"
+            " ('reserved','running','waiting_decision','cancelling',"
+            " 'quarantined')", (project_id,)).fetchall():
+        try:
+            accrued += max(0.0, (now or 0) - float(a["created_at"]))
+        except (TypeError, ValueError):
+            pass
+    return recorded + accrued
+
+
 def dispatch_pass(conn, project_id, runners: dict, *, now=None):
     launched, waiting = [], []
+    policy = json.loads(conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()["policy"])
+    cap = policy.get("project_seconds_limit")
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE project_id=? AND status='eligible'"
         " ORDER BY task_id", (project_id,)).fetchall()
     for task in tasks:
+        if cap and project_usage_seconds(conn, project_id, now or 0) >= cap:
+            waiting.append((task["task_id"], "project-budget"))
+            continue
         runner = runners.get(task["backend"])
         if runner is None:
             waiting.append((task["task_id"], "no-runner"))
@@ -214,6 +244,7 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
             "UPDATE attempts SET state='submitted', updated_at=?"
             " WHERE attempt_id=?", (str(now), attempt_id))
         release_slots(conn, attempt_id)
+        accounts.record_attempt_usage(conn, att, now)
         record_event(conn, "attempt.submitted", "coordinator",
                      project_id=att["project_id"], attempt_id=attempt_id,
                      payload=json.dumps({"candidate_sha": candidate_sha}),
@@ -333,3 +364,7 @@ def _release_and_finish(conn, attempt_id, state, now):
     conn.execute(
         "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?",
         (state, str(now), attempt_id))
+    if state in ("stopped", "failed", "abandoned"):
+        att = _attempt(conn, attempt_id)
+        if att["account_id"]:
+            accounts.record_attempt_usage(conn, att, now)

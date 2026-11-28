@@ -13,7 +13,14 @@ implemented at engineering-evidence level — 41 tests, S1/U1–U3/I2–I11.**
 - **Accounts** — enroll/verify/drain/revoke provider accounts with role +
   backend grants, assurance levels, capacity, cooldowns. Dispatch picks an
   *exact* account or a named *pool* member — an exact selector never
-  silently falls back.
+  silently falls back. Per-account `enable`/`disable`, and usage caps:
+  rolling-5h and weekly attempt-seconds limits plus a per-project seconds
+  budget so one project can't burn the quota (`account usage` reports).
+- **Local agents** — backend `local` runs enrolled localhost CLIs
+  (claude, devin, antigravity, kiro-cli, codex, opencode, windsurf) through
+  `LocalRunner`: pid-tracked spawn, `{packet}` prompt templating,
+  cancel/collect. `account discover --enroll` probes PATH and registers
+  them.
 - **Scheduling** — one atomic transaction reserves the account slot, the
   global worker slot, a monotonic **fence**, and the dispatch intent.
   After a crash, `reconcile` reattaches, releases, or quarantines attempts

@@ -247,7 +247,67 @@ CREATE UNIQUE INDEX uq_promotion_target
     WHERE status IN ('pending', 'applied');
 """
 
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
+SCHEMA_V4 = """
+ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE accounts ADD COLUMN launcher TEXT;
+ALTER TABLE accounts ADD COLUMN limit_5h_seconds INTEGER;
+ALTER TABLE accounts ADD COLUMN limit_week_seconds INTEGER;
+
+CREATE TABLE usage_records (
+    record_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    attempt_id TEXT,
+    project_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'wallclock_seconds',
+    units REAL NOT NULL DEFAULT 0,
+    recorded_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX uq_usage_attempt ON usage_records(attempt_id)
+    WHERE attempt_id IS NOT NULL;
+CREATE INDEX idx_usage_account ON usage_records(account_id, recorded_at);
+
+CREATE TABLE account_grants_new (
+    account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    project_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('pm', 'architect', 'worker', 'critic')),
+    backend TEXT NOT NULL CHECK (backend IN ('acpx', 'ao', 'fake', 'local')),
+    PRIMARY KEY (account_id, project_id, role, backend)
+);
+INSERT INTO account_grants_new SELECT * FROM account_grants;
+DROP TABLE account_grants;
+ALTER TABLE account_grants_new RENAME TO account_grants;
+
+CREATE TABLE tasks_new (
+    task_id TEXT NOT NULL,
+    task_revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    goal_revision TEXT NOT NULL,
+    milestone_revision TEXT NOT NULL,
+    outcome_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    backend TEXT NOT NULL CHECK (backend IN ('acpx', 'ao', 'fake', 'local')),
+    base_sha TEXT,
+    allowed_paths TEXT NOT NULL DEFAULT '[]',
+    mandatory_checks TEXT NOT NULL DEFAULT '[]',
+    dependencies TEXT NOT NULL DEFAULT '[]',
+    account_selector TEXT NOT NULL,
+    risk TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN (
+        'proposed', 'eligible', 'reserved', 'in_progress', 'waiting',
+        'verified', 'approved', 'staged', 'delivered', 'deferred', 'closed')),
+    active_fence INTEGER,
+    created_at TEXT NOT NULL,
+    criterion_ids TEXT NOT NULL DEFAULT '[]',
+    repair_count INTEGER NOT NULL DEFAULT 0,
+    reviews_used INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, task_revision)
+);
+INSERT INTO tasks_new SELECT * FROM tasks;
+DROP TABLE tasks;
+ALTER TABLE tasks_new RENAME TO tasks;
+"""
+
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

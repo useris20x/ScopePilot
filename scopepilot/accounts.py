@@ -87,6 +87,10 @@ def revoke(conn, account_id, now=None):
             "UPDATE attempts SET state='stopped', updated_at=? WHERE attempt_id=?",
             (str(now), att["attempt_id"]),
         )
+        record_attempt_usage(
+            conn, conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?",
+                (att["attempt_id"],)).fetchone(), now)
         conn.execute(
             "UPDATE tasks SET status='eligible' WHERE task_id=?"
             " AND task_revision=?",
@@ -111,6 +115,65 @@ def set_health(conn, account_id, state, *, cooldown_until=None, now=None):
                  now=now)
 
 
+def set_enabled(conn, account_id, enabled, now=None):
+    _get(conn, account_id)
+    conn.execute("UPDATE accounts SET enabled=? WHERE account_id=?",
+                 (int(enabled), account_id))
+    record_event(conn, "account.enabled" if enabled else "account.disabled",
+                 "operator",
+                 payload=json.dumps({"account_id": account_id}), now=now)
+
+
+def set_limits(conn, account_id, *, limit_5h=None, limit_week=None, now=None):
+    _get(conn, account_id)
+    conn.execute(
+        "UPDATE accounts SET limit_5h_seconds=?, limit_week_seconds=?"
+        " WHERE account_id=?",
+        (limit_5h, limit_week, account_id))
+    record_event(conn, "account.limits", "operator",
+                 payload=json.dumps({"account_id": account_id,
+                                     "5h": limit_5h, "week": limit_week}),
+                 now=now)
+
+
+def record_attempt_usage(conn, attempt, now):
+    """Charge wall-clock seconds when an attempt leaves execution. One row
+    per attempt (unique index makes repeats idempotent)."""
+    try:
+        started = float(attempt["created_at"])
+    except (TypeError, ValueError):
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO usage_records (record_id, account_id,"
+        " attempt_id, project_id, kind, units, recorded_at)"
+        " VALUES (?,?,?,?,'wallclock_seconds',?,?)",
+        (f"u-{attempt['attempt_id']}", attempt["account_id"],
+         attempt["attempt_id"], attempt["project_id"],
+         max(0.0, (now or started) - started), now or started))
+
+
+def usage_seconds(conn, account_id, window_s, now):
+    """Recorded usage in the window plus accrued time on live attempts
+    (which have no usage row yet)."""
+    recorded = conn.execute(
+        "SELECT COALESCE(SUM(units),0) FROM usage_records"
+        " WHERE account_id=? AND kind='wallclock_seconds'"
+        " AND recorded_at > ?",
+        (account_id, now - window_s)).fetchone()[0]
+    accrued = 0.0
+    for a in conn.execute(
+            "SELECT created_at FROM attempts WHERE account_id=? AND state IN"
+            " ('reserved','running','waiting_decision','cancelling',"
+            " 'quarantined')", (account_id,)).fetchall():
+        try:
+            started = float(a["created_at"])
+        except (TypeError, ValueError):
+            continue
+        if started > now - window_s:
+            accrued += now - started
+    return recorded + accrued
+
+
 def eligibility(conn, account_id, *, project_id, role, backend,
                 min_assurance="none", now=0.0):
     """Return None if the account may be dispatched, else a reason string."""
@@ -119,6 +182,8 @@ def eligibility(conn, account_id, *, project_id, role, backend,
     ).fetchone()
     if a is None:
         return "not-enrolled"
+    if not a["enabled"]:
+        return "disabled"
     if a["lifecycle"] != "active":
         return f"lifecycle-{a['lifecycle']}"
     if a["health"] == "expired":
@@ -134,6 +199,14 @@ def eligibility(conn, account_id, *, project_id, role, backend,
     ).fetchone()
     if g is None:
         return "no-grant"
+    if (a["limit_5h_seconds"] is not None
+            and usage_seconds(conn, account_id, 5 * 3600, now)
+            >= a["limit_5h_seconds"]):
+        return "limit-5h"
+    if (a["limit_week_seconds"] is not None
+            and usage_seconds(conn, account_id, 7 * 24 * 3600, now)
+            >= a["limit_week_seconds"]):
+        return "limit-week"
     free = conn.execute(
         "SELECT 1 FROM account_slots WHERE account_id=? AND attempt_id IS NULL",
         (account_id,),
@@ -141,6 +214,28 @@ def eligibility(conn, account_id, *, project_id, role, backend,
     if free is None:
         return "capacity-full"
     return None
+
+
+def usage_report(conn, account_id=None, now=0.0):
+    rows = conn.execute(
+        "SELECT account_id, alias, provider, harness, enabled, lifecycle,"
+        " limit_5h_seconds, limit_week_seconds FROM accounts"
+        + (" WHERE account_id=?" if account_id else ""),
+        (account_id,) if account_id else ()).fetchall()
+    out = []
+    for a in rows:
+        out.append({
+            "account_id": a["account_id"], "alias": a["alias"],
+            "provider": a["provider"], "harness": a["harness"],
+            "enabled": bool(a["enabled"]), "lifecycle": a["lifecycle"],
+            "used_5h_s": round(usage_seconds(conn, a["account_id"],
+                                             5 * 3600, now), 1),
+            "limit_5h_s": a["limit_5h_seconds"],
+            "used_week_s": round(usage_seconds(conn, a["account_id"],
+                                               7 * 24 * 3600, now), 1),
+            "limit_week_s": a["limit_week_seconds"],
+        })
+    return out
 
 
 def select_account(conn, selector, *, project_id, role, backend,
