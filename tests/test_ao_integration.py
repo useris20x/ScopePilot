@@ -154,14 +154,16 @@ def test_ac5_cli_ao_enable_status_spawn_worker_disable(
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["enabled"] is False
 
-    # recorded AO call sequence: exactly one spawn, field-flag enable
-    # set-config plus a --config-json restore on disable
+    # recorded AO call sequence: exactly one spawn, field-flag
+    # set-config on both enable and restore — AO 0.15.6 exposes no
+    # config revision/CAS, so --config-json (a whole-config replace
+    # that would erase a racing external write) is never sent
     calls = fake_ao.calls()
     assert sum(1 for c in calls if c and c[0] == "spawn") == 1
     sc = [c for c in calls if c[:2] == ["project", "set-config"]]
     assert len(sc) == 2
-    assert any("--orchestrator-agent" in c for c in sc)
-    assert any("--config-json" in c for c in sc)
+    assert all("--orchestrator-agent" in c for c in sc)
+    assert not any("--config-json" in c for c in sc)
 
 
 @pytest.mark.live

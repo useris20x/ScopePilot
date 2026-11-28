@@ -9,8 +9,19 @@ VERIFIED AO 0.15.6 surface: the `ao project get --json` envelope
 ({"supported": [{"id", "label", "authStatus"}]}), `ao account ls --json`
 ({"accounts": [{"id", "provider", "kind", "signedIn", "loggedIn"}]}),
 `set-config` field flags writing `config.orchestrator.agent` and the
-top-level `config.orchestratorRulesFile`, and the human spawn line
-`spawned session <id> "<name>" (<harness>)`.
+top-level `config.orchestratorRulesFile` (with `,omitempty` empty-value
+removal semantics), and the spawn line recovered from the pinned
+binary — `spawned session <id> "<name>" (<harness>)` plus the optional
+` (claimed <ref>)` and ` [prompt <n> B, system <m> B]` suffixes.
+
+The fake also models the credential the DAEMON charges for a spawn
+(D-38): `--account` charges that subscription account (validated
+against the account store), while any other `--harness` charges the
+daemon's single per-agent credential from the "agent_credentials"
+store — the store AO never exposes, located here through the process
+env (AO_FAKE_STATE). Each charge is recorded in "spawn_charges" and a
+spawn whose embedded ScopePilot packet declares a different binding
+is refused.
 """
 import json
 import os
@@ -52,6 +63,17 @@ def save():
 def opt(name, default=None):
     return args[args.index(name) + 1] if name in args else default
 
+def packet_from_prompt(text):
+    # The ScopePilot packet embedded as the last line of --prompt.
+    tail = (text or "").rsplit("\\n", 1)[-1].strip()
+    try:
+        obj = json.loads(tail)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and "credential_binding" in obj:
+        return obj
+    return None
+
 if st.get("force_stdout") is not None:
     print(st["force_stdout"]); sys.exit(0)
 
@@ -60,6 +82,13 @@ if args[:2] == ["agent", "ls"]:
 
 if args[:2] == ["account", "ls"]:
     emit({"accounts": st.get("accounts", [])})
+
+if args[:2] == ["session", "ls"]:
+    proj = opt("--project")
+    rows = [s for s in st.get("live_sessions", [])
+            if proj is None or s.get("projectId") == proj]
+    emit({"data": rows, "meta": {"hiddenTerminatedCount": 0,
+                                 "hiddenOrchestratorCount": 0}})
 
 if args[:2] == ["project", "get"]:
     proj = st["projects"].get(args[2])
@@ -74,24 +103,90 @@ if args[:2] == ["project", "set-config"]:
     mode = st.get("set_config_mode", "ok")
     if mode == "fail":
         fail("set-config rejected: daemon busy", 5)
+    if mode == "noapply":
+        # reports success without persisting the change
+        emit({"status": "ok", "project": proj})
     cfg = proj.setdefault("config", {})
+    # A write racing ours, landing INSIDE the daemon's set-config
+    # boundary — i.e. after the client's last project get. Field flags
+    # merge into this state; --config-json would erase it (F5).
+    patch = st.pop("set_config_external_patch", None)
+    if patch:
+        cfg.update(patch)
     if "--config-json" in args:
         proj["config"] = json.loads(opt("--config-json"))
     else:
         if "--orchestrator-agent" in args:
-            cfg.setdefault("orchestrator", {})["agent"] = \
-                opt("--orchestrator-agent")
+            v = opt("--orchestrator-agent")
+            orch = cfg.setdefault("orchestrator", {})
+            if v == "":
+                # ,omitempty: an empty agent serializes back as absent
+                orch.pop("agent", None)
+                if not orch:
+                    cfg.pop("orchestrator", None)
+            else:
+                orch["agent"] = v
         if "--orchestrator-rules-file" in args:
-            cfg["orchestratorRulesFile"] = \
-                opt("--orchestrator-rules-file")
+            v = opt("--orchestrator-rules-file")
+            if v == "":
+                cfg.pop("orchestratorRulesFile", None)
+            else:
+                cfg["orchestratorRulesFile"] = v
         if "--orchestrator-rules" in args:
-            cfg["orchestratorRules"] = opt("--orchestrator-rules")
+            v = opt("--orchestrator-rules")
+            if v == "":
+                cfg.pop("orchestratorRules", None)
+            else:
+                cfg["orchestratorRules"] = v
     save()
     if mode == "apply-fail":
         fail("set-config: transport error after apply", 5)
     emit({"status": "ok", "project": proj})
 
 if args[0] == "spawn":
+    # Daemon-side charge identity (D-38): --account bills that
+    # subscription account; otherwise the daemon bills its single
+    # per-agent credential for --harness, held in the
+    # "agent_credentials" store it never exposes. A spawn whose
+    # ScopePilot packet claims a different binding is refused.
+    if "--harness" in args or "--account" in args:
+        h = opt("--harness", "")
+        acct = opt("--account")
+        if acct is not None:
+            if acct not in {a.get("id")
+                            for a in st.get("accounts", [])}:
+                fail("spawn: account %s is not enrolled on this daemon"
+                     % acct, 9)
+            charged = acct
+        else:
+            creds = st.get("agent_credentials")
+            if creds is None:
+                # unmodeled store: the daemon's single per-agent
+                # credential for h is the canonical binding token
+                charged = "ao:%s" % h
+            else:
+                charged = creds.get(h)
+                if charged is None:
+                    fail("spawn: daemon holds no credential for "
+                         "harness %s" % h, 9)
+        pkt = packet_from_prompt(opt("--prompt", ""))
+        if pkt is not None:
+            if acct is not None:
+                bound_ok = (pkt.get("ao_account") == acct
+                            and pkt.get("credential_binding") == acct)
+            else:
+                bound_ok = (pkt.get("ao_account") is None
+                            and pkt.get("credential_binding")
+                            == "ao:%s" % h)
+            if not bound_ok:
+                fail("spawn: packet credential binding does not match "
+                     "the credential this daemon charges", 9)
+        st.setdefault("spawn_charges", []).append(
+            {"session_id": st.get("session_id"), "harness": h,
+             "account": acct, "credential": charged,
+             "packet_account": None if pkt is None
+             else pkt.get("account_id")})
+        save()
     mode = st.get("spawn_mode", "ok")
     if mode == "fail":
         # post-exec ambiguous: the daemon created the session, then the
@@ -109,9 +204,20 @@ if args[0] == "spawn":
     if mode == "json":
         emit({"session": {"id": st["session_id"]},
               "promptBytes": 11, "systemPromptBytes": 23})
-    print('spawned session %s "%s" (%s) branch=%s'
+    # AO 0.15.6 contract (recovered from the pinned binary, spawn.go:253):
+    # `spawned session <id> "<name>" (<harness>)` + optional
+    # ` (claimed <ref>)` (only with --claim-pr) and
+    # ` [prompt <n> B, system <m> B]` (when prompt bytes are nonzero).
+    suffix = ""
+    if opt("--claim-pr"):
+        suffix += " (claimed %s)" % opt("--claim-pr")
+    prompt = opt("--prompt", "")
+    if prompt or st.get("system_prompt_bytes", 0):
+        suffix += " [prompt %d B, system %d B]" % (
+            len(prompt), st.get("system_prompt_bytes", 0))
+    print('spawned session %s "%s" (%s)%s'
           % (st["session_id"], opt("--name", "?"),
-             opt("--harness", "?"), opt("--branch", "-")))
+             opt("--harness", "?"), suffix))
     sys.exit(0)
 
 fail("unknown ao invocation: %s" % " ".join(args), 2)
@@ -191,6 +297,10 @@ def fake_ao(tmp_path, monkeypatch):
              "authStatus": "authorized"},
         ],
         "accounts": [dict(a) for a in FAKE_ACCOUNTS],
+        # The daemon's per-agent credential store (D-38): the identity
+        # `ao agent ls` never exposes. A spawn for --harness charges
+        # exactly this credential.
+        "agent_credentials": {"devin": "dev-cred-9f3a"},
         "projects": {},
     }
     state_path.write_text(json.dumps(state))
@@ -226,6 +336,30 @@ def set_spawn_mode(fake, mode, **extra):
     fake.save(st)
 
 
+def set_agent_credentials(fake, creds):
+    """Replace the daemon's per-agent credential store (D-38)."""
+    st = fake.state()
+    st["agent_credentials"] = creds
+    fake.save(st)
+
+
+def set_live_sessions(fake, sessions):
+    """Rows returned by fake `ao session ls` (the live daemon's data
+    array: live worker sessions; orchestrator sessions are hidden)."""
+    st = fake.state()
+    st["live_sessions"] = sessions
+    fake.save(st)
+
+
+def live_session(sid, *, harness="devin", project="p1", role="worker",
+                 branch="ao/foreign/root", terminated=False):
+    return {"id": sid, "projectId": project, "role": role,
+            "status": "working", "activity": "active",
+            "harness": harness, "branch": branch, "prs": [],
+            "isTerminated": terminated,
+            "provisionState": "ready"}
+
+
 def set_config_mode(fake, mode):
     st = fake.state()
     st["set_config_mode"] = mode
@@ -234,6 +368,11 @@ def set_config_mode(fake, mode):
 
 def make_account(env, account_id, *, harness="devin", credential_ref=None,
                  grants=(), capacity=1, assurance="provider-verified"):
+    if credential_ref is None and harness not in \
+            ao_agent._AO_ACCOUNT_PROVIDERS:
+        # F3: account-less harnesses launch on the daemon's single
+        # credential — enrolment must declare the canonical binding.
+        credential_ref = ao_agent._daemon_binding_ref(harness)
     accounts.enroll(env.conn, account_id=account_id, provider="cognition",
                     harness=harness, alias=account_id, owner="admin",
                     credential_ref=credential_ref, capacity=capacity,
@@ -387,6 +526,38 @@ def test_ac4_account_ls_shape(env, fake_ao):
     accts = ao_agent._ao_accounts()
     assert {a["id"] for a in accts} == {"device-claude", "device-codex"}
     assert fake_ao.calls() == [["account", "ls", "--json"]]
+
+
+def test_ac4_spawn_output_contract_full_line(env, fake_ao):
+    """AC-4/A3: the complete AO 0.15.6 success line recovered from the
+    pinned binary (fmt.Fprintf at spawn.go:253) — including BOTH
+    optional suffixes — parses to the session id."""
+    line = ('spawned session sess-9f2a "scopepilot-t1-att1" (devin)'
+            ' (claimed 77) [prompt 311 B, system 4021 B]\n')
+    assert ao_agent._parse_session_id(line) == "sess-9f2a"
+
+
+def test_ac4_spawn_contract_line_is_anchored(env, fake_ao):
+    """AC-4/A3: the contract line is anchored at line start — a
+    'spawned session' mention mid-line (e.g. inside another field or a
+    warning) cannot shadow the real success line. Fails under the old
+    unanchored search."""
+    text = ('warning: spawned session bogus-mention not a result\n'
+            'spawned session sess-real "n" (devin)'
+            ' [prompt 1 B, system 2 B]\n')
+    assert ao_agent._parse_session_id(text) == "sess-real"
+
+
+def test_ac4_spawn_contract_fake_emits_real_shape(env, fake_ao):
+    """AC-4/A3: the fixture itself emits the recovered 0.15.6 contract —
+    harness in parens, claimed suffix only with --claim-pr, prompt-byte
+    suffix whenever a prompt is passed."""
+    set_spawn_mode(fake_ao, "ok")
+    out = ao_agent.run_ao(["spawn", "--name", "w", "--harness", "devin",
+                            "--prompt", "hello"])
+    assert out == ('spawned session sess-abc123 "w" (devin)'
+                   ' [prompt 5 B, system 0 B]\n')
+    assert ao_agent._parse_session_id(out) == "sess-abc123"
 
 
 # ---------------------------------------------------------------- AC-1
@@ -636,8 +807,9 @@ def test_ac1_orchestrator_rule_keys_restored(env, fake_ao, tmp_path):
 
 
 def test_ac1_disable_restores_exact_prev(env, fake_ao, tmp_path):
-    """AC-1: disable restores the snapshot via --config-json, preserving
-    all other config keys."""
+    """AC-1/AC-2(F5): disable restores the snapshot through the field
+    flags enable touched — ONE daemon-side merge — preserving all
+    other config keys; --config-json is never sent."""
     repo = tmp_path / "repo"
     repo.mkdir()
     add_ao_project(fake_ao, "p1", repo)
@@ -648,7 +820,10 @@ def test_ac1_disable_restores_exact_prev(env, fake_ao, tmp_path):
     assert out["restored_orchestrator"] == original_orch
     assert fake_ao.get_config("p1") == original_cfg
     sc = [c for c in fake_ao.calls() if c[:2] == ["project", "set-config"]]
-    assert any("--config-json" in c for c in sc)
+    assert not any("--config-json" in c for c in sc)
+    last = sc[-1]
+    assert last[last.index("--orchestrator-agent") + 1] == "other-orch"
+    assert last[last.index("--orchestrator-rules-file") + 1] == ""
 
 
 def test_ac1_disable_drops_orchestrator_key_when_absent(
@@ -1278,28 +1453,24 @@ def test_ac3_ao_account_must_exist_in_account_ls(env, fake_ao, tmp_path):
     assert attempt(env, "att1")["state"] == "queued"
 
 
-def test_ac3_explicit_ao_account_verified_via_account_ls(
+def test_ac3_explicit_ao_account_alone_cannot_bind(
         env, fake_ao, tmp_path):
-    """AC-3/F3: an explicit --ao-account with no enrolled credential_ref
-    is accepted only when `ao account ls` confirms the account exists
-    for the harness's provider — never arbitrary."""
+    """AC-3/F3: an explicit --ao-account WITHOUT an enrolled
+    credential_ref is refused — membership in `ao account ls` does not
+    prove the ScopePilot account is associated with that credential."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_account(env, "cc1", harness="claude-code",
                  grants=[("p1", "worker", "ao")])
     make_ao_task(env, "t1", "cc1", base_sha=head)
     insert_ao_attempt(env, "att1", account_id="cc1", base_sha=head,
                       fence=5)
-    with pytest.raises(Conflict):
-        ao_agent.spawn_worker(env.conn, "att1",
-                              ao_account="bogus-account",
-                              now=env.clock.now())
+    for ao_acct in ("bogus-account", "device-claude"):
+        with pytest.raises(Conflict) as ei:
+            ao_agent.spawn_worker(env.conn, "att1",
+                                  ao_account=ao_acct,
+                                  now=env.clock.now())
+        assert "credential_ref" in str(ei.value)
     assert not fake_ao.spawn_calls()
-    out = ao_agent.spawn_worker(env.conn, "att1",
-                                ao_account="device-claude",
-                                now=env.clock.now())
-    spawn = fake_ao.spawn_calls()[0]
-    assert spawn[spawn.index("--account") + 1] == "device-claude"
-    assert out["ao_account"] == "device-claude"
 
 
 def test_ac3_ao_account_provider_mismatch_rejected(env, fake_ao,
@@ -1341,7 +1512,9 @@ def test_ac3_ao_account_logged_out_rejected(env, fake_ao, tmp_path):
 
 def test_ac3_account_harness_requires_binding(env, fake_ao, tmp_path):
     """AC-3/F3: for --account-capable harnesses the spawn fails closed
-    when no AO account id can be resolved."""
+    when no AO account id can be resolved — a path-like credential_ref
+    is not a declared AO account id, and an explicit --ao-account cannot
+    substitute for the enrolled declaration."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_account(env, "cc1", harness="claude-code",
                  credential_ref="/path/to/cred-file",
@@ -1351,13 +1524,11 @@ def test_ac3_account_harness_requires_binding(env, fake_ao, tmp_path):
                       fence=5)
     with pytest.raises(Conflict):
         ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    with pytest.raises(Conflict):
+        ao_agent.spawn_worker(env.conn, "att1",
+                              ao_account="device-claude",
+                              now=env.clock.now())
     assert not fake_ao.spawn_calls()
-    # explicit --ao-account satisfies the binding when verified
-    out = ao_agent.spawn_worker(env.conn, "att1",
-                               ao_account="device-claude",
-                               now=env.clock.now())
-    spawn = fake_ao.spawn_calls()[0]
-    assert spawn[spawn.index("--account") + 1] == "device-claude"
 
 
 def test_ac3_ao_account_mismatch_rejected(env, fake_ao, tmp_path):
@@ -1470,3 +1641,913 @@ def test_ac3_stopped_attempt_during_spawn_not_resurrected(
     ).fetchone()
     assert ev is not None
     assert json.loads(ev["payload"])["session_id"] == "sess-abc123"
+
+
+# --------------------------------------------------- AC-1 (F3) extras
+
+def test_ac1_devin_requires_declared_daemon_binding(env, fake_ao,
+                                                    tmp_path):
+    """AC-1/F3: an account-less harness launches on the daemon's single
+    credential — the enrolled ScopePilot account must declare the
+    canonical ``ao:<harness>`` binding or the spawn refuses."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    env.conn.execute(
+        "UPDATE accounts SET credential_ref=NULL WHERE account_id='a1'")
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert "ao:devin" in str(ei.value)
+    assert not fake_ao.spawn_calls()
+    assert attempt(env, "att1")["state"] == "queued"
+    assert free_slots(env, "a1") == 1
+
+
+def test_ac1_devin_arbitrary_credential_ref_rejected(env, fake_ao,
+                                                    tmp_path):
+    """AC-1/F3: a credential_ref that is not the canonical ao:<harness>
+    token does not demonstrably claim the daemon credential — AO never
+    identifies it, so only the declared exclusive claim is safe."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    env.conn.execute(
+        "UPDATE accounts SET credential_ref='my-devin-key'"
+        " WHERE account_id='a1'")
+    with pytest.raises(Conflict):
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert not fake_ao.spawn_calls()
+
+
+def test_ac1_binding_is_exclusive_across_accounts(env, fake_ao, tmp_path):
+    """AC-1/F3: two enabled accounts claiming the same AO credential
+    would charge separate slots to one actual credential — the launch
+    is refused until the other claim is released. An account without an
+    ao grant cannot compete for the binding."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "a3", harness="devin")  # no grants -> cannot run ao
+    make_account(env, "a2", harness="devin",
+                 grants=[("p1", "worker", "ao")])  # also claims ao:devin
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert "a2" in str(ei.value)
+    assert not fake_ao.spawn_calls()
+    # disabling the competing claimant releases the binding
+    accounts.set_enabled(env.conn, "a2", False, now=env.clock.now())
+    out = ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert out["account_id"] == "a1"
+    assert out["harness"] == "devin"
+
+
+def test_ac1_shared_ao_account_claim_rejected(env, fake_ao, tmp_path):
+    """AC-1/F3: two ScopePilot accounts declaring the same AO
+    subscription account share one actual credential — refused until
+    the rival claim is revoked."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "cc2", harness="claude-code",
+                 credential_ref="device-claude",
+                 grants=[("p1", "worker", "ao")])
+    make_account(env, "cc1", harness="claude-code",
+                 credential_ref="device-claude",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "cc1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="cc1", base_sha=head,
+                      fence=5)
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert "cc2" in str(ei.value)
+    assert not fake_ao.spawn_calls()
+    accounts.revoke(env.conn, "cc2", now=env.clock.now())
+    out = ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert out["ao_account"] == "device-claude"
+
+
+def test_ac1_ao_account_flag_confirms_enrolled_id(env, fake_ao, tmp_path):
+    """AC-1/F3: --ao-account may CONFIRM the enrolled credential but can
+    never pick a different or undeclared one."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "cc1", harness="claude-code",
+                 credential_ref="device-claude",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "cc1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="cc1", base_sha=head,
+                      fence=5)
+    out = ao_agent.spawn_worker(env.conn, "att1",
+                                ao_account="device-claude",
+                                now=env.clock.now())
+    assert out["ao_account"] == "device-claude"
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn[spawn.index("--account") + 1] == "device-claude"
+
+
+# --------------------------------------------------- AC-2 (F5) extras
+
+def test_ac2_disable_refuses_orchestrator_subkey_drift(
+        env, fake_ao, tmp_path):
+    """AC-2/F5: an external change to orchestrator.agentConfig — with
+    agent and rules-file untouched — must refuse disable, not be
+    silently overwritten by the snapshot restore."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    cfg = fake_ao.get_config("p1")
+    cfg["orchestrator"]["agentConfig"] = {"external": True}
+    fake_ao.set_config("p1", cfg)
+    with pytest.raises(Conflict):
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert fake_ao.get_config("p1")["orchestrator"]["agentConfig"] == \
+        {"external": True}
+    assert not any("--config-json" in c for c in fake_ao.calls())
+
+
+def test_ac2_disable_refuses_orchestrator_rules_drift(
+        env, fake_ao, tmp_path):
+    """AC-2/F5: an external change to top-level orchestratorRules is
+    also refused — the install check covers ALL orchestrator keys."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    cfg = fake_ao.get_config("p1")
+    cfg["orchestratorRules"] = "external rules"
+    fake_ao.set_config("p1", cfg)
+    with pytest.raises(Conflict):
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert fake_ao.get_config("p1")["orchestratorRules"] == \
+        "external rules"
+    assert not any("--config-json" in c for c in fake_ao.calls())
+
+
+def test_ac2_disable_never_erases_concurrent_external_write(
+        env, fake_ao, tmp_path):
+    """AC-2/F5 (fail-closed CAS): AO 0.15.6 has no config CAS, so the
+    restore is a daemon-side field-flag merge — an external write
+    landing INSIDE the set-config boundary (after our last read) is
+    merged, never erased by a whole-config replace. Fails under the
+    old --config-json restore, which clobbered the patch."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    st = fake_ao.state()
+    st["set_config_external_patch"] = {"externalKey": {"raced": 1}}
+    fake_ao.save(st)
+    out = ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is False
+    cfg = fake_ao.get_config("p1")
+    assert cfg["externalKey"] == {"raced": 1}  # racing write survived
+    assert cfg["orchestrator"]["agent"] == "other-orch"  # restore landed
+    assert "orchestratorRulesFile" not in cfg
+    assert not any("--config-json" in c for c in fake_ao.calls())
+
+
+def test_ac2_disable_fails_closed_on_concurrent_orch_write(
+        env, fake_ao, tmp_path):
+    """AC-2/F5: an external write to an orchestrator-adjacent key inside
+    the set-config boundary survives the merge (we never name it) — and
+    the post-write verify against the recorded prev fails closed: the
+    record is retained, no ao.disabled marker is written, and a retry
+    refuses rather than erasing the foreign change."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    st = fake_ao.state()
+    st["set_config_external_patch"] = {
+        "orchestratorRules": "external mid-write rules"}
+    fake_ao.save(st)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert "could not be verified" in str(ei.value)
+    cfg = fake_ao.get_config("p1")
+    # the foreign write survived — never erased
+    assert cfg["orchestratorRules"] == "external mid-write rules"
+    # our leaf restore did land (merge), but the record is NOT closed
+    assert cfg["orchestrator"]["agent"] == "other-orch"
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.disabled'").fetchone() \
+        is None
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.restore_unverified'"
+    ).fetchone() is not None
+    # retry fails closed: live matches neither install nor recorded prev
+    with pytest.raises(Conflict):
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert fake_ao.get_config("p1")["orchestratorRules"] == \
+        "external mid-write rules"
+
+
+def test_ac2_disable_fails_closed_when_restore_unverifiable(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-2/F5 (set): when the post-write re-read cannot verify the
+    restore, disable fails closed — no ao.disabled marker, an
+    ao.restore_unverified event is recorded, and a clean retry can
+    still close the record."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    original_cfg = fake_ao.get_config("p1")
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    real_project = ao_agent._project
+    calls = {"n": 0}
+
+    def lying_read(pid):
+        proj = real_project(pid)
+        calls["n"] += 1
+        # call 1 is the record-selection read, call 2 the pre-merge
+        # compare re-read (C2-1), call 3 the post-write verification
+        if calls["n"] == 3:  # the post-write verification read
+            proj["config"]["orchestratorRules"] = {"tampered": True}
+        return proj
+
+    monkeypatch.setattr(ao_agent, "_project", lying_read)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert "could not be verified" in str(ei.value)
+    assert fake_ao.get_config("p1") == original_cfg  # restore did land
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.disabled'").fetchone() \
+        is None
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.restore_unverified'"
+    ).fetchone() is not None
+    # retry with an honest read verifies the (already restored) state
+    # and closes the marker
+    monkeypatch.setattr(ao_agent, "_project", real_project)
+    out = ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is False
+
+
+def test_ac2_enable_refuses_unverified_install(env, fake_ao, tmp_path):
+    """AC-2/F5+F12: set-config reporting success without leaving the
+    recorded install is NOT an enable — the pending snapshot is kept
+    for recovery and a retry still preserves the true original."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    set_config_mode(fake_ao, "noapply")
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    assert "pending" in str(ei.value)
+    st = ao_agent.status(env.conn, "p1")
+    assert st["enabled"] is False
+    assert st["pending_install"] is False  # nothing landed
+    set_config_mode(fake_ao, "ok")
+    out = ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is True
+
+
+# --------------------------------------------------- AC-3 (F12) tests
+
+def test_ac3_reenable_pending_install_recoverable_by_disable(
+        env, fake_ao, tmp_path):
+    """AC-3/F12: enable(A) then re-enable(B) whose set-config lands but
+    reports failure leaves live == pending install B. status reports
+    pending_install (not enabled) and disable restores the ORIGINAL
+    config — the newer pending record supersedes the stale enabled
+    record."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    original_cfg = fake_ao.get_config("p1")
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    set_config_mode(fake_ao, "apply-fail")
+    with pytest.raises(ScopePilotError):
+        ao_agent.enable(env.conn, "p1", harness="codex",
+                        now=env.clock.now())
+    assert fake_ao.get_config("p1")["orchestrator"]["agent"] == "codex"
+    set_config_mode(fake_ao, "ok")
+    st = ao_agent.status(env.conn, "p1")
+    assert st["enabled"] is False
+    assert st["pending_install"] is True
+    out = ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is False
+    assert fake_ao.get_config("p1") == original_cfg
+
+
+def test_ac3_reenable_pending_never_applied_disable_uses_active(
+        env, fake_ao, tmp_path):
+    """AC-3/F12: a failed re-enable that never landed leaves live ==
+    install A; disable restores via the still-matching enabled record
+    even though a newer pending record exists."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    original_cfg = fake_ao.get_config("p1")
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    set_config_mode(fake_ao, "fail")  # rejected before applying
+    with pytest.raises(ScopePilotError):
+        ao_agent.enable(env.conn, "p1", harness="codex",
+                        now=env.clock.now())
+    assert fake_ao.get_config("p1")["orchestrator"]["agent"] == \
+        "claude-code"  # install A untouched
+    set_config_mode(fake_ao, "ok")
+    out = ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is False
+    assert fake_ao.get_config("p1") == original_cfg
+
+
+def test_ac3_reenable_retry_after_ambiguous_enable(
+        env, fake_ao, tmp_path):
+    """AC-3/F12: retrying enable after the ambiguous re-enable reuses
+    the pending install and still restores the ORIGINAL pre-ScopePilot
+    config on disable."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    original_cfg = fake_ao.get_config("p1")
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    set_config_mode(fake_ao, "apply-fail")
+    with pytest.raises(ScopePilotError):
+        ao_agent.enable(env.conn, "p1", harness="codex",
+                        now=env.clock.now())
+    set_config_mode(fake_ao, "ok")
+    out = ao_agent.enable(env.conn, "p1", harness="codex",
+                          now=env.clock.now())
+    assert out["enabled"] is True and out["harness"] == "codex"
+    row = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.enabled'"
+        " ORDER BY event_id DESC LIMIT 1").fetchone()
+    saved = json.loads(row["payload"])
+    assert saved["harness"] == "codex"
+    assert saved["prev_orch_keys"]["orchestrator"] == \
+        original_cfg["orchestrator"]
+    ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert fake_ao.get_config("p1") == original_cfg
+
+
+# ------------------------------------------------- C2 corrections
+
+def test_ac2_disable_reread_refuses_leaf_drift(env, fake_ao, tmp_path,
+                                               monkeypatch):
+    """AC-2/C2-1: an external write to a leaf WE restore
+    (orchestrator.agent) landing between the record check and the
+    merge is detected by the pre-restore re-read — disable refuses
+    instead of overwriting it. Without the re-read the restore
+    silently clobbers the raced value and reports success."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    real_project = ao_agent._project
+    calls = {"n": 0}
+
+    def racing_read(pid):
+        proj = real_project(pid)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # external write lands after the first (record-selection)
+            # read, before the restore's compare read
+            cfg = fake_ao.get_config("p1")
+            cfg["orchestrator"]["agent"] = "externally-raced"
+            fake_ao.set_config("p1", cfg)
+        return proj
+
+    monkeypatch.setattr(ao_agent, "_project", racing_read)
+    with pytest.raises(Conflict):
+        ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    cfg = fake_ao.get_config("p1")
+    assert cfg["orchestrator"]["agent"] == "externally-raced"
+    sc = [c for c in fake_ao.calls() if c[:2] == ["project", "set-config"]]
+    assert not any("--orchestrator-agent" in c for c in sc[1:])
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.disabled'").fetchone() \
+        is None
+
+
+def test_ac2_disable_reread_closes_manual_restore(env, fake_ao,
+                                                  tmp_path, monkeypatch):
+    """AC-2/C2-1: if an operator's manual restore lands between the two
+    reads, the re-read recognizes live == recorded prev and closes the
+    marker WITHOUT issuing a restore write."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    original_cfg = fake_ao.get_config("p1")
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    real_project = ao_agent._project
+    calls = {"n": 0}
+
+    def restoring_read(pid):
+        proj = real_project(pid)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            fake_ao.set_config("p1", original_cfg)
+        return proj
+
+    monkeypatch.setattr(ao_agent, "_project", restoring_read)
+    out = ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    assert out["enabled"] is False
+    sc = [c for c in fake_ao.calls() if c[:2] == ["project", "set-config"]]
+    # only the enable's set-config ran; no restore write was needed
+    assert len(sc) == 1
+    assert fake_ao.get_config("p1") == original_cfg
+
+
+def test_ac1_binding_whitespace_equivalent_rejected(env, fake_ao,
+                                                    tmp_path):
+    """AC-1/C2-2: a competitor declaring the same AO credential with
+    padding whitespace (' ao:devin ') is the SAME claim — the
+    normalized exclusivity check must refuse the launch. Without
+    normalization the raw comparison misses it and the spawn proceeds,
+    charging two accounts to one credential."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "a2", harness="devin",
+                 credential_ref=" ao:devin ",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert "a2" in str(ei.value)
+    assert not fake_ao.spawn_calls()
+
+
+@pytest.mark.parametrize("live_state", ["reserved", "running",
+                                        "quarantined"])
+def test_ac1_binding_retained_while_prior_attempt_live(
+        env, fake_ao, tmp_path, live_state):
+    """AC-1/C2-3: disabling the competing claimant does NOT release its
+    credential claim while a live AO attempt may still consume it —
+    only after the attempt resolves may the binding pass. Without the
+    live-attempt check a disabled competitor is skipped entirely."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "a2", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att-live", account_id="a2",
+                      state=live_state, base_sha=head, fence=6)
+    accounts.set_enabled(env.conn, "a2", False, now=env.clock.now())
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert "a2" in str(ei.value)
+    assert not fake_ao.spawn_calls()
+    # once the live attempt resolves the claim is released
+    env.conn.execute(
+        "UPDATE attempts SET state='stopped' WHERE attempt_id='att-live'")
+    out = ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert out["account_id"] == "a1"
+
+
+def test_ac1_binding_released_after_terminal_attempt(env, fake_ao,
+                                                     tmp_path):
+    """AC-1/C2-3: a disabled competitor whose AO attempt is already in a
+    terminal state does NOT retain the claim — its session provably
+    ended."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "a2", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att-dead", account_id="a2", state="stopped",
+                      base_sha=head, fence=6)
+    accounts.set_enabled(env.conn, "a2", False, now=env.clock.now())
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    out = ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    assert out["account_id"] == "a1"
+
+
+def test_ac4_spawn_output_loose_token_refused(env, fake_ao):
+    """AC-4/C2-4: output that merely CONTAINS a session-id-looking token
+    — not the documented contract line — is refused rather than
+    recorded as the session handle. Fails with the removed loose-token
+    fallback, which accepted any trailing hex/sess-* word."""
+    with pytest.raises(ScopePilotError):
+        ao_agent._parse_session_id("done: 0123456789abcdef\n")
+    with pytest.raises(ScopePilotError):
+        ao_agent._parse_session_id("session sess-xyz9 started\n")
+
+
+# ------------------------------------------------- AC-F13
+
+def test_f13_rules_forbid_direct_ao_spawn(env, fake_ao):
+    """AC-F13 (rules): the orchestrator rules installed by `ao enable`
+    allow worker spawns ONLY through `scopepilot ao spawn-worker` —
+    direct `ao spawn` is forbidden. The fallback content matches the
+    packaged template byte for byte."""
+    content = ao_agent.RULES_TEMPLATE_PATH.read_text()
+    assert content == ao_agent.DEFAULT_RULES_CONTENT
+    assert "scopepilot ao spawn-worker" in content
+    assert "ao spawn --kind" not in content
+
+
+def test_f13_unaccounted_session_quarantined_alerted_once(
+        env, fake_ao, tmp_path):
+    """AC-F13: a fake `ao` reporting an extra session -> the tick
+    records ao.unaccounted_session, quarantines a shadow attempt
+    holding the matched account's slot and raises the owner alert —
+    and a repeated tick does not alert again."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    set_live_sessions(fake_ao, [live_session("sess-rogue")])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-rogue"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["state"] == "quarantined"
+    assert shadow["account_id"] == "a1"
+    assert shadow["external_handle"] == "sess-rogue"
+    assert free_slots(env, "a1") == 0
+    kinds = [r["kind"] for r in env.conn.execute(
+        "SELECT kind FROM events WHERE kind LIKE 'ao.%'")]
+    assert kinds.count("ao.unaccounted_session") == 1
+    assert kinds.count("ao.owner_alert") == 1
+    # a repeated tick keeps the hold but neither records nor alerts again
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-rogue"]
+    kinds = [r["kind"] for r in env.conn.execute(
+        "SELECT kind FROM events WHERE kind LIKE 'ao.%'")]
+    assert kinds.count("ao.unaccounted_session") == 1
+    assert kinds.count("ao.owner_alert") == 1
+    assert free_slots(env, "a1") == 0
+
+
+def test_f13_shadow_released_when_session_ends(env, fake_ao, tmp_path):
+    """AC-F13: once the foreign session disappears the next tick
+    releases the held slot and closes the shadow record."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    set_live_sessions(fake_ao, [live_session("sess-rogue")])
+    ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert free_slots(env, "a1") == 0
+    set_live_sessions(fake_ao, [])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == []
+    assert st["resolved_sessions"] == ["sess-rogue"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["state"] == "stopped"
+    assert free_slots(env, "a1") == 1
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.unaccounted_session_end'"
+    ).fetchone() is not None
+
+
+def test_f13_unidentifiable_session_holds_worker_slot(
+        env, fake_ao, tmp_path):
+    """AC-F13: a session whose harness maps to no single claiming
+    account charges a global worker slot instead (the ruling's
+    fallback)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    set_live_sessions(fake_ao, [
+        live_session("sess-rogue", harness="unknown-harness")])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-rogue"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["state"] == "quarantined"
+    assert shadow["account_id"] is None
+    assert free_slots(env, "a1") == 1  # account slot untouched
+    free_workers = env.conn.execute(
+        "SELECT COUNT(*) FROM worker_slots WHERE attempt_id IS NULL"
+    ).fetchone()[0]
+    assert free_workers == 1  # one of two worker slots held
+
+
+def test_f13_known_and_scopepilot_sessions_skipped(env, fake_ao,
+                                                   tmp_path):
+    """AC-F13: sessions whose id is a recorded attempt handle, on a
+    ScopePilot attempt branch, terminated, or orchestrator-role are
+    NOT unaccounted capacity."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1")
+    insert_ao_attempt(env, "att1", account_id="a1", state="running",
+                      fence=5)
+    env.conn.execute(
+        "UPDATE attempts SET external_handle='sess-ours'"
+        " WHERE attempt_id='att1'")
+    set_live_sessions(fake_ao, [
+        live_session("sess-ours"),            # recorded handle
+        live_session("sess-inflight",
+                     branch="scopepilot/att1/abc123def456"),
+        live_session("sess-base",
+                     branch="scopepilot/att1-base"),
+        live_session("sess-term", terminated=True),
+        live_session("scopepilot-orch", role="orchestrator"),
+    ])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == []
+    assert free_slots(env, "a1") == 1
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.unaccounted_session'"
+    ).fetchone() is None
+
+
+def test_f13_reconcile_still_quarantines_shadow(env, fake_ao, tmp_path):
+    """AC-F13: a coordinator reconcile keeps the foreign-session shadow
+    quarantined and re-binds its slot — the same invariant as any
+    quarantined attempt."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    set_live_sessions(fake_ao, [live_session("sess-rogue")])
+    ao_agent.status(env.conn, "p1", now=env.clock.now())
+    env.conn.execute(  # simulate a stripped hold
+        "UPDATE account_slots SET attempt_id=NULL"
+        " WHERE attempt_id='ao-foreign-sess-rogue'")
+    report = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                 now=env.clock.now())
+    assert "ao-foreign-sess-rogue" in report["quarantined"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["state"] == "quarantined"
+    assert free_slots(env, "a1") == 0  # hold re-bound
+
+
+def test_f13_over_capacity_blocks_reservations_until_end(
+        env, fake_ao, tmp_path):
+    """AC-F13: at full account capacity the shadow cannot take a slot —
+    ao.over_capacity is recorded and the durable hold (a pending
+    dispatch intent) makes the next freed slot go to the shadow before
+    any new reservation can claim it, so reservations stay blocked
+    until the session ends. Without the intent a freed slot would go
+    to a new reservation while the rogue session still lives."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1")
+    occupied_slot(env, "a1")  # the only account slot is already held
+    set_live_sessions(fake_ao, [live_session("sess-rogue")])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-rogue"]
+    assert st["over_capacity_sessions"] == ["sess-rogue"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["state"] == "quarantined"
+    assert shadow["account_id"] == "a1"
+    ev = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.over_capacity'"
+    ).fetchone()
+    p = json.loads(ev["payload"])
+    assert p["session_id"] == "sess-rogue"
+    assert p["account_id"] == "a1"
+    assert p["slot_class"] == "account"
+    # a repeated tick neither duplicates the event nor binds a slot
+    ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.over_capacity'"
+    ).fetchone()[0] == 1
+    assert not ao_agent._shadow_slot_held(
+        env.conn, "ao-foreign-sess-rogue")
+    # free the slot while the rogue session still lives: the durable
+    # hold re-binds it to the shadow inside reserve, before account
+    # selection — the new reservation is refused capacity-full
+    env.conn.execute(
+        "UPDATE account_slots SET attempt_id=NULL"
+        " WHERE attempt_id='other-att'")
+    env.conn.execute(
+        "UPDATE attempts SET state='stopped' WHERE attempt_id='other-att'")
+    task = helpers.task_row(env, "t1")
+    with tx(env.conn):
+        att, reason = scheduler.reserve(env.conn, task,
+                                        now=env.clock.now())
+    assert att is None and "capacity-full" in str(reason)
+    held = env.conn.execute(
+        "SELECT attempt_id FROM account_slots WHERE account_id='a1'"
+        " AND attempt_id IS NOT NULL").fetchone()
+    assert held["attempt_id"] == "ao-foreign-sess-rogue"
+    # the session ends -> hold released, intent closed, reserve unblocked
+    set_live_sessions(fake_ao, [])
+    ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert attempt(env, "ao-foreign-sess-rogue")["state"] == "stopped"
+    intent = env.conn.execute(
+        "SELECT status FROM dispatch_intents"
+        " WHERE attempt_id='ao-foreign-sess-rogue'").fetchone()
+    assert intent["status"] == "abandoned"
+    with tx(env.conn):
+        att, reason = scheduler.reserve(env.conn, task,
+                                        now=env.clock.now())
+    assert att is not None, reason
+
+
+def test_f13_worker_slot_over_capacity_blocks_reservation(
+        env, fake_ao, tmp_path):
+    """AC-F13: an unattributable foreign session falls back to a global
+    worker slot; at full worker capacity the durable hold re-binds the
+    next freed worker slot ahead of a new reservation."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo)
+    helpers.make_project(env, "p1")
+    make_account(env, "a1", harness="devin",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "a1")
+    for i in (1, 2):  # occupy both global worker slots
+        env.conn.execute(
+            "INSERT INTO attempts (attempt_id, project_id, task_id,"
+            " task_revision, role, backend, account_id, state,"
+            " created_at, updated_at) VALUES ('w%d', 'p1', 't1', 1,"
+            " 'worker', 'fake', 'a1', 'running', ?, ?)" % i,
+            (str(env.clock.now()), str(env.clock.now())))
+        env.conn.execute(
+            "UPDATE worker_slots SET attempt_id='w%d' WHERE ordinal=("
+            " SELECT min(ordinal) FROM worker_slots"
+            " WHERE attempt_id IS NULL)" % i)
+    set_live_sessions(fake_ao, [
+        live_session("sess-rogue", harness="unknown-harness")])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["over_capacity_sessions"] == ["sess-rogue"]
+    shadow = attempt(env, "ao-foreign-sess-rogue")
+    assert shadow["account_id"] is None
+    ev = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.over_capacity'"
+    ).fetchone()
+    assert json.loads(ev["payload"])["slot_class"] == "worker"
+    # free one worker slot while the session lives: the durable hold
+    # re-binds it to the shadow, not to a new reservation
+    env.conn.execute(
+        "UPDATE worker_slots SET attempt_id=NULL WHERE attempt_id='w1'")
+    with tx(env.conn):
+        scheduler._restore_pending_quarantines(env.conn)
+    held = {r["attempt_id"] for r in env.conn.execute(
+        "SELECT attempt_id FROM worker_slots"
+        " WHERE attempt_id IS NOT NULL")}
+    assert held == {"w2", "ao-foreign-sess-rogue"}
+    task = helpers.task_row(env, "t1")
+    with pytest.raises(Conflict):
+        with tx(env.conn):
+            scheduler.reserve(env.conn, task, now=env.clock.now())
+    # session ends -> hold released, intent closed, reserve unblocked
+    set_live_sessions(fake_ao, [])
+    ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert attempt(env, "ao-foreign-sess-rogue")["state"] == "stopped"
+    with tx(env.conn):
+        att, reason = scheduler.reserve(env.conn, task,
+                                        now=env.clock.now())
+    assert att is not None, reason
+
+
+# ------------------------------------------------- D-38 (F3/C2-A1)
+
+def _spawn_packet(fake):
+    spawn = fake.spawn_calls()[-1]
+    return json.loads(
+        spawn[spawn.index("--prompt") + 1].rsplit("\n", 1)[-1])
+
+
+def test_d38_claude_code_charge_equals_enrolled_identity(
+        env, fake_ao, tmp_path):
+    """D-38/F3/C2-A1: the credential the daemon bills for the spawn is
+    provably the identity bound to the selected ScopePilot account —
+    asserted on the fake daemon's argv (--account) and its account
+    store. For account-capable harnesses the billed identity IS the
+    enrolled credential_ref."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_account(env, "cc1", harness="claude-code",
+                 credential_ref="device-claude",
+                 grants=[("p1", "worker", "ao")])
+    make_ao_task(env, "t1", "cc1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="cc1", base_sha=head,
+                      fence=5)
+    out = ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    charge = fake_ao.state()["spawn_charges"][-1]
+    assert charge["account"] == "device-claude"
+    assert charge["credential"] == "device-claude"
+    assert charge["harness"] == "claude-code"
+    assert charge["packet_account"] == "cc1"
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn[spawn.index("--account") + 1] == "device-claude"
+    pkt = _spawn_packet(fake_ao)
+    assert pkt["ao_account"] == "device-claude"
+    assert pkt["credential_binding"] == "device-claude"
+    assert pkt["account_id"] == "cc1"
+    assert out["ao_account"] == "device-claude"
+
+
+def test_d38_devin_charges_daemon_per_agent_credential(
+        env, fake_ao, tmp_path):
+    """D-38/F3/C2-A1: devin has no --account; the daemon bills its
+    single per-agent devin credential — the identity the selected
+    ScopePilot account claims exclusively as credential_ref 'ao:devin'.
+    Proven via the recorded charge and the per-agent credential store
+    located through env (AO_FAKE_STATE)."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    st = fake_ao.state()
+    charge = st["spawn_charges"][-1]
+    # the billed identity is the daemon's ONLY devin credential — the
+    # one the canonical 'ao:devin' binding names; no per-session
+    # account was passed
+    assert charge["account"] is None
+    assert charge["credential"] == st["agent_credentials"]["devin"]
+    assert charge["harness"] == "devin"
+    assert charge["packet_account"] == "a1"
+    spawn = fake_ao.spawn_calls()[0]
+    assert "--account" not in spawn
+    pkt = _spawn_packet(fake_ao)
+    assert pkt["credential_binding"] == "ao:devin"
+    assert pkt["ao_account"] is None
+    assert pkt["account_id"] == "a1"
+    enrolled = env.conn.execute(
+        "SELECT credential_ref FROM accounts WHERE account_id='a1'"
+    ).fetchone()
+    assert enrolled["credential_ref"] == "ao:devin"
+
+
+def test_d38_binding_mismatch_refused_daemon_side(env, fake_ao):
+    """D-38/F3/C2-A1: a spawn whose packet declares a binding that does
+    not match the credential the daemon would bill is refused — the
+    assertion holds even if a bad packet ever reached the daemon.
+    ScopePilot never sends one; this proves the check exists."""
+    pkt = {"account_id": "cc1", "ao_account": "device-claude",
+           "credential_binding": "device-codex"}  # not the billed id
+    prompt = "work\n" + json.dumps(pkt)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.run_ao(
+            ["spawn", "--project", "p1", "--kind", "worker",
+             "--harness", "claude-code", "--branch", "b", "--name", "n",
+             "--prompt", prompt, "--account", "device-claude"])
+    assert getattr(ei.value, "post_exec", False) is True
+    assert not fake_ao.state().get("spawn_charges")
+
+
+def test_d38_unenrolled_account_refused_daemon_side(env, fake_ao):
+    """D-38: the daemon refuses to bill an --account id absent from its
+    account store — ScopePilot's `ao account ls` check is the first
+    gate; this proves the daemon-side check catches what slips."""
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.run_ao(
+            ["spawn", "--project", "p1", "--kind", "worker",
+             "--harness", "claude-code", "--branch", "b", "--name",
+             "n", "--prompt", "x", "--account", "ghost-acct"])
+    assert getattr(ei.value, "post_exec", False) is True
+    assert not fake_ao.state().get("spawn_charges")
+
+
+def test_d38_spawn_without_daemon_credential_quarantines(
+        env, fake_ao, tmp_path):
+    """D-38/F3/C2-A1 (boundary): when the daemon holds no credential for
+    the bound harness the spawn fails post-exec — ambiguous — so the
+    attempt is quarantined keeping slots, never released."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
+                      fence=5)
+    set_agent_credentials(fake_ao, {})  # authStatus still 'authorized'
+    with pytest.raises(ScopePilotError):
+        ao_agent.spawn_worker(env.conn, "att1", now=env.clock.now())
+    att = attempt(env, "att1")
+    assert att["state"] == "quarantined"
+    assert free_slots(env, "a1") == 0
+    assert not fake_ao.state().get("spawn_charges")
+
+
+# ------------------------------------------------- C2-A2
+
+def test_c2a2_empty_field_flag_readback_removes_field(
+        env, fake_ao, tmp_path):
+    """AC-2/C2-A2: an empty field-flag value removes the field — the
+    `ao project get` READBACK shows the key absent, never "" (the
+    pinned binary's `,omitempty` tags; the live non-mutating probe
+    showed "" is transmitted unchanged). disable relies on this to
+    drop a previously-unset orchestratorRulesFile."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    add_ao_project(fake_ao, "p1", repo, with_orchestrator=False)
+    ao_agent.enable(env.conn, "p1", now=env.clock.now())
+    live = ao_agent._project("p1")  # readback shows the written value
+    assert live["config"]["orchestratorRulesFile"] == \
+        ao_agent.DEFAULT_REPO_RULES_RELPATH
+    ao_agent.disable(env.conn, "p1", now=env.clock.now())
+    sc = [c for c in fake_ao.calls()
+          if c[:2] == ["project", "set-config"]]
+    last = sc[-1]
+    # the "" restore values reach the daemon exactly as empty strings
+    assert last[last.index("--orchestrator-agent") + 1] == ""
+    assert last[last.index("--orchestrator-rules-file") + 1] == ""
+    # readback: the keys are ABSENT — not "" — and the emptied
+    # orchestrator object is itself omitted
+    cfg = ao_agent._project("p1")["config"]
+    assert "orchestratorRulesFile" not in cfg
+    assert "orchestrator" not in cfg

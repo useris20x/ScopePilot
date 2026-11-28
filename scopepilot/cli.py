@@ -223,7 +223,9 @@ def main(argv=None):
     c.add_argument("--account", default=None,
                    help="ScopePilot account_id")
     c.add_argument("--ao-account", default=None,
-                   help="AO subscription account id (claude-code/codex only)")
+                   help="AO subscription account id; may only confirm "
+                        "the account's enrolled credential_ref "
+                        "(claude-code/codex only)")
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -411,8 +413,11 @@ def _dispatch(args, conn, clock):
     if args.cmd == "run" and args.sub == "start":
         scheduler.ensure_worker_slots(conn, args.worker_slots)
         scheduler.reconcile(conn, _all_runners(args), now=now)
-        return scheduler.dispatch_pass(
+        out = scheduler.dispatch_pass(
             conn, args.project, _all_runners(args), now=now)
+        out["ao_unaccounted"] = _ao_detect_all(
+            conn, now, project_id=args.project)
+        return out
 
     if args.cmd == "run" and args.sub == "status":
         out = scheduler.status(conn, args.project)
@@ -480,7 +485,9 @@ def _dispatch(args, conn, clock):
         return {"restored": args.data_dir}
 
     if args.cmd == "reconcile":
-        return scheduler.reconcile(conn, _all_runners(args), now=now)
+        report = scheduler.reconcile(conn, _all_runners(args), now=now)
+        report["ao_unaccounted"] = _ao_detect_all(conn, now)
+        return report
 
     if args.cmd == "ao":
         if args.sub == "enable":
@@ -490,7 +497,7 @@ def _dispatch(args, conn, clock):
         if args.sub == "disable":
             return ao_agent.disable(conn, args.project, now=now)
         if args.sub == "status":
-            return ao_agent.status(conn, args.project)
+            return ao_agent.status(conn, args.project, now=now)
         if args.sub == "spawn-worker":
             return ao_agent.spawn_worker(
                 conn, args.attempt_id, project_id=args.project,
@@ -514,6 +521,30 @@ def _all_runners(args):
     return {"fake": FakeRunner(f"{args.data_dir}/fake-runner.json"),
             "acpx": AcpxRunner(f"{args.data_dir}/profiles/acpx"),
             "local": LocalRunner(f"{args.data_dir}/local-runner.json")}
+
+
+def _ao_detect_all(conn, now, project_id=None):
+    """F13 detection on every coordinator tick: scan each project AO
+    activity touches (ao-backend attempts or recorded AO enable
+    markers) for sessions ScopePilot did not launch. Read-only
+    ``ao session ls`` per project; an unreachable daemon fails closed
+    like every other ao call."""
+    q = ("SELECT DISTINCT project_id FROM attempts WHERE backend='ao'"
+         " UNION SELECT project_id FROM events WHERE kind IN"
+         " ('ao.enabled','ao.enable_pending')")
+    if project_id:
+        q = f"SELECT project_id FROM ({q}) WHERE project_id=?"
+        args = (project_id,)
+    else:
+        q = f"SELECT project_id FROM ({q}) WHERE project_id IS NOT NULL"
+        args = ()
+    out = {}
+    for row in conn.execute(q, args).fetchall():
+        scan = ao_agent.detect_unaccounted_sessions(
+            conn, row["project_id"], now=now)
+        if scan["unaccounted"] or scan["resolved"]:
+            out[row["project_id"]] = scan
+    return out
 
 
 # agent_id -> (binary, provider, harness, launcher template or None)

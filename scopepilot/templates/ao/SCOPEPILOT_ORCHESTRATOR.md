@@ -17,13 +17,11 @@ does not replace ScopePilot authority.
 
 ## Spawning worker sessions
 
-Spawn worker sessions ONLY through one of:
-
-- `scopepilot ao spawn-worker <ATTEMPT_ID>` — preferred; it binds the AO
-  session to the fenced ScopePilot attempt.
-- `ao spawn --kind worker --harness devin` — only for the registered
-  project and starting branch the attempt specifies. Always use harness
-  `devin` for workers.
+Spawn worker sessions ONLY through
+`scopepilot ao spawn-worker <ATTEMPT_ID>` — it binds the AO session to
+the fenced ScopePilot attempt. NEVER run `ao spawn` yourself: a session
+not launched through ScopePilot is detected, quarantined and charged
+against capacity until it ends.
 
 Never spawn orchestrator-role sessions yourself, and never start workers
 outside a ScopePilot attempt.

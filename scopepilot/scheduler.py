@@ -729,15 +729,33 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         return submission_id
 
 
+def spawn_in_flight(att) -> bool:
+    """F1: a 'running' attempt whose external handle was never recorded
+    is a launch still in flight — the AO spawn window between the slot
+    claim and the session-id CAS. This is the same ambiguity reconcile
+    keys on (state='running' AND external_handle IS NULL): the spawned
+    session may yet be created, so stop/handoff must quarantine and
+    hold both slots rather than release capacity a real child may be
+    using."""
+    return (att["state"] == "running"
+            and att["external_handle"] is None)
+
+
 def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
     with tx(conn):
         att = _attempt(conn, attempt_id)
         if att["state"] in ("stopped", "failed", "abandoned",
                             "submitted", "completed"):
             return  # already terminal: never clobber state or re-release
-        _bump_task_fence(conn, att["task_id"], att["task_revision"], now)
-        if att["state"] in ("reserved", "quarantined"):
-            # INTEG-F7: a launch may be in flight or the child fate
+        if _fence_current(conn, att):
+            # revoke submission authority only while this attempt still
+            # holds the fence — after a handoff the fence belongs to the
+            # successor and a late stop must not fence it out (F1)
+            _bump_task_fence(
+                conn, att["task_id"], att["task_revision"], now)
+        if (att["state"] in ("reserved", "quarantined")
+                or spawn_in_flight(att)):
+            # INTEG-F7/F1: a launch may be in flight or the child fate
             # unknown — revoke authority now but keep state and slots
             # quarantined until reconcile/_resolve_orphan has runner
             # evidence (§7.1). Repeated stops must not re-release.
