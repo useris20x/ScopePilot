@@ -1,6 +1,7 @@
 """Durable notifications. send() queues inside an existing transaction.
 
-Call retry(conn, now=...) after commit and on each coordinator tick. The project
+Call retry(conn, now=..., project_id=...) once after commit and once per project tick.
+The command receives the stable identity in SCOPEPILOT_NOTIFY_ID as well as JSON. The project
 policy may set notification_command to an argv array and notification_timeout_s
 (default 10). The command receives the payload JSON on stdin; consumers should
 deduplicate durably by question_id, including after a crash during delivery.
@@ -42,15 +43,15 @@ def retry(conn, *, now, project_id=None):
     """Attempt pending deliveries, recording errors for the next tick."""
     if conn.in_transaction:
         raise RuntimeError("retry requires a committed transaction")
-    ids = [r[0] for r in conn.execute(
-        "SELECT notification_id FROM notifications WHERE status='pending' ORDER BY rowid")]
-    for notification_id in ids:
+    ids = list(conn.execute(
+        "SELECT notification_id, attempts FROM notifications WHERE status='pending' ORDER BY rowid"))
+    for notification_id, attempts in ids:
         with tx(conn):
             row = conn.execute("SELECT * FROM notifications WHERE notification_id=? AND status='pending'",
                                (notification_id,)).fetchone()
             if row is None:
                 continue
-            if row["last_attempt_at"] == str(now):
+            if row["attempts"] != attempts:
                 continue
             try:
                 payload = json.loads(row["payload"])
@@ -66,7 +67,9 @@ def retry(conn, *, now, project_id=None):
                     timeout = float(policy.get("notification_timeout_s", 10))
                     if not math.isfinite(timeout) or timeout <= 0:
                         raise ValueError("notification timeout must be finite and positive")
-                    subprocess.run(argv, input=row["payload"], text=True, timeout=timeout,
+                    identity = payload.get("question_id") or payload["notification_id"]
+                    env = {**os.environ, "SCOPEPILOT_NOTIFY_ID": identity}
+                    subprocess.run(argv, input=row["payload"], text=True, timeout=timeout, env=env,
                                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -87,8 +90,10 @@ def retry(conn, *, now, project_id=None):
                             out.flush()
                             os.fsync(out.fileno())
                             data = data[:end]
-                        found = any(json.loads(line).get("_notification_id") == notification_id
-                                    for line in data.splitlines() if line.strip())
+                        found = any(
+                            (item.get("question_id") == payload["question_id"]
+                             if payload.get("question_id") else item.get("_notification_id") == notification_id)
+                            for item in (json.loads(line) for line in data.splitlines() if line.strip()))
                         if not found:
                             out.seek(0, os.SEEK_END)
                             out.write((json.dumps({**payload, "_notification_id": notification_id},

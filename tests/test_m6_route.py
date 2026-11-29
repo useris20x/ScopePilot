@@ -1,5 +1,6 @@
 import json
 import sys
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -19,13 +20,13 @@ def db(tmp_path):
 
 def ask(db, cls, **kwargs):
     return decisions.ask(db, project_id="p", decision_class=cls, owner="o",
-                         default_action="continue", now=1, **kwargs)
+                         default_action=kwargs.pop("default_action", "resume"), now=1, **kwargs)
 
 
 def test_route_and_spend(db, tmp_path):
     q = ask(db, "technical", reason="safe")
     row = db.execute("SELECT * FROM decisions WHERE question_id=?", (q,)).fetchone()
-    assert (row["status"], row["answer"], row["answered_by"], row["reason"]) == ("defaulted", "continue", "coordinator", "safe")
+    assert (row["status"], row["answer"], row["answered_by"], row["reason"]) == ("defaulted", "resume", "coordinator", "safe")
     db.execute("UPDATE projects SET spend_limit_usd=10 WHERE project_id='p'")
     under = ask(db, "spend_over_limit", projected_spend_usd=10)
     over = ask(db, "spend_over_limit", projected_spend_usd=10.01)
@@ -79,6 +80,9 @@ def test_project_isolation_and_quarantine_hold(db):
     assert [r[0] for r in db.execute('SELECT attempt_id FROM worker_slots ORDER BY ordinal')] == ['own', 'held']
     decisions.answer(db, q, text='ok', answered_by='owner', now=2)
     assert db.execute("SELECT status FROM tasks WHERE task_id='foreign'").fetchone()[0] == 'in_progress'
+    assert db.execute("SELECT status FROM tasks WHERE task_id='own'").fetchone()[0] == 'eligible'
+    assert db.execute("SELECT state FROM attempts WHERE attempt_id='own'").fetchone()[0] == 'quarantined'
+    assert [r[0] for r in db.execute("SELECT attempt_id FROM worker_slots ORDER BY ordinal")] == ['own', 'held']
 
 
 def test_routine_resumes_waiting_task_unless_owner_hold(db):
@@ -115,10 +119,10 @@ def test_invalid_timeout_and_single_retry_per_tick(db, timeout):
     db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps({'notification_command': [sys.executable, '-c', 'pass'], 'notification_timeout_s': timeout}),))
     ask(db, 'design_flaw')
     decisions.apply_due_defaults(db, now=1, project_id='p')
-    assert db.execute('SELECT attempts FROM notifications').fetchone()[0] == 1
-    decisions.apply_due_defaults(db, now=2, project_id='p')
+    assert db.execute('SELECT attempts FROM notifications').fetchone()[0] == 2
+    decisions.apply_due_defaults(db, now=1, project_id='p')
     row = db.execute('SELECT attempts,last_error FROM notifications').fetchone()
-    assert row[0] == 2 and 'finite and positive' in row[1]
+    assert row[0] == 3 and 'finite and positive' in row[1]
 
 
 def test_command_timeout_is_recorded_and_retried(db):
@@ -134,11 +138,45 @@ def test_command_timeout_is_recorded_and_retried(db):
 def test_command_receiver_must_deduplicate_after_crash(db, tmp_path):
     output = tmp_path / 'calls'
     script = tmp_path / 'sink.py'
-    script.write_text("import pathlib,sys\np=pathlib.Path(sys.argv[1])\nwith p.open('a') as f: f.write(sys.stdin.read()+'\\n')\n")
+    script.write_text("import json,os,pathlib,sys\np=pathlib.Path(sys.argv[1])\nwith p.open('a') as f: f.write(json.dumps([json.load(sys.stdin),os.environ.get('SCOPEPILOT_NOTIFY_ID')])+'\\n')\n")
     db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps({'notification_command': [sys.executable, str(script), str(output)]}),))
     ask(db, 'design_flaw')
     # Model a crash after the receiver acts and before the delivered commit.
     db.execute("UPDATE notifications SET status='pending', delivered_at=NULL")
     notify.retry(db, now=2)
     calls = [json.loads(line) for line in output.read_text().splitlines()]
-    assert len(calls) == 2 and calls[0]['question_id'] == calls[1]['question_id']
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0][0]['question_id'] == calls[0][1]
+
+
+@pytest.mark.parametrize("action,expected", [("resume", "eligible"), ("hold", "waiting"), ("cancel", "closed")])
+def test_default_action_effect(db, action, expected):
+    db.execute("INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES ('t',1,'p','1','1','x','worker','fake','x','waiting','0')")
+    q = ask(db, 'technical', default_action=action, affected_tasks=['t'])
+    assert db.execute("SELECT status FROM tasks WHERE task_id='t'").fetchone()[0] == expected
+    assert db.execute("SELECT answer FROM decisions WHERE question_id=?", (q,)).fetchone()[0] == action
+
+def test_invalid_default_rejected(db):
+    with pytest.raises(ValueError):
+        ask(db, 'technical', default_action='continue')
+
+
+def test_spend_cli_routes_under_and_over_limit(db, tmp_path):
+    db.execute("UPDATE projects SET spend_limit_usd=10 WHERE project_id='p'")
+    for amount in ('10', '10.01'):
+        result = subprocess.run([sys.executable, '-m', 'scopepilot', '--data-dir', str(tmp_path),
+                                 'decision', 'ask', '--project', 'p', '--class', 'spend_over_limit',
+                                 '--owner', 'o', '--default', 'resume', '--projected-spend-usd', amount],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+    assert [r[0] for r in db.execute("SELECT status FROM decisions ORDER BY rowid")] == ['defaulted', 'open']
+    assert len((tmp_path / 'outbox/owner.jsonl').read_text().splitlines()) == 1
+
+
+def test_retry_scoped_to_project(db):
+    db.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('other','o','1','0')")
+    with tx(db):
+        for project in ('p', 'other'):
+            notify.send(db, 'owner_question', {'question_id': project, 'project_id': project}, now=1)
+    notify.retry(db, now=1, project_id='p')
+    assert dict(db.execute("SELECT notification_id,status FROM notifications")) == {'owner_question:p': 'delivered', 'owner_question:other': 'pending'}

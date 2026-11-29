@@ -34,8 +34,8 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
                     not math.isfinite(projected_spend_usd) or projected_spend_usd < 0):
                 raise ValueError("projected_spend_usd must be a finite nonnegative number")
             owner_question = projected_spend_usd > project[0]
-        if not owner_question and not default_action:
-            raise ValueError("automatic decisions require default_action")
+        if not owner_question and default_action not in {"resume", "hold", "cancel"}:
+            raise ValueError("automatic default_action must be resume, hold, or cancel")
         decision_reason = reason or recommendation or "Applied the coordinator default"
         conn.execute(
             "INSERT INTO decisions (question_id, project_id, decision_class,"
@@ -52,8 +52,8 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
              None if owner_question else now, str(now),
              None if owner_question else decision_reason))
         if not owner_question:
-            _resume(conn, {"project_id": project_id,
-                           "affected_tasks": json.dumps(affected_tasks)}, now)
+            _apply_action(conn, {"project_id": project_id,
+                                 "affected_tasks": json.dumps(affected_tasks)}, default_action, now)
             record_event(conn, "decision.defaulted", "coordinator", project_id=project_id,
                          payload=json.dumps({"question_id": qid, "default": default_action,
                                              "reason": decision_reason}), now=now)
@@ -275,6 +275,27 @@ def pending(conn, project_id):
     return conn.execute(
         "SELECT * FROM decisions WHERE project_id=? AND status='open'",
         (project_id,)).fetchall()
+
+
+def _apply_action(conn, q, action, now):
+    if action == "resume":
+        _resume(conn, q, now)
+    elif action in {"hold", "cancel"}:
+        for task_id in json.loads(q["affected_tasks"]):
+            if action == "cancel":
+                attempts = conn.execute(
+                    "SELECT a.attempt_id, a.task_revision FROM attempts a JOIN tasks t"
+                    " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
+                    " WHERE a.task_id=? AND a.project_id=? AND t.project_id=?"
+                    " AND a.state IN ('reserved','running','waiting_decision')",
+                    (task_id, q["project_id"], q["project_id"])).fetchall()
+                for attempt in attempts:
+                    _bump(conn, task_id, attempt["task_revision"], now)
+                    conn.execute("UPDATE attempts SET state='quarantined', updated_at=? WHERE attempt_id=?",
+                                 (str(now), attempt["attempt_id"]))
+            conn.execute("UPDATE tasks SET status=? WHERE task_id=? AND project_id=?"
+                         " AND status IN ('proposed','eligible','reserved','in_progress','verified','waiting')",
+                         ('waiting' if action == 'hold' else 'closed', task_id, q["project_id"]))
 
 
 def _resume(conn, q, now):
