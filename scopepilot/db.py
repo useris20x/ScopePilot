@@ -337,8 +337,12 @@ CREATE TABLE notifications (
 );
 """
 
+SCHEMA_V7 = """
+ALTER TABLE notifications ADD COLUMN last_attempt_at TEXT;
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

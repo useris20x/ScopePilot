@@ -6,7 +6,7 @@ import uuid
 
 from .db import record_event, tx
 from .errors import Conflict, NotFound
-from .scheduler import _contract_fields, packet_digest, release_slots
+from .scheduler import _contract_fields, packet_digest
 
 
 def ask(conn, *, project_id, decision_class, owner, options=None,
@@ -14,8 +14,8 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
         deadline=None, affected_tasks=(), condition=None, authority_ref=None,
         stop_execution=True, now=None, projected_spend_usd=None, reason=None):
     """Record a decision request. Affected tasks' live attempts move to
-    waiting_decision; when stop_execution is set the attempt is stopped
-    first so the slot is released while the decision is pending (§4)."""
+    waiting_decision; stop_execution fences and quarantines live attempts,
+    retaining their slots until independent termination evidence exists."""
     known = {"implementation", "technical", "product", "owner",
              "design_flaw", "spend_over_limit"}
     if decision_class not in known:
@@ -52,6 +52,8 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
              None if owner_question else now, str(now),
              None if owner_question else decision_reason))
         if not owner_question:
+            _resume(conn, {"project_id": project_id,
+                           "affected_tasks": json.dumps(affected_tasks)}, now)
             record_event(conn, "decision.defaulted", "coordinator", project_id=project_id,
                          payload=json.dumps({"question_id": qid, "default": default_action,
                                              "reason": decision_reason}), now=now)
@@ -66,29 +68,28 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
             att = conn.execute(
                 "SELECT * FROM attempts a JOIN tasks t"
                 " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
-                " WHERE t.task_id=? AND a.state IN"
-                " ('reserved','running','quarantined')"
+                " WHERE t.task_id=? AND t.project_id=? AND a.project_id=? AND a.state IN"
+                " ('reserved','running')"
                 " ORDER BY a.created_at DESC LIMIT 1",
-                (task_id,)).fetchone()
+                (task_id, project_id, project_id)).fetchone()
             if att is not None:
                 if stop_execution:
                     _bump(conn, task_id, att["task_revision"], now)
-                    release_slots(conn, att["attempt_id"])
                 conn.execute(
                     "UPDATE attempts SET state=?, updated_at=?"
                     " WHERE attempt_id=?",
-                    ("stopped" if stop_execution else "waiting_decision",
+                    ("quarantined" if stop_execution else "waiting_decision",
                      str(now), att["attempt_id"]))
             conn.execute(
-                "UPDATE tasks SET status='waiting' WHERE task_id=?"
+                "UPDATE tasks SET status='waiting' WHERE task_id=? AND project_id=?"
                 " AND status IN ('proposed','eligible','reserved',"
-                " 'in_progress','verified')", (task_id,))
+                " 'in_progress','verified')", (task_id, project_id))
         record_event(conn, "decision.asked", "coordinator",
                      project_id=project_id,
                      payload=json.dumps({"question_id": qid,
                                          "class": decision_class}),
                      now=now)
-    notify.retry(conn, now=now)
+    notify.retry(conn, now=now, project_id=project_id)
     return qid
 
 
@@ -112,7 +113,7 @@ def answer(conn, question_id, *, text, answered_by, now=None):
 def apply_due_defaults(conn, *, now, project_id=None):
     """Deadline-based defaults: apply only when still authorized; verify
     scope/authority still permits before applying (§4)."""
-    notify.retry(conn, now=now)
+    notify.retry(conn, now=now, project_id=project_id)
     applied = []
     decision_scope = " AND project_id=?" if project_id is not None else ""
     decision_params = (now, project_id) if project_id is not None else (now,)
@@ -280,9 +281,14 @@ def _resume(conn, q, now):
     """Resume through successor attempts: task goes back to eligible; the
     contract/base is revalidated on the next reserve (§4)."""
     for task_id in json.loads(q["affected_tasks"]):
+        holds = conn.execute(
+            "SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open'",
+            (q["project_id"],)).fetchall()
+        if any(task_id in json.loads(row[0]) for row in holds):
+            continue
         conn.execute(
-            "UPDATE tasks SET status='eligible' WHERE task_id=?"
-            " AND status='waiting'", (task_id,))
+            "UPDATE tasks SET status='eligible' WHERE task_id=? AND project_id=?"
+            " AND status='waiting'", (task_id, q["project_id"]))
 
 
 def _bump(conn, task_id, task_revision, now):

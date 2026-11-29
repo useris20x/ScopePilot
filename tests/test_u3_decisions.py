@@ -26,7 +26,7 @@ def test_u3_decision_pause_releases_slot_and_resumes(env):
     make_task(env, "t2", selector=exact("acc-a"))
     att = _running_attempt(env)
 
-    qid = decisions.ask(env.conn, project_id="p1", decision_class="owner",
+    qid = decisions.ask(env.conn, project_id="p1", decision_class="design_flaw",
                         owner="boss", affected_tasks=["t1"],
                         now=env.clock.now())
     assert attempt_row(env, att)["state"] == "stopped"
@@ -63,11 +63,12 @@ def test_u3_deadline_default_persists_across_restart(env):
     conn2 = connect(env.data_dir)
     clock2 = FakeClock(env.clock.now() + 31)
     applied = decisions.apply_due_defaults(conn2, now=clock2.now())
-    assert applied == [qid]
+    assert applied == []
     q = conn2.execute("SELECT * FROM decisions WHERE question_id=?",
                       (qid,)).fetchone()
     assert q["status"] == "defaulted"
     assert q["answer"] == "use-sqlite"
+    assert q["answered_by"] == "coordinator"
     # late answers cannot reopen a resolved decision
     with pytest.raises(Conflict):
         decisions.answer(conn2, qid, text="too late", answered_by="boss",
@@ -77,7 +78,7 @@ def test_u3_deadline_default_persists_across_restart(env):
 def test_u3_unauthorized_default_never_fires(env):
     make_account(env, "acc-a", grants=[GRANT])
     make_task(env, "t1", selector=exact("acc-a"))
-    decisions.ask(env.conn, project_id="p1", decision_class="owner",
+    decisions.ask(env.conn, project_id="p1", decision_class="design_flaw",
                   owner="boss", deadline=env.clock.now() + 30,
                   default_action="ship-it", default_authorized=False,
                   affected_tasks=["t1"], now=env.clock.now())

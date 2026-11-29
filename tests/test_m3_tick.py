@@ -795,15 +795,15 @@ def test_ac1_verify_rejection_recycles_and_redispatches(env):
 
 
 def test_ac1_due_decision_default_applied_once(env):
-    """AC-1 step 1: apply_due_defaults fires on the deadline tick and
-    does not repeat."""
+    """Routine decisions are resolved immediately and never repeated by ticks."""
     make_project(env, "p1")
     qid = decisions.ask(env.conn, project_id="p1",
                         decision_class="technical", owner="o",
                         default_action="proceed", default_authorized=True,
                         deadline=env.clock.now() - 1, now=env.clock.now())
-    r = do_tick(env)
-    assert r.defaults_applied == [qid]
+    row = env.conn.execute("SELECT status, answer, answered_by FROM decisions WHERE question_id=?", (qid,)).fetchone()
+    assert tuple(row) == ("defaulted", "proceed", "coordinator")
+    assert do_tick(env).defaults_applied == []
     assert do_tick(env).defaults_applied == []
 
 

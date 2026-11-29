@@ -45,4 +45,62 @@ def test_waiting_transition_reports_once_and_again_after_recovery(tmp_path):
     reports.transitions(conn, 'p', now=4)
     conn.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'")
     reports.transitions(conn, 'p', now=5)
+    assert len(reports.list_reports(conn, project_id='p')) == 3
+
+
+def test_report_markdown_path_and_overdue_transitions(tmp_path):
+    from scopepilot import reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,outcome,created_at) VALUES('p','o','g','delivery','1')")
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',1,'p','g','M1-r1','o','worker','fake','{}','in_progress','1')")
+    conn.execute("INSERT INTO attempts(attempt_id,project_id,task_id,task_revision,role,backend,state,deadline_at,created_at,updated_at) VALUES('a','p','t',1,'worker','fake','running',10,'1','1')")
+    reports.transitions(conn, 'p', now=9)
+    assert not reports.list_reports(conn, project_id='p')
+    reports.transitions(conn, 'p', now=11)
+    reports.transitions(conn, 'p', now=12)
+    result = reports.list_reports(conn, project_id='p')
+    assert len(result) == 1
+    text = (tmp_path / 'reports' / 'M1-r1.md').read_text()
+    assert '\n## Checks\n' in text and '\\n' not in text
+    assert 'overdue' in text.lower() and 't' in text
+    conn.execute("UPDATE attempts SET state='completed' WHERE attempt_id='a'")
+    reports.transitions(conn, 'p', now=13)
     assert len(reports.list_reports(conn, project_id='p')) == 2
+
+
+def test_acceptance_recovered_from_published_promotion(tmp_path):
+    from scopepilot import reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
+    conn.execute("INSERT INTO promotions(intent_id,project_id,milestone_revision,target_ref,expected_old,new_sha,marker_ref,status,created_at) VALUES('i','p','M1-r1','ref','old','new','marker','applied','1')")
+    reports.transitions(conn, 'p', now=2)
+    reports.transitions(conn, 'p', now=3)
+    assert len(reports.list_reports(conn, project_id='p')) == 1
+    assert reports.list_reports(conn, project_id='p')[0]['key'] == 'accepted:M1-r1'
+
+
+def test_report_path_does_not_overwrite_another_project(tmp_path):
+    from scopepilot import reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    for project in ('p', 'q'):
+        conn.execute("INSERT INTO projects(project_id,owner,goal_revision,outcome,created_at) VALUES(?,?,? ,?,'1')", (project, 'o', 'g', project))
+        reports.accepted(conn, project, 'M1-r1', now=2)
+    p = reports.list_reports(conn, project_id='p')[0]
+    q = reports.list_reports(conn, project_id='q')[0]
+    assert p['path'] != q['path']
+    assert open(p['path']).read().startswith('# p:')
+    assert open(q['path']).read().startswith('# q:')
+
+
+def test_decision_ask_accepts_projected_spend(tmp_path, capsys):
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
+    conn.close()
+    assert cli.main(['--data-dir', str(tmp_path), 'decision', 'ask', '--project', 'p', '--class', 'spend_over_limit', '--owner', 'o', '--projected-spend-usd', '5']) == 0
+    qid = json.loads(capsys.readouterr().out)['question_id']
+    conn = connect(str(tmp_path))
+    assert conn.execute('SELECT status FROM decisions WHERE question_id=?', (qid,)).fetchone()[0] == 'open'

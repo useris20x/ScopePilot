@@ -469,6 +469,8 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
         _reconcile_promotions(conn, canonical_repo, project_id, now)
         if canon_ok else dict(_EMPTY_PROMO))
 
+    reports.transitions(conn, project_id, now=now)
+
     # 2. deadline defaults — scoped to this project (D-46/F9): a
     # single-project tick must never decide another project's overdue
     # attempts. An overdue reattach is caught here: reconcile keeps the
@@ -770,6 +772,9 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
         report.promotions_reconciled = (
             _reconcile_promotions(conn, canonical_repo, pid, now)
             if canon_ok else dict(_EMPTY_PROMO))
+
+    for pid in project_ids:
+        owner_reports.transitions(conn, pid, now=now)
 
     # 2. deadline defaults (global): attribute each applied decision to
     # its owning project's report

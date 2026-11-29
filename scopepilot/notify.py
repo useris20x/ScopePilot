@@ -3,10 +3,14 @@
 Call retry(conn, now=...) after commit and on each coordinator tick. The project
 policy may set notification_command to an argv array and notification_timeout_s
 (default 10). The command receives the payload JSON on stdin; consumers should
-deduplicate by question_id, including after a crash during delivery.
+deduplicate durably by question_id, including after a crash during delivery.
+Command delivery is at-least-once: a crash after the receiver acts but before
+the database commits can invoke it again. Exactly-once requires the receiver
+to atomically deduplicate the identity with its own side effect.
 """
 import fcntl
 import json
+import math
 import os
 import subprocess
 
@@ -30,11 +34,11 @@ def send(conn, kind, payload, *, now):
     if existing[0] != encoded:
         raise ValueError("notification identity reused with different payload")
     if not inside:
-        retry(conn, now=now)
+        retry(conn, now=now, project_id=payload.get("project_id"))
     return notification_id
 
 
-def retry(conn, *, now):
+def retry(conn, *, now, project_id=None):
     """Attempt pending deliveries, recording errors for the next tick."""
     if conn.in_transaction:
         raise RuntimeError("retry requires a committed transaction")
@@ -46,8 +50,12 @@ def retry(conn, *, now):
                                (notification_id,)).fetchone()
             if row is None:
                 continue
+            if row["last_attempt_at"] == str(now):
+                continue
             try:
                 payload = json.loads(row["payload"])
+                if project_id is not None and payload.get("project_id") != project_id:
+                    continue
                 project = conn.execute("SELECT policy FROM projects WHERE project_id=?",
                                        (payload.get("project_id"),)).fetchone()
                 policy = json.loads(project[0]) if project else {}
@@ -56,8 +64,8 @@ def retry(conn, *, now):
                     if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
                         raise ValueError("notification_command must be a nonempty argv array")
                     timeout = float(policy.get("notification_timeout_s", 10))
-                    if timeout <= 0:
-                        raise ValueError("notification timeout must be positive")
+                    if not math.isfinite(timeout) or timeout <= 0:
+                        raise ValueError("notification timeout must be finite and positive")
                     subprocess.run(argv, input=row["payload"], text=True, timeout=timeout,
                                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
@@ -67,20 +75,29 @@ def retry(conn, *, now):
                     directory = os.path.join(os.path.dirname(db_path), "outbox")
                     os.makedirs(directory, mode=0o700, exist_ok=True)
                     path = os.path.join(directory, "owner.jsonl")
-                    with open(path, "a+", encoding="utf-8") as out:
+                    with open(path, "a+b") as out:
                         fcntl.flock(out, fcntl.LOCK_EX)
                         out.seek(0)
+                        data = out.read()
+                        if data and not data.endswith(b"\n"):
+                            # An interrupted append cannot be a committed JSONL record.
+                            end = data.rfind(b"\n") + 1
+                            out.seek(end)
+                            out.truncate()
+                            out.flush()
+                            os.fsync(out.fileno())
+                            data = data[:end]
                         found = any(json.loads(line).get("_notification_id") == notification_id
-                                    for line in out if line.strip())
+                                    for line in data.splitlines() if line.strip())
                         if not found:
                             out.seek(0, os.SEEK_END)
-                            out.write(json.dumps({**payload, "_notification_id": notification_id},
-                                                 sort_keys=True) + "\n")
+                            out.write((json.dumps({**payload, "_notification_id": notification_id},
+                                                  sort_keys=True) + "\n").encode("utf-8"))
                             out.flush()
                             os.fsync(out.fileno())
                 conn.execute("UPDATE notifications SET status='delivered', attempts=attempts+1,"
-                             " last_error=NULL, delivered_at=? WHERE notification_id=?",
-                             (str(now), notification_id))
+                             " last_error=NULL, delivered_at=?, last_attempt_at=? WHERE notification_id=?",
+                             (str(now), str(now), notification_id))
             except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-                conn.execute("UPDATE notifications SET attempts=attempts+1, last_error=?"
-                             " WHERE notification_id=?", (str(exc), notification_id))
+                conn.execute("UPDATE notifications SET attempts=attempts+1, last_error=?, last_attempt_at=?"
+                             " WHERE notification_id=?", (str(exc), str(now), notification_id))

@@ -160,6 +160,7 @@ def main(argv=None):
     c.add_argument("--default-authorized", action="store_true")
     c.add_argument("--task", action="append", default=[])
     c.add_argument("--retain-execution", action="store_true")
+    c.add_argument("--projected-spend-usd", type=float)
     c = ssub.add_parser("answer")
     c.add_argument("--id", required=True)
     c.add_argument("--text", required=True)
@@ -419,7 +420,8 @@ def _dispatch(args, conn, clock):
                 default_action=args.default,
                 default_authorized=args.default_authorized,
                 affected_tasks=args.task,
-                stop_execution=not args.retain_execution, now=now)
+                stop_execution=not args.retain_execution,
+                projected_spend_usd=args.projected_spend_usd, now=now)
             return {"question_id": qid}
         if args.sub == "answer":
             decisions.answer(conn, args.id, text=args.text,

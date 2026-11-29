@@ -30,14 +30,24 @@ def accepted(conn, project_id, milestone_revision, *, now):
 
 def transitions(conn, project_id, *, now):
     """Record changes to each milestone's blocked and overdue state."""
+    for row in conn.execute("SELECT DISTINCT milestone_revision FROM promotions WHERE project_id=? AND status='applied'", (project_id,)):
+        accepted(conn, project_id, row['milestone_revision'], now=now)
     tasks = conn.execute("SELECT task_id,milestone_revision,status FROM tasks WHERE project_id=? AND role='worker'", (project_id,)).fetchall()
     overdue = set()
     for row in conn.execute("SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open' AND deadline IS NOT NULL AND CAST(deadline AS REAL)<=?", (project_id, float(now))):
         overdue.update(json.loads(row['affected_tasks']))
+    overdue.update(row['task_id'] for row in conn.execute(
+        "SELECT DISTINCT a.task_id FROM attempts a JOIN tasks t ON "
+        "t.project_id=a.project_id AND t.task_id=a.task_id AND t.task_revision=a.task_revision "
+        "WHERE a.project_id=? AND a.deadline_at IS NOT NULL AND a.deadline_at<=? "
+        "AND a.state IN ('reserved','running','waiting_decision','cancelling','quarantined') "
+        "AND t.status IN ('reserved','in_progress','waiting')", (project_id, float(now))))
     states = {}
+    quarantined = {row['task_id'] for row in conn.execute(
+        "SELECT task_id FROM attempts WHERE project_id=? AND state='quarantined'", (project_id,))}
     for task in tasks:
         state = states.setdefault(task['milestone_revision'], {'blocked': [], 'overdue': []})
-        if task['status'] == 'waiting':
+        if task['status'] == 'waiting' or (task['task_id'] in quarantined and task['status'] in ('reserved', 'in_progress')):
             state['blocked'].append(task['task_id'])
         if task['task_id'] in overdue:
             state['overdue'].append(task['task_id'])
@@ -50,24 +60,23 @@ def transitions(conn, project_id, *, now):
         previous = history[-1]['state'] if history else {'blocked': [], 'overdue': []}
         if state == previous:
             continue
-        if state['blocked'] or state['overdue']:
-            _write(conn, project_id, milestone_revision,
-                   f'transition:{milestone_revision}:{len(history)}', now=now)
+        _write(conn, project_id, milestone_revision,
+               f'transition:{milestone_revision}:{len(history)}', now=now, state=state)
         record_event(conn, 'owner.report_state', 'coordinator', project_id=project_id,
                      payload=json.dumps({'milestone_revision': milestone_revision, 'state': state}), now=now)
 
 
-def _write(conn, project_id, milestone_revision, key, *, now):
+def _write(conn, project_id, milestone_revision, key, *, now, state=None):
     data_dir = os.path.dirname(conn.execute('PRAGMA database_list').fetchone()['file'])
     lock_dir = os.path.join(data_dir, 'reports')
     os.makedirs(lock_dir, exist_ok=True)
-    lock_name = hashlib.sha256(project_id.encode()).hexdigest() + '.lock'
+    lock_name = '.reports.lock'
     with open(os.path.join(lock_dir, lock_name), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _write_locked(conn, project_id, milestone_revision, key, now=now)
+        return _write_locked(conn, project_id, milestone_revision, key, now=now, state=state)
 
 
-def _write_locked(conn, project_id, milestone_revision, key, *, now):
+def _write_locked(conn, project_id, milestone_revision, key, *, now, state=None):
     previous = list_reports(conn, project_id=project_id)
     if any(r['key'] == key for r in previous):
         return None
@@ -94,13 +103,21 @@ def _write_locked(conn, project_id, milestone_revision, key, *, now):
             '\n\n## Review rounds\n' + lines([f'{r["gate"]} {r["subject_revision"]}: {r["verdict"]}' for r in verdicts]) +
             '\n\n## Automatic decisions since last report\n' + lines([f'{r["question_id"]}: {r["answer"]} ({r["reason"] or ""})' for r in decisions]) +
             '\n\n## Open owner questions\n' + lines([f'{r["question_id"]}: {r["decision_class"]}' for r in questions]) + '\n')
+    if state is not None:
+        text += '\n## Blocked and overdue\n' + lines([f'{name}: {", ".join(ids) or "None"}' for name, ids in state.items()]) + '\n'
     data_dir = os.path.dirname(conn.execute('PRAGMA database_list').fetchone()['file'])
     def safe(value):
         encoded = quote(value, safe='')
         return encoded if encoded not in ('', '.', '..') else '%' + value.encode().hex()
-    directory = os.path.join(data_dir, 'reports', safe(project_id))
+    directory = os.path.join(data_dir, 'reports')
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, safe(milestone_revision) + '.md')
+    own = [r for r in previous if r.get('milestone_revision') == milestone_revision]
+    if own:
+        path = own[-1]['path']
+    elif os.path.exists(path):
+        suffix = hashlib.sha256(project_id.encode()).hexdigest()
+        path = os.path.join(directory, safe(milestone_revision) + '-' + suffix + '.md')
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory,
                                      delete=False) as f:
         temp_path = f.name
