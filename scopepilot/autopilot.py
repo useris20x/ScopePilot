@@ -41,6 +41,18 @@ _RISK_TIERS = {"high": "A", "critical": "A", "low": "C", "cosmetic": "C"}
 _EMPTY_PROMO = {"applied": [], "unapplied": [], "held": []}
 
 
+def _merge_report_ids(*groups):
+    """Merge report question ids without duplicates, preserving order."""
+    merged = []
+    seen = set()
+    for group in groups:
+        for qid in group or []:
+            if qid not in seen:
+                seen.add(qid)
+                merged.append(qid)
+    return merged
+
+
 @dataclass
 class TickReport:
     """Per-step record of what one tick did. Supports attribute access,
@@ -447,6 +459,8 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
     # read (the reattach path re-issues the authorized deadline).
     report.reconciled = scheduler.reconcile(conn, runners, now=now,
                                             project_id=project_id)
+    reconcile_defaults = (report.reconciled.get("defaults_applied")
+                          if isinstance(report.reconciled, dict) else None)
     report.promotions_reconciled = (
         _reconcile_promotions(conn, canonical_repo, project_id, now)
         if canon_ok else dict(_EMPTY_PROMO))
@@ -456,8 +470,10 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
     # attempts. An overdue reattach is caught here: reconcile keeps the
     # authorized deadline bound and this check — with its bounded 2x
     # extension cap — runs before the resumed attempt is used (F8).
-    report.defaults_applied = decisions.apply_due_defaults(
+    tick_defaults = decisions.apply_due_defaults(
         conn, now=now, project_id=project_id)
+    report.defaults_applied = _merge_report_ids(
+        reconcile_defaults, tick_defaults)
 
     _project_steps(conn, project_id, runners, report, now=now,
                    policy=policy, canonical_repo=canonical_repo,
@@ -727,11 +743,15 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
         # attempt whose launch evidence has not been read.
         report.reconciled = scheduler.reconcile(
             conn, runners, now=now, project_id=pid)
+        reconcile_defaults = (report.reconciled.get("defaults_applied")
+                              if isinstance(report.reconciled, dict) else None)
+        report.defaults_applied = _merge_report_ids(reconcile_defaults)
         # D-43/F9: every project needs its own canonical repo — no
         # fallback to the shared legacy checkout under the shared
         # dispatch round. A project without one is skipped (its
         # canon-dependent steps stay dormant) with an event.
-        canonical_repo = _canonical_repo(data_dir, pid, legacy=False)
+        canonical_repo = _canonical_repo(
+            data_dir, pid, legacy=(len(project_ids) == 1))
         canon_ok = canonical_repo is not None
         canons[pid] = (canonical_repo, canon_ok)
         if not canon_ok:
@@ -751,7 +771,9 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
             "SELECT project_id FROM decisions WHERE question_id=?",
             (qid,)).fetchone()
         if row is not None and row["project_id"] in reports:
-            reports[row["project_id"]].defaults_applied.append(qid)
+            project_report = reports[row["project_id"]]
+            project_report.defaults_applied = _merge_report_ids(
+                project_report.defaults_applied, [qid])
 
     for pid in project_ids:
         report = reports[pid]
