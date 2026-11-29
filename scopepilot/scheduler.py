@@ -751,23 +751,29 @@ def _ensure_fair_table(conn):
         " PRIMARY KEY (project_id, pool))")
 
 
-def _task_pools(task):
+def _task_pools(conn, task):
     """The shared resource pools a task's reservation draws from: the
-    global worker-slot pool for worker roles and the account pool its
-    selector binds to (an exact selector contends for that account's
-    slots; a pool selector contends for the named pool)."""
+    global worker-slot pool for worker roles and the ACCOUNT-keyed
+    pools its selector binds to (M5M/F3) — an exact selector contends
+    for that account's slots; a named-pool selector contends for EVERY
+    member account of the pool, so an exact selector on account A and
+    a named pool containing A share the same acct:A fairness key and
+    can never starve each other on separate keys."""
     pools = set()
     if task["role"] == "worker":
         pools.add("worker")
     selector = json.loads(task["account_selector"])
     if selector.get("mode") == "pool":
-        pools.add(f"acct-pool:{selector.get('name')}")
+        for row in conn.execute(
+                "SELECT account_id FROM pools WHERE pool_name=?",
+                (selector.get("name"),)).fetchall():
+            pools.add(f"acct:{row['account_id']}")
     else:
         pools.add(f"acct:{selector.get('id') or selector.get('account')}")
     return pools
 
 
-def _contended_pools(queues):
+def _contended_pools(conn, queues):
     """Pools demanded by candidates of >=2 distinct projects this
     round — only these accrue fair-share service (D-43/F8): grants on
     an uncontended pool (including a project's private account) leave
@@ -776,9 +782,21 @@ def _contended_pools(queues):
     demand = {}
     for pid, queue in queues.items():
         for task in queue:
-            for pool in _task_pools(task):
+            for pool in _task_pools(conn, task):
                 demand.setdefault(pool, set()).add(pid)
     return {pool for pool, pids in demand.items() if len(pids) >= 2}
+
+
+def _drawn_pools(task, attempt):
+    """The pools a grant ACTUALLY drew from (M5M/F3): the granted
+    account plus the global worker-slot pool for worker roles — never
+    every member a named-pool selector demanded. Fair-share service is
+    charged only on these, intersected with the contended set."""
+    drawn = ({f"acct:{attempt['account_id']}"}
+             if attempt["account_id"] else set())
+    if task["role"] == "worker":
+        drawn.add("worker")
+    return drawn
 
 
 def _fair_service(conn, project_id, pool):
@@ -810,7 +828,7 @@ def _fair_key(conn, policy, project_id, task, contended):
     weight = policy_mod.project_priority(policy, project_id) \
         if policy is not None else 1.0
     service = max((_fair_service(conn, project_id, pool)
-                   for pool in _task_pools(task) & contended),
+                   for pool in _task_pools(conn, task) & contended),
                   default=0.0)
     return (service / weight, -weight, project_id)
 
@@ -1029,7 +1047,7 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                             reports[pid]["waiting"].append(
                                 (task["task_id"], reason))
                     queues[pid] = queue
-                contended = _contended_pools(queues)
+                contended = _contended_pools(conn, queues)
                 choice = None
                 for pid in project_ids:
                     for task in queues[pid]:
@@ -1048,8 +1066,13 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                     grant["attempt"], grant["reason"] = attempt, reason
                     grant["model"] = model
                     if attempt is not None:
+                        # M5M/F3: charge the pools the grant ACTUALLY
+                        # drew from — the granted account plus the
+                        # worker-slot pool for worker tasks — never
+                        # every member a named pool demanded
                         _charge_fair_service(
-                            conn, pid, _task_pools(task) & contended)
+                            conn, pid,
+                            _drawn_pools(task, attempt) & contended)
         except policy_mod.SpendRefused:
             grant["attempt"], grant["reason"] = None, "spend-refused"
         except Conflict as e:
@@ -1202,11 +1225,14 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     under ambiguity (INTEG-F3). With project_id only that project's
     attempts are resolved (M5 multi-project ticks). A reattach keeps
     the authorized deadline bound — never silently re-issued (D-46/F8);
-    the overdue check with its bounded extension cap runs in the same
-    tick's deadline-defaults step, before the resumed attempt is used.
-    Returns a small report."""
+    the overdue check with its bounded extension cap runs inside this
+    call, after the per-row loop and before returning (M5M/F12), so a
+    reattached already-overdue attempt is extended once or closed
+    right here rather than on a later autopilot tick. The report's
+    "defaults_applied" lists the applied deadline-default decision
+    ids. Returns a small report."""
     report = {"reattached": [], "released": [], "quarantined": [],
-              "mirror_errors": []}
+              "mirror_errors": [], "defaults_applied": []}
     q = ("SELECT attempt_id, runner FROM attempts WHERE (state IN"
          " ('reserved','quarantined')"
          " OR (state='running' AND external_handle IS NULL)"
@@ -1323,6 +1349,17 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                          project_id=att["project_id"],
                          attempt_id=att["attempt_id"],
                          payload=json.dumps({"probe": probe}), now=now)
+    # D-46/M5M-F12: enforce overdue deadlines before returning — each
+    # row above committed its own tx(conn) (db.tx does not nest), so
+    # this runs OUTSIDE them on the reconciled final state. A
+    # reattached attempt keeps its authorized deadline bound; an
+    # already-overdue one is extended once (bounded 2x cap) or closed
+    # here, not deferred to a later autopilot tick. decisions imports
+    # this module, so the import stays function-local.
+    if now is not None:
+        from . import decisions
+        report["defaults_applied"] = decisions.apply_due_defaults(
+            conn, now=now, project_id=project_id)
     return report
 
 

@@ -916,6 +916,10 @@ def test_ac4_reconcile_reattach_renews_deadline_before_defaults(env):
     # overdue check cap: min(now + 19, created + 2*19) = now + 18
     assert float(att2["deadline_at"]) == now + 18
     assert len(rep.defaults_applied) == 1
+    # F12: enforcement ran inside reconcile itself — the applied
+    # default is reported through the reconcile report and merged into
+    # the tick's defaults_applied
+    assert rep.reconciled["defaults_applied"] == rep.defaults_applied
     dec = env.conn.execute(
         "SELECT authority_ref, answer FROM decisions WHERE question_id=?",
         (rep.defaults_applied[0],)).fetchone()
@@ -953,6 +957,9 @@ def test_ac4_reconcile_reattach_past_cap_closes(env):
     att2 = attempt_row(env, att["attempt_id"])
     assert rep.reconciled["reattached"] == [att["attempt_id"]]
     assert len(rep.defaults_applied) == 1
+    # F12: the close default was applied inside reconcile and reported
+    # through its defaults_applied list
+    assert rep.reconciled["defaults_applied"] == rep.defaults_applied
     dec = env.conn.execute(
         "SELECT authority_ref, answer FROM decisions WHERE question_id=?",
         (rep.defaults_applied[0],)).fetchone()
