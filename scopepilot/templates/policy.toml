@@ -29,6 +29,7 @@ task = 3
 critic = 2
 
 [models]
+"backend-default" = { paid = false }
 "swe-2-high" = { paid = false }
 "swe-2-flash-high" = { paid = false }
 "gemini-3.8-flash-high" = { paid = false }

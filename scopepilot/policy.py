@@ -345,24 +345,55 @@ def spend_limit(policy, project_id):
 
 
 def check_spend(policy, model, projected_usd=0.0, spent_usd=0.0, *,
-                project_id=None):
+                project_id=None, default_model=None):
     """Refuse spend that violates the policy. Fails closed.
 
     Raises SpendRefused for invalid amounts, models missing from [models],
-    paid models at spend_limit_usd <= 0, and totals crossing the limit.
-    When project_id is given the project's spend_limit_usd override (if
-    any) replaces the global limit.
+    paid models with no positive projected_usd (a launch with no USD
+    reservation cannot be bounded), paid models at spend_limit_usd <= 0,
+    and totals crossing the limit. When project_id is given the project's
+    spend_limit_usd override (if any) replaces the global limit.
+
+    default_model names the caller's reserved classification for a
+    dispatch that resolves no concrete model (the scheduler's backend
+    default). Callers pass it ONLY when the model came from that
+    unresolved-default path: an explicit selector/routed value that
+    happens to equal the reserved name is a user-declared model and
+    must never reach this lookup (M5M/F13). The classification itself
+    must be DECLARED in [models]: an undeclared default fails closed
+    — the gate never classifies an undeclared backend default as free
+    on its own (M5M/F7/A4, the operator declaration binds the
+    classification's billing). Declared paid it is refused
+    UNCONDITIONALLY — a paid classification for an unknown concrete
+    model can never be bounded by any estimate or limit, so the
+    operator must declare a concrete model instead (M5M/F14).
     """
     for name, v in (("projected_usd", projected_usd),
                     ("spent_usd", spent_usd)):
         if not _num(v) or v < 0:
             raise SpendRefused(f"{name}: invalid spend amount {v!r}")
-    if model not in policy.models:
+    entry = policy.models.get(model)
+    is_default_class = (default_model is not None
+                        and model == default_model)
+    if entry is None:
+        if is_default_class:
+            raise SpendRefused(
+                f"models.{model}: undeclared default classification"
+                f" — the operator must declare models.{model!r}"
+                " in [models] for model-less dispatches (fail closed)")
         raise SpendRefused(
             f"models.{model}: unknown model (fail closed)")
+    if is_default_class and entry["paid"]:
+        raise SpendRefused(
+            f"paid {default_model!r} classification is unauthorizable"
+            " — declare a concrete model in [models]")
     limit = spend_limit(policy, project_id) if project_id \
         else policy.spend_limit_usd
-    is_paid = policy.models[model]["paid"]
+    is_paid = entry["paid"]
+    if is_paid and projected_usd <= 0:
+        raise SpendRefused(
+            f"paid model {model!r} refused without a positive"
+            " projected_usd")
     if is_paid and limit <= 0:
         raise SpendRefused(
             f"paid model {model!r} refused at spend_limit_usd=0")

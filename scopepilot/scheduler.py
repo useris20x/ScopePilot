@@ -18,6 +18,15 @@ WORKER_SLOT_DEFAULT = 2
 # projects without an explicit attempt_seconds_limit get this one.
 DEFAULT_ATTEMPT_SECONDS_LIMIT = 3600.0
 
+# M5M/F7: a dispatch whose selector and role route both resolve no
+# model runs the account's backend default. The spend gate authorizes
+# that reserved classification — which must be declared in
+# policy.toml [models]: undeclared fails closed, declared paid is
+# refused unconditionally — instead of skipping the check. The name
+# is never pinned into account_selector or the dispatch packet: those
+# carry only real model names, so nothing invented reaches the runner.
+DEFAULT_DISPATCH_MODEL = "backend-default"
+
 # Per-attempt push inbox (§7.2): a workdir clone cannot be trusted to
 # police its own pushes — it is fully under worker control — so its
 # remote points at a coordinator-owned bare repo whose update hook is
@@ -126,7 +135,15 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
         "fence": fence, "account_id": account_id,
     }
     # the selector's declared model is digest-bound too — the model the
-    # spend gate authorized is the model the runner receives
+    # spend gate authorized is the model the runner receives. When the
+    # selector names none the packet omits "model" BY DESIGN (M5M
+    # F7/A4): the runner then runs the account's own backend default,
+    # which is exactly the model class the authorized
+    # DEFAULT_DISPATCH_MODEL classification names — the dispatched
+    # model IS the account default, so authorized == dispatched at
+    # classification level. The reserved name is never written into
+    # the selector or this packet: both carry only real model names,
+    # so nothing invented reaches the runner.
     model = json.loads(task["account_selector"]).get("model")
     if model is not None:
         packet["model"] = model
@@ -799,11 +816,19 @@ def _fair_key(conn, policy, project_id, task, contended):
 
 
 def _dispatch_cost(policy, task):
-    """Resolve the (model, projected_usd) a dispatch is authorized
-    with: the task selector's explicit values first, else the role's
-    routed policy model/estimate (policy.toml §5). One resolution path
-    feeds the spend gate, the reservation pin and the packet, so the
-    dispatched model is never re-resolved downstream (D-43/F7)."""
+    """Resolve the (model, projected_usd, is_default) a dispatch is
+    authorized with: the task selector's explicit values first, else
+    the role's routed policy model/estimate (policy.toml §5), else the
+    reserved DEFAULT_DISPATCH_MODEL classification when neither names
+    a model (M5M/F7 — the classification stands for the account's
+    backend default; it is never written into the selector or packet).
+    One resolution path feeds the spend gate, the reservation pin and
+    the packet, so the dispatched model is never re-resolved downstream
+    (D-43/F7). is_default is True ONLY when nothing resolved a model —
+    an explicit selector/routed value literally equal to the reserved
+    name is refused outright: the classification is declared in
+    [models] so it would otherwise resolve as an ordinary free model
+    and get pinned into the selector and packet (M5M/F13/F7)."""
     selector = json.loads(task["account_selector"])
     model = selector.get("model")
     projected = selector.get("est_usd")
@@ -816,7 +841,20 @@ def _dispatch_cost(policy, task):
             model = routed.get("model")
         if projected is None:
             projected = routed.get("est_usd")
-    return model, (projected or 0.0)
+    is_default = model is None
+    if is_default:
+        model = DEFAULT_DISPATCH_MODEL
+    elif model == DEFAULT_DISPATCH_MODEL:
+        # M5M/F13/F7: the reserved classification names ONLY the
+        # unresolved-default dispatch mode — an explicit selector or
+        # routed value equal to it would pin the audit label into the
+        # durable selector and the real runner packet, so it is
+        # refused as a reserved name rather than looked up in
+        # [models] (where the declared entry would otherwise admit it).
+        raise policy_mod.SpendRefused(
+            f"{DEFAULT_DISPATCH_MODEL!r} is a reserved dispatch"
+            " classification, not a selectable model")
+    return model, (projected or 0.0), is_default
 
 
 def _check_dispatch_spend(conn, policy, task):
@@ -824,26 +862,36 @@ def _check_dispatch_spend(conn, policy, task):
     any slot is claimed or a launch reaches the provider. Returns the
     (model, projected_usd) the dispatch was authorized with.
 
-    The gate counts recorded 'usd' usage — including the projected
-    charge _reserve_gated writes at each successful reservation — so
+    The gate runs for EVERY dispatch under a loaded policy (M5M/F1):
+    there is no model-less early return. A task that resolves no
+    concrete model is authorized under the DEFAULT_DISPATCH_MODEL
+    classification, which must be DECLARED in [models]: undeclared
+    it fails closed, and declared paid it is refused unconditionally
+    — only an explicit operator declaration can classify the account's
+    backend default (M5M/F7/A4) — and a paid model without a positive
+    est_usd fails closed rather than launching with no USD reservation
+    to bound. The gate counts
+    recorded 'usd' usage — including the projected charge
+    _reserve_gated writes at each successful reservation — so
     serialized dispatches accumulate pending spend instead of each
-    evaluating against an empty ledger (D-43/F1). A task that resolves
-    no model runs the account's own default, which readiness confines
-    to zero-USD subscription models, so there is no spend to bound;
-    unlisted models and totals over the project's spend_limit_usd
-    fail closed."""
+    evaluating against an empty ledger (D-43/F1); unlisted models and
+    totals over the project's spend_limit_usd fail closed."""
     if policy is None:
         return (None, 0.0)
-    model, projected = _dispatch_cost(policy, task)
-    if model is None:
-        return (None, 0.0)
+    model, projected, is_default = _dispatch_cost(policy, task)
     spent = conn.execute(
         "SELECT COALESCE(SUM(units),0) FROM usage_records"
         " WHERE project_id=? AND kind='usd'",
         (task["project_id"],)).fetchone()[0]
+    # M5M/F13: default_model is passed ONLY when the classification
+    # came from the unresolved-default path — explicit/routed values
+    # equal to the reserved name were already refused in
+    # _dispatch_cost, so check_spend only ever sees the reserved name
+    # as the declared default classification.
     policy_mod.check_spend(
         policy, model, projected_usd=projected,
-        spent_usd=spent, project_id=task["project_id"])
+        spent_usd=spent, project_id=task["project_id"],
+        default_model=DEFAULT_DISPATCH_MODEL if is_default else None)
     return (model, projected)
 
 
@@ -871,19 +919,38 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
     eligible-task claim plus the account/worker slot claims — all run
     inside the caller's BEGIN IMMEDIATE transaction. Two concurrent
     dispatch passes therefore serialize on the write lock: neither a
-    cap check nor a task claim can pass twice."""
+    cap check nor a task claim can pass twice. Returns (attempt, wait
+    reason, authorized model) — the model classification the spend
+    gate authorized, for the dispatch.round audit record (M5M/F7)."""
     limit = (policy_mod.project_cap(policy, task["project_id"], bucket)
              if policy is not None else None)
     if (limit is not None
             and _live_bucket_count(conn, task["project_id"], bucket)
             >= limit):
-        return None, f"cap-{bucket}"
+        return None, f"cap-{bucket}", None
     model, projected = _check_dispatch_spend(conn, policy, task)
     attempt, reason = reserve(conn, task, now=now,
                               runner_name=runner_name, policy=policy)
     if attempt is not None:
         _charge_reserved_spend(conn, task, attempt, model, projected, now)
-    return attempt, reason
+        if model is not None:
+            # M5M/F15: the authorized classification commits atomically
+            # with the reservation — a crash or a later launch failure
+            # cannot lose the audit the way a post-loop dispatch.round
+            # write could. For a pinned selector/routed model this is
+            # packet["model"]; for a model-less dispatch it is the
+            # DEFAULT_DISPATCH_MODEL classification, which names the
+            # account's backend default the runner will actually use.
+            record_event(
+                conn, "dispatch.authorized", "coordinator",
+                project_id=task["project_id"],
+                attempt_id=attempt["attempt_id"],
+                payload=json.dumps({
+                    "model": model, "projected_usd": projected,
+                    "task_id": task["task_id"],
+                    "task_revision": task["task_revision"]}),
+                now=now)
+    return attempt, reason, model
 
 
 def _static_gate(conn, pid, task, runners, now):
@@ -923,12 +990,19 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
     iteration but reported once per task. Returns {project_id:
     {"launched": [...], "waiting": [...]}} and records a per-project
     dispatch event for every project that produced launches or waits.
-    """
+
+    The authorized-model evidence is durable BEFORE launch (M5M/F15):
+    _reserve_gated writes a per-attempt 'dispatch.authorized' event
+    inside the reservation transaction, so the classification the
+    spend gate authorized commits atomically with the attempt and
+    survives a crash or launch failure; dispatch.round's
+    authorized_models below is only the per-project summary."""
     if project_ids is None:
         project_ids = [r[0] for r in conn.execute(
             "SELECT project_id FROM projects ORDER BY project_id")]
     reports = {pid: {"launched": [], "waiting": []}
                for pid in project_ids}
+    authorized = {}                 # pid -> {attempt_id: authorized model}
     seen_wait = set()               # (project_id, task_id) — static gates
     capped = set()                  # (project_id, cap bucket)
     blocked = set()                 # task_ids already tried this pass
@@ -967,11 +1041,12 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                     runner = runners.get(task["backend"])
                     grant = {"pid": pid, "task": task, "runner": runner,
                              "queues": queues, "attempt": None,
-                             "reason": None}
-                    attempt, reason = _reserve_gated(
+                             "reason": None, "model": None}
+                    attempt, reason, model = _reserve_gated(
                         conn, policy, task, _cap_bucket(task["role"]),
                         now, runner.name)
                     grant["attempt"], grant["reason"] = attempt, reason
+                    grant["model"] = model
                     if attempt is not None:
                         _charge_fair_service(
                             conn, pid, _task_pools(task) & contended)
@@ -1003,8 +1078,15 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
         # re-selecting it here would spin this tick into a retry loop.
         blocked.add(task["task_id"])
         if launch(conn, grant["runner"], grant["attempt"], now=now):
-            reports[pid]["launched"].append(
-                grant["attempt"]["attempt_id"])
+            att_id = grant["attempt"]["attempt_id"]
+            reports[pid]["launched"].append(att_id)
+            # M5M/F7 audit: the model classification the spend gate
+            # authorized is recorded per launch — for a pinned
+            # selector/routed model it equals packet["model"]; for a
+            # model-less dispatch it is DEFAULT_DISPATCH_MODEL, the
+            # account default the runner will actually use
+            if grant["model"] is not None:
+                authorized.setdefault(pid, {})[att_id] = grant["model"]
         else:
             reports[pid]["waiting"].append(
                 (task["task_id"], "launch-failed"))
@@ -1017,6 +1099,7 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                 payload=json.dumps({
                     "launched": rep["launched"],
                     "waiting": rep["waiting"],
+                    "authorized_models": authorized.get(pid, {}),
                     "priority": (
                         policy_mod.project_priority(policy, pid)
                         if policy is not None else 1.0)}),

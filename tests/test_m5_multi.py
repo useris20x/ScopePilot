@@ -47,6 +47,7 @@ B = "critics"
 C = "none"
 
 [models]
+"backend-default" = { paid = false }
 free-1 = { paid = false }
 paid-1 = { paid = true }
 """
