@@ -334,8 +334,32 @@ ALTER TABLE ao_spawn_lock ADD COLUMN spawn_start TEXT;
 ALTER TABLE ao_spawn_lock ADD COLUMN spawn_stale INTEGER NOT NULL DEFAULT 0;
 """
 
+SCHEMA_V8 = """
+-- D-89/D-71: durable evidence for spawn-lock resolution. *_pid_ns is
+-- the pid namespace each recorded process identity was observed in
+-- (readlink /proc/<pid>/ns/pid): an absent /proc/<pid> proves death
+-- only when the resolver's procfs view provably covers that
+-- namespace. boot_id is the kernel boot identity ScopePilot recorded
+-- against the lock (at claim, or the boot it first observed a
+-- pre-tracking row under): a different current boot_id is independent
+-- proof every process from the recorded boot is dead.
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_pid_ns TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid_ns TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN boot_id TEXT;
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8}
+
+
+def _kernel_boot_id():
+    """The host kernel boot identity (/proc/sys/kernel/random/boot_id) —
+    None when procfs cannot provide it."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
@@ -376,6 +400,17 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
                 (version, now),
             )
             ran.append(version)
+        # D-89: rows predating boot tracking get the boot identity of
+        # the boot ScopePilot first observed them under — a changed id
+        # later is the independent reboot evidence for legacy recovery.
+        boot = _kernel_boot_id()
+        if boot:
+            try:
+                conn.execute(
+                    "UPDATE ao_spawn_lock SET boot_id=? WHERE boot_id IS NULL",
+                    (boot,))
+            except sqlite3.OperationalError:
+                pass  # table/column absent on older schemas
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
