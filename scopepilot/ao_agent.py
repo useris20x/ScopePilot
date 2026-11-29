@@ -41,12 +41,15 @@ deleted only inside the transaction that resolves the post-spawn
 listing (bind CAS or ``_quarantine``) or inside ``_undo_claim`` — a
 coordinator crash leaves it, and the attempt stays unresolvable until
 operator ``scopepilot ao resolve``. Resolution is evidence-gated
-(D-71/D-89): every recorded process identity must be confirmed dead
-through a procfs view proven to cover its recorded pid namespace, or
-a host reboot since the lock was written must be established — a
-changed recorded kernel ``boot_id``, or for rows predating boot
-tracking a kernel btime strictly after ``claimed_at`` + 300 s. Age,
-wall clock, missing sessions and operator assertions never release a
+(D-71/D-89/D-97): a recorded coordinator or child identity proven
+ALIVE keeps the lock before anything else is consulted; then every
+recorded process identity must be confirmed dead through a procfs
+view proven to cover its recorded pid namespace, or a host reboot
+since the lock was created must be established — a changed recorded
+kernel ``boot_id``, or for rows carrying the coordinator-recorded
+``created_at`` a kernel btime strictly after it + 300 s (the
+caller-supplied ``claimed_at`` never qualifies). Age, wall clock,
+missing sessions and operator assertions never release a
 lock; a retained unknown-identity lock is reported by ``ao status``
 as ``legacy_unknown`` with its only remedy. While an attempt holds the lock
 OR is quarantined with a NULL external_handle, every slot-release
@@ -1124,9 +1127,13 @@ def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
         conn.execute(
             "INSERT OR IGNORE INTO ao_spawn_lock"
             " (project_id, attempt_id, claimed_at, owner_pid, owner_start,"
-            " owner_pid_ns, boot_id) VALUES (?,?,?,?,?,?,?)",
+            " owner_pid_ns, boot_id, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            # created_at is the coordinator's own clock at the insert
+            # (D-97) — never the caller-supplied `now` that claimed_at
+            # records; only it may anchor the btime reboot inference.
             (lock_project, attempt_id, str(now), owner_pid, owner_start,
-             owner_pid_ns, _kernel_boot_id()))
+             owner_pid_ns, _kernel_boot_id(), str(time.time())))
         conn.execute(
             "UPDATE attempts SET account_id=?, external_handle=NULL,"
             " state='running', heartbeat_at=?, updated_at=?"
@@ -1510,8 +1517,11 @@ def _resolver_pid_ns():
 def _proc_mount_options():
     """Super options of the procfs mounted at exactly ``/proc`` — the
     mountpoint every procfs read in this module goes through. The last
-    matching mountinfo entry wins (overmounts). None when the /proc
-    mount cannot be identified as procfs at all — an unproven view."""
+    matching mountinfo entry wins (overmounts). The mount root must be
+    the filesystem root (``/``): a procfs subtree bind-mounted over
+    ``/proc`` (a single task dir, ``/proc/sys``, ...) is a restricted
+    view, not the real mount. None when the /proc mount cannot be
+    identified as a root procfs at all — an unproven view."""
     try:
         with open("/proc/self/mountinfo", encoding="ascii") as f:
             lines = f.readlines()
@@ -1520,7 +1530,8 @@ def _proc_mount_options():
     opts = None
     for line in lines:
         fields = line.split()
-        if len(fields) < 6 or fields[4] != "/proc":
+        if (len(fields) < 6 or fields[4] != "/proc"
+                or fields[3] != "/"):
             continue
         try:
             sep = fields.index("-")
@@ -1546,17 +1557,37 @@ def _proc_view_binds_self():
         return False
 
 
+def _proc_view_pid_ns():
+    """The resolver's pid namespace AS REPORTED THROUGH the ``/proc``
+    mount being trusted — ``/proc/<getpid()>/ns/pid``'s inode, never
+    ``self`` (which resolves in the reader's namespace regardless of
+    the mount). A procfs mounted for a different or ancestor namespace
+    numbers this task under a foreign pid (or not at all), so this
+    read returns a foreign task's namespace inode, an unreadable one,
+    or None — never the recorded inode. A coincidental numeric pid is
+    further excluded by _proc_view_binds_self. None when the mount
+    cannot identify it."""
+    return _pid_ns_link(os.getpid())
+
+
 def _procfs_view_covers(recorded_ns):
-    """D-89/F6: prove the resolver's ``/proc`` serves the pid namespace
-    the lock recorded — only then is a missing ``/proc/<pid>``
-    authoritative death evidence. A different pid namespace, a procfs
-    that does not bind this process under its own pid, a restricted
-    mount (hidepid hides live processes by uid), an unmounted or
-    unidentifiable procfs and a missing recorded namespace are all
+    """D-89/D-97/F6: prove the resolver's ``/proc`` serves the pid
+    namespace the lock recorded — only then is a missing
+    ``/proc/<pid>`` authoritative death evidence. Coverage needs ALL
+    of: the resolver's own pid namespace is the recorded one; the
+    namespace inode the trusted mount reports for the resolver equals
+    the recorded writer's inode (the D-97 namespace-inode comparison,
+    read through the view being trusted); the mount binds this task
+    under os.getpid(); and the mount is a whole-procfs root mount
+    without a restrictive hidepid. A different pid namespace, a
+    foreign/ancestor procfs, a subtree bind, a restricted mount, an
+    unidentifiable view and a missing recorded namespace are all
     unproven → not covered."""
     if not recorded_ns:
         return False
     if _resolver_pid_ns() != recorded_ns:
+        return False
+    if _proc_view_pid_ns() != recorded_ns:
         return False
     if not _proc_view_binds_self():
         return False
@@ -1582,8 +1613,8 @@ def _host_boot_time():
     return None
 
 
-# Skew margin for comparing the coordinator-recorded claim wall clock
-# against the kernel boot time (D-89).
+# Skew margin for comparing the coordinator-recorded lock creation
+# time against the kernel boot time (D-89/D-97).
 _REBOOT_MARGIN_S = 300.0
 
 # The only operator remedy for a retained unknown-identity lock (D-89).
@@ -1592,36 +1623,68 @@ _LEGACY_OPERATOR_ACTION = (
 
 
 def _reboot_since_lock(lock):
-    """D-89: independently established evidence that the host rebooted
-    after this lock was written — the only event that makes every
-    process that could still launch or run the spawn provably dead.
+    """D-89/D-97: independently established evidence that the host
+    rebooted after this lock was created — the only event that makes
+    every process that could still launch or run the spawn provably
+    dead.
 
     - A ScopePilot-recorded ``boot_id`` (at claim, or the boot a
       pre-tracking row was first observed under) that differs from the
       current kernel boot_id proves the recorded boot ended — no wall
       clock is involved. An EQUAL recorded id definitively means no
-      reboot since the observation: a backdated ``claimed_at`` cannot
+      reboot since the observation: a backdated claim time cannot
       fake it.
     - With no comparable recorded id, the kernel btime must be
-      strictly after the coordinator-recorded ``claimed_at`` plus the
-      skew margin (D-89's ruled fallback).
+      strictly after ``created_at`` plus the skew margin — the
+      creation time ScopePilot's own coordinator wrote at claim
+      (D-97). The caller-supplied ``claimed_at`` NEVER qualifies: it
+      can be backdated or skewed past the margin, so a row without a
+      trusted timestamp (every migrated legacy row) stays held.
 
-    Unreadable kernel evidence, a missing/unparseable ``claimed_at``
+    Unreadable kernel evidence, a missing/unparseable ``created_at``
     and any unproven comparison all fail closed."""
     recorded = dict(lock).get("boot_id")
     current = _kernel_boot_id()
     if recorded and current:
         return recorded != current
     # recorded but current unreadable, or nothing recorded: fall back
-    # to kernel btime vs the coordinator-recorded claim time (D-89).
+    # to kernel btime vs the coordinator-recorded creation time
+    # (D-97's ruled fallback — never the caller-supplied claimed_at).
     try:
-        claimed = float(lock["claimed_at"])
+        created = float(dict(lock).get("created_at"))
     except (TypeError, ValueError):
         return False
-    if not math.isfinite(claimed):
+    if not math.isfinite(created):
         return False
     btime = _host_boot_time()
-    return btime is not None and btime > claimed + _REBOOT_MARGIN_S
+    return btime is not None and btime > created + _REBOOT_MARGIN_S
+
+
+def _process_alive(pid, start, pid_ns=None):
+    """True ONLY when the recorded process is PROVEN alive: inside a
+    procfs view proven to cover its recorded pid namespace, ``pid``
+    resolves to a task whose own namespace inode is the recorded one
+    and whose start ticks still match — the full recorded
+    pid/start/namespace identity is still running. A reused or
+    foreign task, an absent or unreadable entry, an unproven view and
+    a malformed identity all return False — this function never
+    proves death (that is _process_gone's job)."""
+    try:
+        pid = int(pid)
+        expected = int(start)
+        if pid <= 0 or expected < 0:
+            return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not _procfs_view_covers(pid_ns):
+        return False
+    # the task's OWN namespace inode must equal the recorded one —
+    # a foreign task coincidentally sharing pid+start is not the
+    # recorded process (and cannot prove it alive either)
+    if _pid_ns_link(pid) != pid_ns:
+        return False
+    actual = _proc_start(pid)
+    return actual is not None and int(actual) == expected
 
 
 def _process_gone(pid, start, pid_ns=None):
@@ -1645,17 +1708,30 @@ def _process_gone(pid, start, pid_ns=None):
         return True  # absent inside a covering view — provably dead
     except (OSError, ValueError, IndexError):
         return False
-    return actual != expected
+    if actual != expected:
+        return True   # pid reused — the recorded process exited
+    # same pid+start ticks: the recorded identity is still running
+    # UNLESS the task's own namespace differs — then a foreign task
+    # shares the numbers and the recorded process is dead. An
+    # unreadable namespace link leaves it unproven.
+    ns = _pid_ns_link(pid)
+    return ns is not None and ns != pid_ns
 
 
 def _check_resolve_lock(lock, attempt_id, now):
-    """D-71/D-89 evidence gate for ``ao resolve``: refuse unless it is
-    proven that no ``ao spawn`` for this lock can still be running.
-    Lock AGE alone is never evidence.
+    """D-71/D-89/D-97 evidence gate for ``ao resolve``: refuse unless
+    it is proven that no ``ao spawn`` for this lock can still be
+    running. Lock AGE alone is never evidence.
 
-    - a host reboot established since the lock was written (a changed
+    - KNOWN-LIVE identity comes FIRST (D-97/F7): a recorded
+      coordinator or spawn child whose pid+start+namespace identity
+      is proven alive inside a covering procfs view retains the lock
+      before any reboot inference is consulted — reboot evidence can
+      never override a process demonstrably running.
+    - a host reboot established since the lock was created (a changed
       ScopePilot-recorded boot_id, or the kernel btime strictly after
-      claimed_at + 300 s) proves every recorded process dead.
+      the coordinator-recorded created_at + 300 s — never the
+      caller-supplied claimed_at) proves every recorded process dead.
     - owner identity recorded: the coordinator process must be
       confirmed gone via /proc pid+start-time inside a procfs view
       proven to cover the recorded pid namespace; a recorded spawn
@@ -1675,6 +1751,20 @@ def _check_resolve_lock(lock, attempt_id, now):
       assertion, a timestamp, or a missing process."""
     if lock is None:
         return
+    owner_alive = (lock["owner_pid"] is not None
+                   and _process_alive(lock["owner_pid"],
+                                      lock["owner_start"],
+                                      lock["owner_pid_ns"]))
+    spawn_alive = (lock["spawn_pid"] is not None
+                   and _process_alive(lock["spawn_pid"],
+                                      lock["spawn_start"],
+                                      lock["spawn_pid_ns"]))
+    if owner_alive or spawn_alive:
+        raise Conflict(
+            f"attempt {attempt_id}: the recorded "
+            f"{'coordinator' if owner_alive else 'spawn child'} "
+            "process is still alive — the spawn may still be in "
+            "flight; confirm it has exited before resolving")
     if _reboot_since_lock(lock):
         # The recorded boot ended — no process from it can still run.
         return

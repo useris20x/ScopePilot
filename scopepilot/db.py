@@ -348,8 +348,22 @@ ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid_ns TEXT;
 ALTER TABLE ao_spawn_lock ADD COLUMN boot_id TEXT;
 """
 
+SCHEMA_V9 = """
+-- D-97: the wall-clock creation time ScopePilot's own coordinator
+-- wrote when it claimed the lock (str(time.time()) inside
+-- _claim_reserved — never the caller-supplied `now` that claimed_at
+-- records). It is the ONLY timestamp the reboot inference may
+-- compare against the kernel btime: a caller-supplied claimed_at
+-- can be backdated or skewed past the margin and never qualifies.
+-- Rows predating this column keep NULL — their only recovery
+-- evidence is a changed ScopePilot-recorded boot_id, otherwise they
+-- stay held as legacy_unknown.
+ALTER TABLE ao_spawn_lock ADD COLUMN created_at TEXT;
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
+              9: SCHEMA_V9}
 
 
 def _kernel_boot_id():

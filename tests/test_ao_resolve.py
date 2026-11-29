@@ -27,6 +27,7 @@ The fake_ao/AO_BIN harness is reused via ``import test_ao_agent``
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -862,7 +863,8 @@ def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
     tsl._lock_held_attempt(env, att_id)
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?,"
+        " created_at=NULL"
         " WHERE attempt_id=?",
         (str(time.time()), att_id))
     env.clock.advance(181)
@@ -888,7 +890,8 @@ def test_migrated_lock_refuses_paused_pre_migration_coordinator(
     tsl._lock_held_attempt(env, att_id)
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?,"
+        " created_at=NULL"
         " WHERE attempt_id=?",
         (str(env.clock.now()), att_id))
     # the paused pre-migration coordinator: claimed the lock, stopped
@@ -933,16 +936,21 @@ def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
         conn.execute("INSERT INTO schema_migrations VALUES (?, '')", (version,))
     conn.execute("INSERT INTO ao_spawn_lock VALUES ('p', 'a', ?)",
                  (str(time.time()),))
-    assert db.migrate(conn) == [7, 8]
+    assert db.migrate(conn) == [7, 8, 9]
     lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
     assert lock["owner_pid"] is None and lock["spawn_stale"] == 0
     # the migration records the boot it observed the legacy row under —
     # the same boot is definitive proof of no reboot since (D-89)
     assert lock["boot_id"] == db._kernel_boot_id()
+    # a migrated row carries NO coordinator-recorded creation time —
+    # it can never reach the btime fallback (D-97)
+    assert lock["created_at"] is None
     with pytest.raises(Conflict, match="identity"):
         ao_agent._check_resolve_lock(lock, "a", 1000)
-    # A backdated claim cannot establish process identity or a reboot.
-    conn.execute("UPDATE ao_spawn_lock SET claimed_at='1'")
+    # A backdated claim cannot establish process identity or a reboot —
+    # even with the recorded boot id stripped, the caller-supplied
+    # claimed_at is never trusted (D-97/F5).
+    conn.execute("UPDATE ao_spawn_lock SET claimed_at='1', boot_id=NULL")
     lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
     with pytest.raises(Conflict, match="identity"):
         ao_agent._check_resolve_lock(lock, "a", 1000)
@@ -1080,11 +1088,14 @@ def test_claim_child_window_blocks_while_owner_lives(
 
 
 @pytest.mark.parametrize("mode", ["none", "session"])
-def test_backdated_migrated_lock_with_live_child_refuses(env, fake_ao, tmp_path, mode):
+def test_backdated_migrated_lock_with_live_child_refuses(env, fake_ao, tmp_path, monkeypatch, mode):
     """A live ungated pre-migration child — argv still carrying the
     `ao spawn --project <p>` signature — plus a backdated claim can
-    never resolve: the wall-clock claim time is not process evidence
-    (F5/D-71)."""
+    never resolve: the caller-supplied wall-clock claim time is not
+    trusted creation evidence (F5/D-71/D-97). The recorded boot id is
+    stripped AND the current kernel boot id is unreadable, so the old
+    btime-vs-claimed_at fallback WOULD have inferred a reboot — the
+    lock still stays held."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -1095,7 +1106,9 @@ def test_backdated_migrated_lock_with_live_child_refuses(env, fake_ao, tmp_path,
     try:
         env.conn.execute(
             "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-            " spawn_pid=NULL, spawn_start=NULL, claimed_at='1' WHERE attempt_id=?", (att_id,))
+            " spawn_pid=NULL, spawn_start=NULL, claimed_at='1',"
+            " boot_id=NULL, created_at=NULL WHERE attempt_id=?", (att_id,))
+        monkeypatch.setattr(ao_agent, "_kernel_boot_id", lambda: None)
         tao._record_snapshot(env, att_id, _branch(att_id, head))
         tao.set_live_sessions(fake_ao, [tao.live_session("s", branch=_branch(att_id, head))])
         with pytest.raises(Conflict, match="identity"):
@@ -1314,16 +1327,20 @@ def test_gate_write_failure_after_delivery_retains_lock(env, fake_ao, tmp_path, 
 
 
 @pytest.mark.parametrize("view", ["different_ns", "restricted", "absent",
-                                  "foreign_mount"])
+                                  "foreign_mount", "foreign_view_ns",
+                                  "subtree_mount"])
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_unproven_procfs_view_retains_lock(
         env, fake_ao, tmp_path, monkeypatch, view, mode):
-    """D-89/F6: a missing /proc/<pid> is death evidence ONLY when the
-    resolver's procfs view is proven to cover the lock's recorded pid
-    namespace. A different namespace, a restricted (hidepid) mount, an
-    unreadable namespace and a procfs that numbers this process under
-    a foreign pid all keep the lock and the slots — the recorded
-    processes then resolve normally once the view is proven."""
+    """D-89/D-97/F6: a missing /proc/<pid> is death evidence ONLY when
+    the resolver's procfs view is proven to cover the lock's recorded
+    pid namespace — by namespace inode evidence read THROUGH the
+    trusted view. A different resolver namespace, a mount that
+    attributes a foreign namespace to this task, a procfs that does
+    not number this process under its pid, a restricted (hidepid) or
+    subtree (non-root) mount and an unreadable namespace all keep the
+    lock and the slots — the recorded processes then resolve normally
+    once the view is proven."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -1336,20 +1353,16 @@ def test_unproven_procfs_view_retains_lock(
         (os.getpid(), ao_agent._pid_ns_link("self"), att_id))
     branch = _branch(att_id, head)
     tao._record_snapshot(env, att_id, branch)
-    real_ns = ao_agent._resolver_pid_ns
-    real_opts = ao_agent._proc_mount_options
-    real_bind = ao_agent._proc_view_binds_self
-    if view == "different_ns":
-        monkeypatch.setattr(ao_agent, "_resolver_pid_ns",
-                            lambda: "pid:[1]")
-    elif view == "restricted":
-        monkeypatch.setattr(ao_agent, "_proc_mount_options",
-                            lambda: ["rw", "hidepid=2"])
-    elif view == "foreign_mount":
-        monkeypatch.setattr(ao_agent, "_proc_view_binds_self",
-                            lambda: False)
-    else:
-        monkeypatch.setattr(ao_agent, "_resolver_pid_ns", lambda: None)
+    seam = {"different_ns": ("_resolver_pid_ns", lambda: "pid:[1]"),
+            "absent": ("_resolver_pid_ns", lambda: None),
+            "restricted": ("_proc_mount_options",
+                           lambda: ["rw", "hidepid=2"]),
+            "subtree_mount": ("_proc_mount_options", lambda: None),
+            "foreign_mount": ("_proc_view_binds_self", lambda: False),
+            "foreign_view_ns": ("_proc_view_pid_ns", lambda: "pid:[1]")}
+    attr, forged = seam[view]
+    real = getattr(ao_agent, attr)
+    monkeypatch.setattr(ao_agent, attr, forged)
     if mode == "none":
         tao.set_live_sessions(fake_ao, [])
         kwargs = {"none": True}
@@ -1364,12 +1377,7 @@ def test_unproven_procfs_view_retains_lock(
     assert tao.free_slots(env, "a1") == 0
     assert tao.attempt(env, att_id)["external_handle"] is None
     # control: the same lock resolves once the covering view is restored
-    if view == "restricted":
-        monkeypatch.setattr(ao_agent, "_proc_mount_options", real_opts)
-    elif view == "foreign_mount":
-        monkeypatch.setattr(ao_agent, "_proc_view_binds_self", real_bind)
-    else:
-        monkeypatch.setattr(ao_agent, "_resolver_pid_ns", real_ns)
+    monkeypatch.setattr(ao_agent, attr, real)
     out = ao_agent.resolve_attempt(
         env.conn, att_id, now=env.clock.now(), **kwargs)
     assert out["state"] == ("stopped" if mode == "none" else "running")
@@ -1442,7 +1450,8 @@ def test_migrated_lock_releases_only_after_recorded_reboot(
             else db._kernel_boot_id())
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1', boot_id=?"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1', boot_id=?,"
+        " created_at=NULL"
         " WHERE attempt_id=?",
         (boot, att_id))
     branch = _branch(att_id, head)
@@ -1473,9 +1482,11 @@ def test_migrated_lock_releases_only_after_recorded_reboot(
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_migrated_lock_btime_boundary(
         env, fake_ao, tmp_path, monkeypatch, delta, mode):
-    """D-89/F3: with no comparable recorded boot_id the kernel btime
-    must be STRICTLY after claimed_at + 300 s — the 300 s boundary
-    retains the lock, 301 s releases it."""
+    """D-89/D-97/F3: with no comparable recorded boot_id the kernel
+    btime must be STRICTLY after the coordinator-recorded created_at
+    + 300 s — the 300 s boundary retains the lock, 301 s releases it.
+    The backdated caller-supplied claimed_at in the same row is never
+    consulted."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -1483,7 +1494,8 @@ def test_migrated_lock_btime_boundary(
     monkeypatch.setattr(ao_agent, "_host_boot_time", lambda: 1_000_000.0)
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?, boot_id=NULL"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1',"
+        " boot_id=NULL, created_at=?"
         " WHERE attempt_id=?",
         (str(1_000_000.0 - delta), att_id))
     branch = _branch(att_id, head)
@@ -1511,15 +1523,17 @@ def test_migrated_lock_btime_boundary(
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_migrated_lock_missing_claim_data_refuses(
         env, fake_ao, tmp_path, claimed_at, mode):
-    """D-89/F3: unknown identity + no recorded boot + unparseable or
-    empty claim time = no reboot evidence — the lock stays held."""
+    """D-89/D-97/F3: unknown identity + no recorded boot + no
+    coordinator-recorded creation time = no reboot evidence — the
+    lock stays held whatever the caller-supplied claim clock says."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?, boot_id=NULL"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?, boot_id=NULL,"
+        " created_at=NULL"
         " WHERE attempt_id=?", (claimed_at, att_id))
     branch = _branch(att_id, head)
     tao._record_snapshot(env, att_id, branch)
@@ -1558,3 +1572,164 @@ def test_status_exposes_legacy_unknown_lock(
         " WHERE attempt_id=?", (att_id,))
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
     assert st["legacy_locks"] == []
+
+
+@pytest.mark.parametrize("live_identity", ["owner", "spawn"])
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_reboot_inference_never_overrides_live_identity(
+        env, fake_ao, tmp_path, monkeypatch, live_identity, mode):
+    """D-97/F7: a recorded coordinator or child identity PROVEN ALIVE
+    retains the lock BEFORE any reboot inference is consulted, in both
+    resolve modes. This is the exact reported reproduction: the real
+    current PID/start/ns recorded, claimed_at='1', boot_id NULL and an
+    unreadable current kernel boot id — under the old ordering the
+    btime-vs-claimed_at fallback released the lock while the owner ran."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    start = ao_agent._proc_start(os.getpid())
+    pid_ns = ao_agent._pid_ns_link("self")
+    assert start is not None and pid_ns is not None
+    if live_identity == "owner":
+        env.conn.execute(
+            "UPDATE ao_spawn_lock SET owner_pid=?, owner_start=?,"
+            " owner_pid_ns=?, spawn_pid=NULL, spawn_start=NULL"
+            " WHERE attempt_id=?",
+            (os.getpid(), start, pid_ns, att_id))
+    else:
+        env.conn.execute(
+            "UPDATE ao_spawn_lock SET owner_start='0', spawn_pid=?,"
+            " spawn_start=?, spawn_pid_ns=? WHERE attempt_id=?",
+            (os.getpid(), start, pid_ns, att_id))
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET claimed_at='1', boot_id=NULL"
+        " WHERE attempt_id=?", (att_id,))
+    # the current kernel boot id is unreadable AND the claim is
+    # backdated — the unsafe fallback would infer a reboot here
+    monkeypatch.setattr(ao_agent, "_kernel_boot_id", lambda: None)
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    if mode == "none":
+        tao.set_live_sessions(fake_ao, [])
+        kwargs = {"none": True}
+    else:
+        tao.set_live_sessions(fake_ao, [
+            tao.live_session("sess-late", branch=branch)])
+        kwargs = {"session_id": "sess-late"}
+    with pytest.raises(Conflict, match="in flight"):
+        ao_agent.resolve_attempt(
+            env.conn, att_id, now=env.clock.now(), **kwargs)
+    assert _lock_row(env.conn, att_id) is not None
+    assert tao.free_slots(env, "a1") == 0
+    assert tao.attempt(env, att_id)["external_handle"] is None
+
+
+@pytest.mark.parametrize("mode", ["none", "session"])
+@pytest.mark.parametrize("created", ["skewed_future", "backdated",
+                                     "nan", "nonfinite"])
+def test_migrated_lock_trusted_creation_time(
+        env, fake_ao, tmp_path, mode, created):
+    """D-97/F5: only a coordinator-recorded created_at may anchor the
+    btime comparison, and only strictly +300 s past it. A created_at
+    skewed past the kernel btime, a non-finite one, or none at all
+    keeps the lock; a legitimately pre-boot recorded creation time
+    (the lock was written before the last reboot) releases it in both
+    modes."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    btime = ao_agent._host_boot_time()
+    assert btime is not None
+    value = {"skewed_future": str(time.time() + 10 ** 9),
+             "backdated": str(btime - 400.0),
+             "nan": "nan",
+             "nonfinite": "inf"}[created]
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1',"
+        " boot_id=NULL, created_at=? WHERE attempt_id=?",
+        (value, att_id))
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    if mode == "none":
+        tao.set_live_sessions(fake_ao, [])
+        kwargs = {"none": True}
+    else:
+        tao.set_live_sessions(fake_ao, [
+            tao.live_session("sess-late", branch=branch)])
+        kwargs = {"session_id": "sess-late"}
+    if created != "backdated":
+        with pytest.raises(Conflict, match="identity"):
+            ao_agent.resolve_attempt(
+                env.conn, att_id, now=env.clock.now(), **kwargs)
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+        return
+    out = ao_agent.resolve_attempt(
+        env.conn, att_id, now=env.clock.now(), **kwargs)
+    assert out["state"] == ("stopped" if mode == "none" else "running")
+    assert _lock_row(env.conn, att_id) is None
+
+
+def test_claim_stamps_coordinator_created_at(env, fake_ao, tmp_path):
+    """D-97: the claim writes created_at from the COORDINATOR's own
+    clock (time.time()), not the caller-supplied `now` that claimed_at
+    records — the two are independent, and a fake caller clock can
+    never forge the trusted creation time."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    before = time.time()
+    tsl._lock_held_attempt(env, att_id)
+    after = time.time()
+    row = env.conn.execute(
+        "SELECT claimed_at, created_at FROM ao_spawn_lock"
+        " WHERE attempt_id=?", (att_id,)).fetchone()
+    # claimed_at is the caller's (fake) clock — far from real time
+    assert float(row["claimed_at"]) == env.clock.now()
+    # created_at is the coordinator's real wall clock at the insert
+    assert before - 1 <= float(row["created_at"]) <= after + 1
+
+
+def test_real_foreign_procfs_view_retains_lock(tmp_path):
+    """D-97/F6 real boundary: inside a REAL different pid namespace
+    with its own procfs mount, coverage of the host-recorded
+    namespace is unproven (False) and a lock relying on it is kept;
+    the same check proves the child's own namespace and a truly
+    absent pid inside it. Requires rootless user+pid unshare — when
+    the host forbids it this test SKIPS and is never counted as
+    proof."""
+    if not shutil.which("unshare"):
+        pytest.skip("unshare(1) unavailable — real boundary not proven")
+    host_ns = ao_agent._pid_ns_link("self")
+    assert host_ns is not None
+    probe = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
+        "from scopepilot import ao_agent\n"
+        "child_ns = ao_agent._resolver_pid_ns()\n"
+        "print(json.dumps({"
+        " 'child_ns': child_ns,"
+        " 'host_covered': ao_agent._procfs_view_covers(sys.argv[1]),"
+        " 'child_covered': ao_agent._procfs_view_covers(child_ns),"
+        " 'dead_gone': ao_agent._process_gone(999999999, '1', child_ns)"
+        "}))\n")
+    proc = subprocess.run(
+        ["unshare", "--user", "--map-root-user", "--pid", "--fork",
+         "--mount-proc", sys.executable, "-c", probe, host_ns],
+        capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        pytest.skip(
+            "host forbids user/pid unshare — real boundary not proven: "
+            f"{proc.stderr.strip()}")
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["child_ns"] is not None and out["child_ns"] != host_ns
+    # a procfs mounted for a DIFFERENT real pid namespace never covers
+    # the recorded host namespace — absence inside it proves nothing
+    assert out["host_covered"] is False
+    # control: the mount provably covers its own namespace, and a
+    # truly absent pid inside it is authoritative death evidence
+    assert out["child_covered"] is True
+    assert out["dead_gone"] is True
