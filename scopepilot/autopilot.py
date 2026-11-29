@@ -113,12 +113,12 @@ def _data_dir(conn):
 
 def _canonical_repo(data_dir, project_id, *, legacy=True):
     """The project's canonical repo: per-project repos/<pid>.git. With
-    legacy=True (single-project tick) the legacy single-project
-    fallback data_dir/../canon.git is also tried so an existing
-    deployment keeps promotion reconciliation, submission verification
-    and staging integration (AC-4/F5). The all-project pass passes
-    legacy=False — under AC-5's shared dispatch round every project
-    must declare its own canonical repo; resolving a sibling's pending
+    legacy=True the legacy single-project fallback data_dir/../canon.git
+    is also tried so an existing sole-project deployment keeps promotion
+    reconciliation, submission verification and staging integration
+    (AC-4/F5). Callers pass legacy=True only when exactly one project is
+    registered — under AC-5's shared dispatch round every project must
+    declare its own canonical repo; resolving a sibling's pending
     promotions or submissions against the shared legacy checkout would
     act on the wrong repository (D-43/F9)."""
     cand = os.path.join(data_dir, "repos", f"{project_id}.git")
@@ -445,7 +445,9 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
         policy = policy_mod.load_policy()
     data_dir = _data_dir(conn)
     if canonical_repo is None:
-        canonical_repo = _canonical_repo(data_dir, project_id)
+        canonical_repo = _canonical_repo(
+            data_dir, project_id,
+            legacy=(len(_project_ids(conn)) == 1))
     canon_ok = bool(canonical_repo) and os.path.isdir(canonical_repo)
     if workdirs_dir is None:
         workdirs_dir = os.path.join(data_dir, "workdirs")

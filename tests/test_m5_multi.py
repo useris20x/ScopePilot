@@ -841,8 +841,9 @@ def test_ac4_tick_all_requires_per_project_canonical(env):
     must declare its own canonical repo — repos/<pid>.git — and the
     shared legacy fallback data_dir/../canon.git is NOT consulted:
     a fallback-only project is skipped with a canonical.missing event
-    while a project with its own repo still reconciles. The
-    single-project tick keeps the fallback (F5 preserved)."""
+    while a project with its own repo still reconciles. The legacy
+    fallback is kept only for sole-project deployments (F5 preserved —
+    covered by test_m5_legacy)."""
     _, head, _ = make_repo(env.tmp_path)      # legacy tmp_path/canon.git
     _, p1_head, _ = make_project_repo(env, "p1")
     make_project(env, "p1")
@@ -878,11 +879,14 @@ def test_ac4_tick_all_requires_per_project_canonical(env):
         "SELECT COUNT(*) FROM events WHERE kind='promotion.reconciled'"
         " AND project_id='p2'").fetchone()[0] == 0
 
-    # single-project tick keeps the legacy fallback (F5 preserved):
-    # p2's pending intent now resolves 'unapplied' against canon.git
+    # the project-scoped tick applies the same deployment-count rule:
+    # with two projects registered it must NOT resolve canon.git either
+    # (the fallback is kept only for sole-project deployments — F5 is
+    # covered by test_m5_legacy's single-project tick tests)
     rep = tick(env.conn, "p2", {"fake": env.runner},
                now=env.clock.now(), policy=load_policy())
-    assert rep.promotions_reconciled["unapplied"] == ["pub-p2"]
+    assert rep.promotions_reconciled == \
+        {"applied": [], "unapplied": [], "held": []}
 
 
 def test_ac4_reconcile_reattach_renews_deadline_before_defaults(env):

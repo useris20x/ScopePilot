@@ -80,6 +80,43 @@ def test_two_projects_do_not_share_legacy_canonical(env, monkeypatch):
         " AND project_id='p1'").fetchone() is not None
 
 
+def test_multi_project_tick_ignores_legacy_canonical(env, monkeypatch):
+    """Milestone-critic F1: a project-scoped tick in a multi-project
+    deployment must not resolve the shared legacy canon.git either —
+    the sole-project restriction applies to every entry point."""
+    canon, head, _ = _make_legacy_repo(env.tmp_path, monkeypatch)
+    make_project(env, "p1")
+    make_project(env, "p2")
+    _insert_pending_promotion(env, "legacy-x", "p1", head)
+
+    rep = tick(env.conn, "p1", {"fake": env.runner},
+               now=env.clock.now(), policy=load_policy())
+
+    assert rep.promotions_reconciled == {
+        "applied": [], "unapplied": [], "held": []}
+
+    reports = run_forever(
+        env.conn, project_id="p1", once=True,
+        policy=load_policy(), runners={"fake": env.runner},
+        clock=env.clock)
+
+    assert reports[0].promotions_reconciled == {
+        "applied": [], "unapplied": [], "held": []}
+
+
+def test_single_project_tick_uses_legacy_canonical(env, monkeypatch):
+    """The fallback is retained for a genuine sole-project deployment:
+    a project-scoped tick still resolves data_dir/../canon.git."""
+    canon, head, _ = _make_legacy_repo(env.tmp_path, monkeypatch)
+    make_project(env, "p1")
+    _insert_pending_promotion(env, "legacy-y", "p1", head)
+
+    rep = tick(env.conn, "p1", {"fake": env.runner},
+               now=env.clock.now(), policy=load_policy())
+
+    assert rep.promotions_reconciled["unapplied"] == ["legacy-y"]
+
+
 def test_tick_keeps_reconcile_only_defaults(env, monkeypatch):
     make_project(env, "p1")
     monkeypatch.setattr(
