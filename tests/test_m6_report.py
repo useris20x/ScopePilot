@@ -158,6 +158,55 @@ def _project_with_waiting_task(tmp_path):
     return conn
 
 
+def test_reask_hold_transitions_and_acceptance_report(tmp_path):
+    from scopepilot import decisions, reports
+    conn = _project_with_waiting_task(tmp_path)
+    reports.transitions(conn, 'p', now=1)
+    conn.execute("INSERT INTO holds(project_id,task_id,task_revision,revision_id,"
+                 "generation,created_at) VALUES('p','t',1,'t-r1',1,'2')")
+    reports.transitions(conn, 'p', now=2)
+    reports.transitions(conn, 'p', now=3)
+    rows = reports.list_reports(conn, project_id='p')
+    assert len(rows) == 2
+    assert 't-r1: held; needs a re-ask' in rows[-1]['text']
+    reports.accepted(conn, 'p', 'M1-r1', now=4)
+    assert 't-r1: held; needs a re-ask' in reports.list_reports(conn, project_id='p')[-1]['text']
+
+    question = decisions.ask(conn, project_id='p', decision_class='design_flaw',
+                             owner='o', affected_tasks=['t'], now=5)
+    reports.transitions(conn, 'p', now=6)
+    reports.transitions(conn, 'p', now=7)
+    rows = reports.list_reports(conn, project_id='p')
+    assert len(rows) == 4
+    assert 't-r1: held; needs a re-ask' not in rows[-1]['text']
+    assert question in rows[-1]['text']
+    decisions.answer(conn, question, text='resume', answered_by='o', now=8)
+    reports.transitions(conn, 'p', now=9)
+    reports.transitions(conn, 'p', now=10)
+    assert len(reports.list_reports(conn, project_id='p')) == 5
+
+
+def test_reask_holds_are_scoped_and_ignore_ended_or_bound(tmp_path):
+    from scopepilot import decisions, reports
+    conn = _project_with_waiting_task(tmp_path)
+    for task, milestone in [('u', 'M1-r1'), ('v', 'M2-r1'), ('w', 'M1-r1')]:
+        conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,"
+                     "milestone_revision,outcome_id,role,backend,account_selector,status,created_at)"
+                     " VALUES(?,1,'p','g',?,'o','worker','fake','{}','waiting','1')",
+                     (task, milestone))
+    for task in ('t', 'u', 'v', 'w'):
+        conn.execute("INSERT INTO holds(project_id,task_id,task_revision,revision_id,"
+                     "generation,created_at) VALUES('p',?,1,?,1,'1')", (task, task + '-r1'))
+    conn.execute("UPDATE holds SET ended_at=2 WHERE task_id='u'")
+    decisions.ask(conn, project_id='p', decision_class='design_flaw', owner='o',
+                  affected_tasks=['w'], now=2)
+    reports.accepted(conn, 'p', 'M1-r1', now=3)
+    report = reports.list_reports(conn, project_id='p')[0]['text']
+    assert 't-r1: held; needs a re-ask' in report
+    for task in ('u', 'v', 'w'):
+        assert f'{task}-r1: held; needs a re-ask' not in report
+
+
 @pytest.mark.parametrize('fail_kind', ['report_row', 'owner.report_state'])
 def test_transition_report_write_is_atomic_and_recovers(tmp_path, monkeypatch, fail_kind):
     """F8/A2 + D-74: the report row, transition state and notification

@@ -63,6 +63,12 @@ def _hold_of(conn, qid):
         (qid,)).fetchone()["hold_id"]
 
 
+def _asked_event(conn, qid, held):
+    dbmod.record_event(conn, 'decision.asked', 'coordinator', project_id='p',
+                       payload=json.dumps({'question_id': qid,
+                                           'held_revisions': held}), now=1)
+
+
 # ------------------------------- D-108: schema migration 9
 
 def test_migration_9_creates_hold_schema_on_fresh_db(tmp_path):
@@ -97,9 +103,11 @@ def test_migration_9_creates_hold_schema_on_fresh_db(tmp_path):
 def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
     """A database created before the D-108 schema migrates from v8:
     the hold schema appears, exactly one generation-1 live hold is
-    created for each revision already waiting (D-113 — the ONLY
-    legacy adoption path), legacy decision rows keep hold_id NULL
-    (unbound, never a release authority), and migrate() stays
+    created for each revision already waiting (D-113/D-115 — the ONLY
+    adoption path), unanswered questions whose event proves the single
+    waiting revision bind that hold immutably; already-answered rows stay
+    unbound — an unbound
+    question never gates and never releases. migrate() stays
     idempotent."""
     conn = connect(str(tmp_path))
     try:
@@ -114,6 +122,11 @@ def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
             "decision_class,owner,affected_tasks,status,created_at)"
             " VALUES ('Q-legacy','p','design_flaw','o','[\"t\"]','open','1')")
         conn.execute(
+            "INSERT INTO decisions (question_id,project_id,"
+            "decision_class,owner,affected_tasks,status,answer,"
+            "answered_by,answered_at,created_at) VALUES ('Q-old','p',"
+            "'design_flaw','o','[\"t\"]','answered','ok','o','1','1')")
+        conn.execute(
             "INSERT INTO tasks (task_id,task_revision,project_id,"
             "goal_revision,milestone_revision,outcome_id,role,backend,"
             "account_selector,status,created_at) VALUES"
@@ -123,6 +136,7 @@ def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
             "goal_revision,milestone_revision,outcome_id,role,backend,"
             "account_selector,status,created_at) VALUES"
             " ('u',1,'p','1','1','x','worker','fake','x','eligible','0')")
+        _asked_event(conn, "Q-legacy", {"t": [1]})
         monkeypatch.undo()
         assert migrate(conn) == [9]
         assert migrate(conn) == []
@@ -133,17 +147,19 @@ def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
                  h["released_at"], h["ended_at"]) for h in holds] == \
             [('t', 1, 1, None, None)]
         assert holds[0]["revision_id"] == 't:1'
-        assert conn.execute(
-            "SELECT hold_id FROM decisions WHERE question_id='Q-legacy'"
-        ).fetchone()["hold_id"] is None
-        # the legacy row is unbound: its answer releases nothing and
-        # retains a fail-closed latch
+        # D-115: the unanswered-at-migration row bound the new hold;
+        # the already-answered row stayed unbound
+        assert _hold_of(conn, 'Q-legacy') == holds[0]["hold_id"]
+        assert _hold_of(conn, 'Q-old') is None
+        # the migrated binding makes the legacy answer count toward
+        # release — the hold frees once every bound question answered
         decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o',
                          now=2)
-        assert _rev_status(conn, 't') == {1: 'waiting'}
+        assert _rev_status(conn, 't') == {1: 'eligible'}
+        assert _holds(conn)[0]["released_at"] is not None
         assert conn.execute(
             "SELECT status FROM decisions WHERE question_id='Q-legacy'"
-        ).fetchone()["status"] == 'open'
+        ).fetchone()["status"] == 'answered'
     finally:
         conn.close()
 
@@ -371,12 +387,14 @@ def test_unbound_answer_never_releases(db):
 
 def test_adopted_wait_releases_only_after_bound_answer(
         tmp_path, monkeypatch):
-    """D-113: migration 9 is the only adoption path — a revision
-    waiting when it runs gets exactly one generation-1 hold and the
-    legacy row stays unbound. Questions asked later take joint
-    custody of that live hold through the normal D-108 path; the wait
-    releases only once every question bound to the hold is answered —
-    a legacy answer never releases it."""
+    """D-113/D-115: migration 9 is the only adoption path — a revision
+    waiting when it runs gets exactly one generation-1 hold; a question
+    with unambiguous recorded history binds it immutably.
+    Questions asked later take joint custody of that live hold
+    through the normal D-108 path; the wait releases only once every
+    question bound to the hold — migrated and post-migration alike —
+    is answered. An already-answered row at migration stays unbound
+    and never participates."""
     conn = connect(str(tmp_path))
     try:
         v8 = {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8}
@@ -387,14 +405,19 @@ def test_adopted_wait_releases_only_after_bound_answer(
             " created_at) VALUES ('p','o','1','0')")
         _task_rev(conn, 't', 1, 'waiting', created='0')
         _insert_open_decision(conn, 'Q-legacy')
+        # an already-answered row at migration stays unbound forever
+        conn.execute(
+            "INSERT INTO decisions (question_id,project_id,"
+            "decision_class,owner,affected_tasks,status,answer,"
+            "answered_by,answered_at,created_at) VALUES ('Q-old','p',"
+            "'design_flaw','o','[\"t\"]','answered','ok','o','1','1')")
+        _asked_event(conn, "Q-legacy", {"t": [1]})
         monkeypatch.undo()
         assert migrate(conn) == [9]
         hold = _live_hold(conn, 't', 1)
         assert hold is not None and hold["generation"] == 1
-        # the legacy row stays unbound — its answer never releases
-        decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o',
-                         now=1)
-        assert _rev_status(conn, 't') == {1: 'waiting'}
+        assert _hold_of(conn, 'Q-legacy') == hold["hold_id"]
+        assert _hold_of(conn, 'Q-old') is None
         # questions asked after migration take joint custody of the
         # migrated live hold — no new hold row is opened
         q1 = decisions.ask(conn, project_id='p',
@@ -406,17 +429,95 @@ def test_adopted_wait_releases_only_after_bound_answer(
         assert _hold_of(conn, q1) == _hold_of(conn, q2) == \
             hold["hold_id"]
         assert len(_holds(conn)) == 1
+        # the wait frees only once every bound question — migrated
+        # legacy row included — is answered
         decisions.answer(conn, q1, text='x', answered_by='owner', now=4)
         assert _rev_status(conn, 't') == {1: 'waiting'}
         decisions.answer(conn, q2, text='x', answered_by='owner', now=5)
+        assert _rev_status(conn, 't') == {1: 'waiting'}
+        decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o',
+                         now=6)
         assert _rev_status(conn, 't') == {1: 'eligible'}
         assert _holds(conn)[0]["released_at"] is not None
-        # the bound release discharged the legacy retained latch
         assert conn.execute(
             "SELECT status FROM decisions WHERE question_id='Q-legacy'"
         ).fetchone()["status"] == 'answered'
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_migrated_overlap_releases_only_on_bound_answer(tmp_path, monkeypatch, order):
+    conn = connect(str(tmp_path))
+    v8 = {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8}
+    monkeypatch.setattr(dbmod, "MIGRATIONS", v8)
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'waiting')
+    _insert_open_decision(conn, 'Q-bound')
+    _insert_open_decision(conn, 'Q-legacy')
+    _asked_event(conn, 'Q-bound', {'t': [1]})
+    monkeypatch.undo()
+    migrate(conn)
+    assert _hold_of(conn, 'Q-bound') is not None
+    assert _hold_of(conn, 'Q-legacy') is None
+    pair = ('Q-bound', 'Q-legacy')
+    for i, index in enumerate(order):
+        decisions.answer(conn, pair[index], text='x', answered_by='o', now=2+i)
+        expected = 'eligible' if 0 in order[:i+1] else 'waiting'
+        assert _rev_status(conn, 't') == {1: expected}
+    conn.close()
+
+
+@pytest.mark.parametrize('history', [None, {}, {'t': []}, {'t': [1, 2]},
+                                     {'t': [1], 'u': [1]}, {'t': [2]}, {'u': [1]}, {'t': '1'},
+                                     {'t': [True]}, 'duplicate'])
+def test_migration_unproven_history_requires_reask(tmp_path, monkeypatch, history):
+    conn = connect(str(tmp_path))
+    monkeypatch.setattr(dbmod, 'MIGRATIONS', {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8})
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'waiting')
+    _insert_open_decision(conn, 'Q-legacy')
+    if history == 'duplicate':
+        _asked_event(conn, 'Q-legacy', {'t': [1]})
+        _asked_event(conn, 'Q-legacy', {'t': [1]})
+    elif history is not None:
+        _asked_event(conn, 'Q-legacy', history)
+    monkeypatch.undo()
+    assert migrate(conn) == [9]
+    assert migrate(conn) == []
+    assert _hold_of(conn, 'Q-legacy') is None
+    decisions._evaluate_hold(conn, _holds(conn)[0]['hold_id'], 2)
+    assert _holds(conn)[0]['released_at'] is None
+    decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o', now=2)
+    assert _rev_status(conn, 't') == {1: 'waiting'}
+    assert _holds(conn)[0]['released_at'] is None
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw', owner='o', affected_tasks=['t'], now=3)
+    assert _hold_of(conn, q) == _holds(conn)[0]['hold_id']
+    decisions.answer(conn, q, text='ok', answered_by='o', now=4)
+    assert _rev_status(conn, 't') == {1: 'eligible'}
+    conn.close()
+
+
+def test_post_migration_unbound_question_neither_gates_nor_releases(
+        db):
+    """D-115: a question recorded after migration 9 without a binding
+    — never adopted at ask time, never migrated — neither gates a
+    bound release nor releases anything itself: the bound answer
+    frees its own hold while the unbound row is still open, and the
+    unbound answer moves nothing."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    _insert_open_decision(db, 'Q-late')
+    assert _hold_of(db, 'Q-late') is None
+    decisions.answer(db, q, text='x', answered_by='owner', now=2)
+    # the open unbound row does not gate the bound release
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _holds(db)[0]["released_at"] is not None
+    # ... and its own answer releases nothing
+    decisions.answer(db, 'Q-late', text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
 
 
 def test_wait_without_live_hold_stays_held(db):

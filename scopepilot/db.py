@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import stat
@@ -426,11 +427,9 @@ SCHEMA_V9 = [
           AND task_revision = OLD.task_revision
           AND released_at IS NULL AND ended_at IS NULL;
     END""",
-    # D-113: the ONLY legacy adoption path is this migration — exactly
-    # one generation-1 hold for each revision already waiting when it
-    # runs, in the same transaction. Existing legacy questions stay
-    # unbound; a question asked later binds this live hold through the
-    # normal D-108 joint-custody path.
+    # D-113/D-115: the ONLY legacy adoption path is this migration —
+    # exactly one generation-1 hold for each revision already waiting
+    # when it runs, in the same transaction.
     """INSERT INTO holds (project_id, task_id, task_revision,
                          revision_id, generation, created_at,
                          released_at, ended_at)
@@ -438,11 +437,55 @@ SCHEMA_V9 = [
               task_id || ':' || task_revision, 1,
               unixepoch('now', 'subsec'), NULL, NULL
        FROM tasks WHERE status = 'waiting'""",
+
 ]
 
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
               5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
               9: SCHEMA_V9}
+
+
+def _bind_legacy_holds(conn):
+    """D-117: adopt only a single revision proven by one asked event."""
+    history = {}
+    for project, payload in conn.execute(
+            "SELECT project_id, payload FROM events WHERE kind='decision.asked'"):
+        try:
+            event = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get('question_id'), str):
+            continue
+        history.setdefault((project, event['question_id']), []).append(event)
+    questions = conn.execute(
+        "SELECT question_id, project_id FROM decisions WHERE status='open'"
+        " AND answered_at IS NULL AND decision_class <> 'spend_over_limit'").fetchall()
+    for question_id, project_id in questions:
+        events = history.get((project_id, question_id), [])
+        if len(events) != 1:
+            continue
+        held = events[0].get('held_revisions')
+        if not isinstance(held, dict):
+            continue
+        revisions = []
+        valid = True
+        for task, numbers in held.items():
+            if not isinstance(task, str) or not isinstance(numbers, list):
+                valid = False
+                break
+            if any(type(number) is not int for number in numbers):
+                valid = False
+                break
+            revisions.extend((task, number) for number in numbers)
+        if not valid or len(revisions) != 1:
+            continue
+        task, revision = revisions[0]
+        conn.execute(
+            "UPDATE decisions SET hold_id=(SELECT hold_id FROM holds"
+            " WHERE project_id=? AND task_id=? AND task_revision=?"
+            " AND generation=1 AND released_at IS NULL AND ended_at IS NULL)"
+            " WHERE question_id=? AND project_id=?",
+            (project_id, task, revision, question_id, project_id))
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
@@ -481,6 +524,8 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
             for stmt in stmts:
                 if stmt.strip():
                     conn.execute(stmt)
+            if version == 9:
+                _bind_legacy_holds(conn)
             conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, now),

@@ -133,6 +133,22 @@ def tick(conn, project_id, *, now):
     transitions(conn, project_id, now=now)
 
 
+def _reask_holds(conn, project_id):
+    """Live holds without an effective bound question, grouped by milestone."""
+    result = {}
+    for row in conn.execute(
+            "SELECT t.milestone_revision,h.task_id,h.task_revision FROM holds h"
+            " JOIN tasks t ON t.project_id=h.project_id AND t.task_id=h.task_id"
+            " AND t.task_revision=h.task_revision"
+            " WHERE h.project_id=? AND t.role='worker'"
+            " AND h.released_at IS NULL AND h.ended_at IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.hold_id=h.hold_id"
+            " AND d.status != 'cancelled')", (project_id,)):
+        result.setdefault(row['milestone_revision'], []).append(
+            f'{row["task_id"]}-r{row["task_revision"]}')
+    return result
+
+
 def transitions(conn, project_id, *, now):
     """Record changes to each milestone's blocked and overdue state.
     The scan — digest read, compare, report insert and digest update —
@@ -173,6 +189,7 @@ def _transitions_locked(conn, project_id, *, now):
     states = {}
     quarantined = {row['task_id'] for row in conn.execute(
         "SELECT task_id FROM attempts WHERE project_id=? AND state='quarantined'", (project_id,))}
+    reask = _reask_holds(conn, project_id)
     for task in tasks:
         state = states.setdefault(task['milestone_revision'], {'blocked': [], 'overdue': []})
         if task['status'] == 'waiting' or (task['task_id'] in quarantined and task['status'] in ('reserved', 'in_progress')):
@@ -180,6 +197,8 @@ def _transitions_locked(conn, project_id, *, now):
         if task['task_id'] in overdue:
             state['overdue'].append(task['task_id'])
     for milestone_revision, state in states.items():
+        if reask.get(milestone_revision):
+            state['held_needing_reask'] = reask[milestone_revision]
         for ids in state.values():
             ids.sort()
         rows = conn.execute("SELECT payload FROM events WHERE project_id=? AND kind='owner.report_state' ORDER BY event_id", (project_id,)).fetchall()
@@ -255,6 +274,7 @@ def _write(conn, project_id, milestone_revision, key, *, now, state=None):
     seen = {qid for report in previous for qid in report.get('decision_ids', [])}
     decisions = [r for r in conn.execute("SELECT question_id,answer,reason,answered_by FROM decisions WHERE project_id=? AND answered_by IN ('coordinator','deadline-default') ORDER BY answered_at,question_id", (project_id,)) if r['question_id'] not in seen]
     questions = conn.execute("SELECT question_id,decision_class FROM decisions WHERE project_id=? AND status='open' AND decision_class IN ('design_flaw','spend_over_limit') ORDER BY question_id", (project_id,)).fetchall()
+    reask = sorted(_reask_holds(conn, project_id).get(milestone_revision, []))
     shas = {r['candidate_sha'] for r in verdicts if r['candidate_sha']}
     checks = []
     if shas:
@@ -267,7 +287,8 @@ def _write(conn, project_id, milestone_revision, key, *, now, state=None):
             '\n\n## Checks\n' + lines([f'{r["check_id"]}@{r["check_version"]}: exit {r["exit_status"]}' for r in checks]) +
             '\n\n## Review rounds\n' + lines([f'{r["gate"]} {r["subject_revision"]}: {r["verdict"]}' for r in verdicts]) +
             '\n\n## Automatic decisions since last report\n' + lines([f'{r["question_id"]}: {r["answer"]} ({r["reason"] or r["answered_by"]})' for r in decisions]) +
-            '\n\n## Open owner questions\n' + lines([f'{r["question_id"]}: {r["decision_class"]}' for r in questions]) + '\n')
+            '\n\n## Open owner questions\n' + lines([f'{r["question_id"]}: {r["decision_class"]}' for r in questions]) +
+            '\n\n## Holds needing a re-ask\n' + lines([f'{revision}: held; needs a re-ask' for revision in reask]) + '\n')
     if state is not None:
         text += '\n## Blocked and overdue\n' + lines([f'{name}: {", ".join(ids) or "None"}' for name, ids in state.items()]) + '\n'
     notification_id = 'report-' + hashlib.sha256((project_id + '\0' + key).encode()).hexdigest()
