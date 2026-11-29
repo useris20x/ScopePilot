@@ -40,21 +40,9 @@ rolls back and WAITS (bounded) until the lock frees. The row is
 deleted only inside the transaction that resolves the post-spawn
 listing (bind CAS or ``_quarantine``) or inside ``_undo_claim`` — a
 coordinator crash leaves it, and the attempt stays unresolvable until
-operator ``scopepilot ao resolve``. Resolution is evidence-gated
-(D-71/D-89/D-97/D-98): a recorded coordinator or child identity proven
-ALIVE keeps the lock before anything else is consulted; then every
-recorded process identity must be confirmed dead through a procfs
-view proven to cover its recorded pid namespace, or a host reboot
-must be established — the ONLY reboot evidence is a
-ScopePilot-recorded kernel ``boot_id`` (written at lock creation, or
-``observed_boot_id`` written the first time ScopePilot observes a
-lock without one) compared with a readable, different current
-``/proc/sys/kernel/random/boot_id``. No wall clock or /proc/stat
-btime ever participates: an unreadable current id, an equal recorded
-id and a missing record all hold the lock. Age, wall clock,
-missing sessions and operator assertions never release a
-lock; a retained unknown-identity lock is reported by ``ao status``
-as ``legacy_unknown`` with its only remedy. While an attempt holds the lock
+operator ``scopepilot ao resolve``. Recovery requires a free kernel flock
+and no live recorded identity. Legacy rows without a flock file stay held.
+While an attempt holds the lock
 OR is quarantined with a NULL external_handle, every slot-release
 path refuses with Conflict naming that remedy (scheduler.release_slots
 and accounts._release_slots enforce it inside the releasing
@@ -126,6 +114,9 @@ commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
 """
 
 import json
+import ctypes
+import errno
+import fcntl
 import math
 import os
 import re
@@ -135,7 +126,7 @@ import sys
 import time
 
 from . import accounts, gitops
-from .db import _kernel_boot_id, record_event, tx
+from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
 from .scheduler import (_account_active, _bump_task_fence,
                         _ensure_quarantined_slots, _release_and_finish,
@@ -176,7 +167,7 @@ _QUIET_ATTEMPT_STATES = ("reserved", "running", "waiting_decision",
                          "cancelling", "quarantined")
 
 
-def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
+def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lock_fd=None):
     """Single entry point for every `ao` CLI invocation. argv list only —
     never a shell. Raises ScopePilotError on a missing binary, timeout,
     non-zero exit, OS-level spawn failure or unparseable JSON.
@@ -213,7 +204,7 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
                     "os.execv(sys.argv[2],sys.argv[2:]) if b == b'1' else sys.exit(1)")
             try:
                 child = subprocess.Popen([sys.executable, "-c", gate, str(read_fd), *cmd],
-                                         pass_fds=(read_fd,), stdout=subprocess.PIPE,
+                                         pass_fds=(read_fd, lock_fd) if lock_fd is not None else (read_fd,), stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE, text=True)
             except BaseException:
                 os.close(read_fd)
@@ -383,7 +374,8 @@ def status(conn, project_id, *, now=None):
             "scanned_sessions": scan["scanned"],
             "unaccounted_sessions": scan["unaccounted"],
             "bound_sessions": scan["bound"],
-            "legacy_locks": _legacy_locks(conn, project_id)}
+            "legacy_locks": (legacy := _legacy_locks(conn, project_id)),
+            "legacy_locks_count": len(legacy)}
 
 
 def _branch_attempt_id(branch):
@@ -844,8 +836,8 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     lock_deadline = time.monotonic() + _SPAWN_LOCK_WAIT_S
     while True:
         try:
-            _claim_reserved(conn, target_id, acct, now,
-                            ao_project=ao_project)
+            lock_fd = _claim_reserved(conn, target_id, acct, now,
+                                      ao_project=ao_project, keep_flock=True)
             break
         except _SpawnLockHeld as e:
             if time.monotonic() >= lock_deadline:
@@ -862,168 +854,171 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             _restore_claim_marker(conn, att, target_id, now)
             raise
 
-    # Post-claim eligibility recheck (F10): an account disabled or made
-    # ineligible between the pre-check and the claim is caught here, and
-    # the claim is rolled back — the attempt can never launch on an
-    # account that was ineligible at claim time.
     try:
-        _post_claim_eligibility(conn, att, target_id, acct, now)
-    except ScopePilotError:
-        _undo_claim(conn, att, target_id,
-                    "post-claim eligibility failed", now)
-        raise
+        # Post-claim eligibility recheck (F10): an account disabled or made
+        # ineligible between the pre-check and the claim is caught here, and
+        # the claim is rolled back — the attempt can never launch on an
+        # account that was ineligible at claim time.
+        try:
+            _post_claim_eligibility(conn, att, target_id, acct, now)
+        except ScopePilotError:
+            _undo_claim(conn, att, target_id,
+                        "post-claim eligibility failed", now)
+            raise
 
-    spawn_argv = ["spawn", "--project", ao_project, "--kind", "worker",
-                  "--harness", chosen_harness, "--branch", branch,
-                  "--name", name, "--prompt", prompt,
-                  "--base", base_branch,
-                  "--account", ao_acct]
+        spawn_argv = ["spawn", "--project", ao_project, "--kind", "worker",
+                      "--harness", chosen_harness, "--branch", branch,
+                      "--name", name, "--prompt", prompt,
+                      "--base", base_branch,
+                      "--account", ao_acct]
 
-    # D-44: snapshot the session ids BEFORE `ao spawn` so the evidence
-    # diff afterwards binds only a session this spawn created — a
-    # preexisting session on the dedicated branch (foreign squatter,
-    # stale residue) is never launch evidence. A snapshot failure means
-    # no baseline and no spawn: provably nothing launched by us, so
-    # the claim is undone like a pre-exec failure.
-    try:
-        before_ids = _session_ids(ao_project)
-    except ScopePilotError as e:
-        _undo_claim(conn, att, target_id,
-                    f"pre-spawn session snapshot failed: {e}", now)
-        raise
+        # D-44: snapshot the session ids BEFORE `ao spawn` so the evidence
+        # diff afterwards binds only a session this spawn created — a
+        # preexisting session on the dedicated branch (foreign squatter,
+        # stale residue) is never launch evidence. A snapshot failure means
+        # no baseline and no spawn: provably nothing launched by us, so
+        # the claim is undone like a pre-exec failure.
+        try:
+            before_ids = _session_ids(ao_project)
+        except ScopePilotError as e:
+            _undo_claim(conn, att, target_id,
+                        f"pre-spawn session snapshot failed: {e}", now)
+            raise
 
-    # Persist the baseline BEFORE the spawn runs so the detection tick
-    # can replay the same novelty rule after a coordinator restart:
-    # only ids absent from this snapshot are launch evidence, and a
-    # NULL-handle attempt with no snapshot provably launched nothing.
-    with tx(conn):
-        record_event(conn, "ao.spawn_snapshot", "coordinator",
-                     project_id=att["project_id"], attempt_id=target_id,
-                     payload=json.dumps(
-                         {"branch": branch, "harness": chosen_harness,
-                          "ao_project": ao_project,
-                          "before_ids": sorted(before_ids)}), now=now)
-
-    def register_child(pid):
-        start = _proc_start(pid)
-        pid_ns = _pid_ns_link(pid)
-        if start is None or pid_ns is None:
-            raise ScopePilotError("cannot establish AO spawn process identity")
+        # Persist the baseline BEFORE the spawn runs so the detection tick
+        # can replay the same novelty rule after a coordinator restart:
+        # only ids absent from this snapshot are launch evidence, and a
+        # NULL-handle attempt with no snapshot provably launched nothing.
         with tx(conn):
+            record_event(conn, "ao.spawn_snapshot", "coordinator",
+                         project_id=att["project_id"], attempt_id=target_id,
+                         payload=json.dumps(
+                             {"branch": branch, "harness": chosen_harness,
+                              "ao_project": ao_project,
+                              "before_ids": sorted(before_ids)}), now=now)
+
+        def register_child(pid):
+            start = _proc_start(pid)
+            pid_ns = _pid_ns_link(pid)
+            if start is None or pid_ns is None:
+                raise ScopePilotError("cannot establish AO spawn process identity")
+            with tx(conn):
+                cur = conn.execute(
+                    "UPDATE ao_spawn_lock SET spawn_pid=?, spawn_start=?,"
+                    " spawn_pid_ns=? WHERE attempt_id=?",
+                    (pid, start, pid_ns, target_id))
+                if cur.rowcount != 1:
+                    raise ScopePilotError("AO spawn lock disappeared before launch")
+
+        try:
+            run_ao(spawn_argv, timeout=120, on_spawn=register_child, lock_fd=lock_fd)
+        except ScopePilotError as e:
+            if getattr(e, "pre_exec", False):
+                # The ao process was never started: provably no session.
+                _undo_claim(conn, att, target_id, str(e), now)
+            else:
+                # Post-exec ambiguous (non-zero exit, timeout, other
+                # subprocess error): the daemon may have created a session.
+                # Quarantine retains slots until evidence resolves it.
+                _quarantine(conn, att, target_id, str(e), now,
+                            retain_lock=getattr(e, "retain_spawn_lock", False))
+            raise
+
+        # AC-2: rc==0 but AO 0.15.6 has NO documented spawn stdout schema —
+        # stdout is never parsed. The session id comes only from the
+        # documented `ao session ls` row on this attempt's dedicated
+        # branch that is NEW relative to the pre-spawn snapshot; zero or
+        # multiple new matches is an ambiguous response → quarantine,
+        # holding the slots (the tick warns; the operator binds it with
+        # `ao resolve`).
+        try:
+            session_id = _spawn_evidence(ao_project, branch, chosen_harness,
+                                         before_ids)
+        except ScopePilotError as e:
+            _quarantine(conn, att, target_id, str(e), now)
+            raise
+
+        with tx(conn):
+            # The detection tick never binds — a CAS miss here means the
+            # attempt genuinely left 'running' (stop/revoke/handoff raced
+            # the spawn) OR the operator's `ao resolve` already bound this
+            # same session: the first is unowned evidence, the second is
+            # a recorded resolution — distinguishable by the handle now
+            # on the row (F11/F12/F14). Either way the listing is
+            # resolved, so the project's spawn lock frees in this same
+            # transaction (D-58).
+            _clear_spawn_lock(conn, target_id)
             cur = conn.execute(
-                "UPDATE ao_spawn_lock SET spawn_pid=?, spawn_start=?,"
-                " spawn_pid_ns=? WHERE attempt_id=?",
-                (pid, start, pid_ns, target_id))
-            if cur.rowcount != 1:
-                raise ScopePilotError("AO spawn lock disappeared before launch")
-
-    try:
-        run_ao(spawn_argv, timeout=120, on_spawn=register_child)
-    except ScopePilotError as e:
-        if getattr(e, "pre_exec", False):
-            # The ao process was never started: provably no session.
-            _undo_claim(conn, att, target_id, str(e), now)
-        else:
-            # Post-exec ambiguous (non-zero exit, timeout, other
-            # subprocess error): the daemon may have created a session.
-            # Quarantine retains slots until evidence resolves it.
-            _quarantine(conn, att, target_id, str(e), now,
-                        retain_lock=getattr(e, "retain_spawn_lock", False))
-        raise
-
-    # AC-2: rc==0 but AO 0.15.6 has NO documented spawn stdout schema —
-    # stdout is never parsed. The session id comes only from the
-    # documented `ao session ls` row on this attempt's dedicated
-    # branch that is NEW relative to the pre-spawn snapshot; zero or
-    # multiple new matches is an ambiguous response → quarantine,
-    # holding the slots (the tick warns; the operator binds it with
-    # `ao resolve`).
-    try:
-        session_id = _spawn_evidence(ao_project, branch, chosen_harness,
-                                     before_ids)
-    except ScopePilotError as e:
-        _quarantine(conn, att, target_id, str(e), now)
-        raise
-
-    with tx(conn):
-        # The detection tick never binds — a CAS miss here means the
-        # attempt genuinely left 'running' (stop/revoke/handoff raced
-        # the spawn) OR the operator's `ao resolve` already bound this
-        # same session: the first is unowned evidence, the second is
-        # a recorded resolution — distinguishable by the handle now
-        # on the row (F11/F12/F14). Either way the listing is
-        # resolved, so the project's spawn lock frees in this same
-        # transaction (D-58).
-        _clear_spawn_lock(conn, target_id)
-        cur = conn.execute(
-            "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
-            " updated_at=? WHERE attempt_id=? AND state='running'"
-            " AND external_handle IS NULL",
-            (session_id, now, str(now), target_id))
-        recorded = cur.rowcount == 1
-        if not recorded:
-            already = conn.execute(
-                "SELECT state, external_handle FROM attempts"
-                " WHERE attempt_id=?", (target_id,)).fetchone()
-            if (already is not None
-                    and already["external_handle"] == session_id):
-                # `ao resolve` bound the very session this listing
-                # selected while the spawn was in flight — the outcome
-                # is recorded; no orphan to report. Keep whatever
-                # state the operator resolution left (running or
-                # quarantined-with-handle).
+                "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
+                " updated_at=? WHERE attempt_id=? AND state='running'"
+                " AND external_handle IS NULL",
+                (session_id, now, str(now), target_id))
+            recorded = cur.rowcount == 1
+            if not recorded:
+                already = conn.execute(
+                    "SELECT state, external_handle FROM attempts"
+                    " WHERE attempt_id=?", (target_id,)).fetchone()
+                if (already is not None
+                        and already["external_handle"] == session_id):
+                    # `ao resolve` bound the very session this listing
+                    # selected while the spawn was in flight — the outcome
+                    # is recorded; no orphan to report. Keep whatever
+                    # state the operator resolution left (running or
+                    # quarantined-with-handle).
+                    conn.execute(
+                        "UPDATE dispatch_intents SET status='launched'"
+                        " WHERE attempt_id=? AND status='pending'",
+                        (target_id,))
+                    return {"attempt_id": target_id,
+                            "source_attempt_id": attempt_id,
+                            "session_id": session_id,
+                            "state": already["state"],
+                            "project_id": ao_project,
+                            "harness": chosen_harness, "branch": branch,
+                            "base_branch": base_branch, "account_id": acct,
+                            "ao_account": ao_acct}
+            if recorded:
                 conn.execute(
                     "UPDATE dispatch_intents SET status='launched'"
-                    " WHERE attempt_id=? AND status='pending'",
-                    (target_id,))
-                return {"attempt_id": target_id,
-                        "source_attempt_id": attempt_id,
-                        "session_id": session_id,
-                        "state": already["state"],
-                        "project_id": ao_project,
-                        "harness": chosen_harness, "branch": branch,
-                        "base_branch": base_branch, "account_id": acct,
-                        "ao_account": ao_acct}
-        if recorded:
-            conn.execute(
-                "UPDATE dispatch_intents SET status='launched'"
-                " WHERE attempt_id=?", (target_id,))
-            record_event(conn, "attempt.running", "coordinator",
-                         project_id=att["project_id"],
-                         attempt_id=target_id,
-                         payload=json.dumps(
-                             {"handle": session_id, "account_id": acct,
-                              "ao_account": ao_acct}),
-                         now=now)
-        else:
-            # Recorded in its own committed tx — the orphan event must
-            # survive the Conflict we raise next. A non-terminal attempt
-            # (e.g. decision-parked mid-spawn) quarantines holding its
-            # slots: an unrecorded live session exists, so only the
-            # operator's `ao resolve` may end the hold.
-            record_event(
-                conn, "ao.session_orphaned", "coordinator",
-                project_id=att["project_id"], attempt_id=target_id,
-                payload=json.dumps(
-                    {"session_id": session_id, "account_id": acct,
-                     "ao_account": ao_acct}),
-                now=now)
-            conn.execute(
-                "UPDATE attempts SET state='quarantined', updated_at=?"
-                " WHERE attempt_id=? AND state IN"
-                " ('reserved','running','waiting_decision','cancelling')",
-                (str(now), target_id))
-    if not recorded:
-        raise Conflict(
-            f"attempt {target_id} left 'running' before AO session "
-            f"{session_id} could be recorded; the live session id "
-            "is in the ao.session_orphaned event")
+                    " WHERE attempt_id=?", (target_id,))
+                record_event(conn, "attempt.running", "coordinator",
+                             project_id=att["project_id"],
+                             attempt_id=target_id,
+                             payload=json.dumps(
+                                 {"handle": session_id, "account_id": acct,
+                                  "ao_account": ao_acct}),
+                             now=now)
+            else:
+                # Recorded in its own committed tx — the orphan event must
+                # survive the Conflict we raise next. A non-terminal attempt
+                # (e.g. decision-parked mid-spawn) quarantines holding its
+                # slots: an unrecorded live session exists, so only the
+                # operator's `ao resolve` may end the hold.
+                record_event(
+                    conn, "ao.session_orphaned", "coordinator",
+                    project_id=att["project_id"], attempt_id=target_id,
+                    payload=json.dumps(
+                        {"session_id": session_id, "account_id": acct,
+                         "ao_account": ao_acct}),
+                    now=now)
+                conn.execute(
+                    "UPDATE attempts SET state='quarantined', updated_at=?"
+                    " WHERE attempt_id=? AND state IN"
+                    " ('reserved','running','waiting_decision','cancelling')",
+                    (str(now), target_id))
+        if not recorded:
+            raise Conflict(
+                f"attempt {target_id} left 'running' before AO session "
+                f"{session_id} could be recorded; the live session id "
+                "is in the ao.session_orphaned event")
 
-    return {"attempt_id": target_id, "source_attempt_id": attempt_id,
-            "session_id": session_id, "state": "running",
-            "project_id": ao_project, "harness": chosen_harness,
-            "branch": branch, "base_branch": base_branch,
-            "account_id": acct, "ao_account": ao_acct}
+        return {"attempt_id": target_id, "source_attempt_id": attempt_id,
+                "session_id": session_id, "state": "running",
+                "project_id": ao_project, "harness": chosen_harness,
+                "branch": branch, "base_branch": base_branch,
+                "account_id": acct, "ao_account": ao_acct}
+    finally:
+        os.close(lock_fd)
 
 
 def _spawn_evidence(ao_project, branch, harness, before_ids):
@@ -1072,7 +1067,7 @@ def _launch_eligibility(conn, att, account_id, attempt_id, now):
     raise Conflict(f"account {account_id} not eligible: {reason}")
 
 
-def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
+def _claim_reserved_inner(conn, attempt_id, account_id, now, *, ao_project=None, acquired):
     """Atomically move a reserved attempt to running, keeping the
     account and worker slots the reservation already holds and
     re-validating state, fence, grant and eligibility inside the SAME
@@ -1123,21 +1118,25 @@ def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
             (lock_project,)).fetchone()
         if held is not None and held["attempt_id"] != attempt_id:
             raise _SpawnLockHeld(lock_project, held["attempt_id"])
+        _require_proc_pid_view()
         owner_pid = os.getpid()
         owner_start = _proc_start(owner_pid)
         owner_pid_ns = _pid_ns_link("self")
         if owner_start is None or owner_pid_ns is None:
             raise Conflict("cannot establish spawn coordinator identity")
-        # boot_id is the kernel boot the lock is created under (D-98),
-        # recorded BEFORE the spawn runs — a later different boot_id is
-        # the only reboot evidence that can ever release the row.
+        try:
+            lock_fd, lock_path = _acquire_spawn_flock(conn, lock_project)
+        except OSError as e:
+            raise ScopePilotError(f"spawn flock unavailable: {e}") from e
+        acquired.append(lock_fd)
+        lock_stat = os.fstat(lock_fd)
         conn.execute(
-            "INSERT OR IGNORE INTO ao_spawn_lock"
+            "INSERT INTO ao_spawn_lock"
             " (project_id, attempt_id, claimed_at, owner_pid, owner_start,"
-            " owner_pid_ns, boot_id)"
-            " VALUES (?,?,?,?,?,?,?)",
+            " owner_pid_ns, flock_path, flock_dev, flock_ino)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
             (lock_project, attempt_id, str(now), owner_pid, owner_start,
-             owner_pid_ns, _kernel_boot_id()))
+             owner_pid_ns, lock_path, lock_stat.st_dev, lock_stat.st_ino))
         conn.execute(
             "UPDATE attempts SET account_id=?, external_handle=NULL,"
             " state='running', heartbeat_at=?, updated_at=?"
@@ -1154,6 +1153,20 @@ def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
                                          "via": "reserved-claim"}),
                      now=now)
 
+
+
+def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None, keep_flock=False):
+    acquired = []
+    try:
+        _claim_reserved_inner(conn, attempt_id, account_id, now,
+                              ao_project=ao_project, acquired=acquired)
+        if keep_flock:
+            return acquired[0]
+        os.close(acquired.pop())
+    except BaseException:
+        for fd in acquired:
+            os.close(fd)
+        raise
 
 def _restore_claim_marker(conn, att, target_id, now):
     """A failed claim left the attempt in its pre-claim state: clear the
@@ -1511,370 +1524,116 @@ def _pid_ns_link(pid):
         return None
 
 
-def _resolver_pid_ns():
-    """The resolver's own pid namespace — kept a separate seam from the
-    claim-side reads so a different or missing view is distinguishable
-    in tests (F6)."""
-    return _pid_ns_link("self")
+_LEGACY_OPERATOR_ACTION = "manual investigation required; no automatic release"
+
+# Only filesystems with local kernel flock semantics are allowed. Unknown types
+# fail closed. statfs runs on the opened directory, not a mountinfo snapshot.
+_FLOCK_FILESYSTEMS = {0xEF53, 0x58465342, 0x9123683E, 0x01021994}
 
 
-def _self_mountinfo():
-    """The resolver's ``/proc/self/mountinfo`` lines — read ONCE so a
-    mount appearing between two reads can never split the evidence a
-    view proof is computed from. None when the table is unreadable —
-    an unproven view."""
+def _check_flock_filesystem(path):
+    class StatFS(ctypes.Structure):
+        _fields_ = [("f_type", ctypes.c_long), ("rest", ctypes.c_byte * 248)]
+    buf = StatFS()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.statfs(os.fsencode(path), ctypes.byref(buf)) != 0:
+        raise ScopePilotError("cannot determine spawn lock filesystem type")
+    if buf.f_type not in _FLOCK_FILESYSTEMS:
+        raise ScopePilotError("spawn lock filesystem does not support reliable flock (NFS/FUSE or unknown)")
+
+
+def _acquire_spawn_flock(conn, project_id):
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not db_path:
+        raise ScopePilotError("spawn flock requires a persistent database")
+    directory = os.path.join(os.path.dirname(db_path), "locks")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    _check_flock_filesystem(directory)
+    if (not project_id or project_id in (".", "..") or
+            "/" in project_id or "\x00" in project_id):
+        raise ScopePilotError("AO project cannot be represented safely as a spawn lock filename")
+    name = project_id + ".spawn.lock"
+    path = os.path.join(directory, name)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
-        with open("/proc/self/mountinfo", encoding="ascii") as f:
-            return f.readlines()
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, path
+
+
+
+def _require_proc_pid_view():
+    # /proc/self names this process even on an ancestor-mounted procfs.
+    # Its inode must match the entry numbered by the caller's actual PID.
+    try:
+        own = os.stat("/proc/self")
+        numbered = os.stat(f"/proc/{os.getpid()}")
+        if (own.st_dev, own.st_ino) != (numbered.st_dev, numbered.st_ino):
+            raise Conflict("procfs PID numbering is unknown")
     except OSError:
-        return None
+        raise Conflict("procfs PID numbering is unknown")
 
 
-def _proc_mount_options(lines):
-    """Super options of the procfs mounted at exactly ``/proc`` — the
-    mountpoint every procfs read in this module goes through. The last
-    matching mountinfo entry wins (overmounts). The mount root must be
-    the filesystem root (``/``): a procfs subtree bind-mounted over
-    ``/proc`` (a single task dir, ``/proc/sys``, ...) is a restricted
-    view, not the real mount. None when the /proc mount cannot be
-    identified as a root procfs at all — an unproven view."""
-    if lines is None:
-        return None
-    opts = None
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 6 or fields[4] != "/proc":
-            continue
-        # the newest mountpoint over /proc must itself qualify — a
-        # later non-procfs overmount or subtree bind makes the whole
-        # view unproven rather than inheriting the covered mount's
-        # options
-        opts = None
-        if fields[3] != "/":
-            continue
-        try:
-            sep = fields.index("-")
-        except ValueError:
-            continue
-        if sep + 3 >= len(fields) or fields[sep + 1] != "proc":
-            continue
-        opts = fields[sep + 3].split(",")
-    return opts
-
-
-# kernel seq_escape() writes ' ', '\\t', '\\n' and '\\\\' as octal
-_MOUNTINFO_ESCAPES = re.compile(r"\\([0-7]{3})")
-
-
-def _proc_view_obstructed(lines):
-    """True when the ``/proc`` view cannot be trusted to expose every
-    task dir of its pid namespace — a missing ``/proc/<pid>`` must be
-    authoritative death evidence, so anything that can conceal or
-    forge a task dir fails closed (F6):
-
-    - a mount whose mountpoint is ``/proc/<pid>`` or below it — a
-      descendant overlay shadows that task's entries (stat, ns links)
-      while the whole-procfs root mount, the NSpid proof and the
-      namespace inode check all still pass;
-    - a SECOND mount over ``/`` — a covered mount still appears in
-      the table while lookups traverse the covering tree;
-    - a ``/proc`` or descendant mountpoint carrying kernel octal
-      escapes — its path cannot be compared safely;
-    - an unreadable table or a malformed row — an unproven view.
-
-    Mounts under ``/proc`` that cannot alias a task dir — non-numeric,
-    unescaped paths like ``/proc/sys/fs/binfmt_misc`` — do not
-    obstruct: no lookup for ``/proc/<pid>`` traverses them."""
-    if lines is None:
-        return True
-    root_mounts = 0
-    for line in lines:
-        fields = line.split()
-        try:
-            sep = fields.index("-")
-        except ValueError:
-            return True
-        if sep < 6 or sep + 3 >= len(fields):
-            return True
-        root, raw_mp = fields[3], fields[4]
-        mp = _MOUNTINFO_ESCAPES.sub(
-            lambda m: chr(int(m.group(1), 8)), raw_mp)
-        if mp == "/proc" or mp.startswith("/proc/"):
-            if "\\" in raw_mp or "\\" in root:
-                return True
-            if mp != "/proc" and mp[6:].split("/", 1)[0].isdigit():
-                return True
-        elif mp == "/":
-            root_mounts += 1
-    return root_mounts != 1
-
-
-def _self_nspid():
-    """The ``NSpid`` list of ``/proc/self/status``, read THROUGH the
-    ``/proc`` mount being trusted: this task's pid in each pid
-    namespace from that mount's namespace down to the task's own —
-    exactly one entry only when the mount serves the task's own
-    namespace. An ancestor procfs lists one number per ancestor level
-    (multiple entries) even when this task coincidentally keeps the
-    same numeric pid there; a mount this task is not a member of
-    cannot serve the read at all. None when the mount cannot return a
-    readable, parseable status for this task."""
+def _identity_alive(pid, start, namespace):
+    # kill(0) uses the caller's PID namespace, independently of procfs.
+    # A reused PID is conservatively considered live; procfs alone cannot
+    # prove its numbering corresponds to that namespace.
     try:
-        with open("/proc/self/status", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("NSpid:"):
-                    return [int(v) for v in line.split()[1:]]
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _procfs_view_covers(recorded_ns):
-    """D-98/F6: prove the resolver's ``/proc`` mount is a whole-procfs
-    view of the pid namespace the lock recorded — only then is a
-    missing ``/proc/<pid>`` authoritative death evidence. Coverage
-    needs ALL of:
-
-    - ``/proc/self/status`` ``NSpid`` has exactly ONE entry and it
-      equals ``os.getpid()`` — the mount's namespace is this task's
-      own (an ancestor or foreign procfs gives multiple, foreign or
-      no numbers, including under a coincident numeric pid);
-    - ``/proc/self/ns/pid``'s inode equals the lock writer's recorded
-      inode — this task's own namespace IS the recorded one;
-    - the mount at ``/proc`` is a whole-procfs root mount without a
-      restrictive hidepid — a subtree bind or restricted mount can
-      hide a live pid;
-    - NOTHING obstructs the task dirs: no descendant overlay at
-      ``/proc/<pid>`` or below it (a bind over a task dir conceals a
-      LIVE task's stat/ns files while every check above still
-      passes), no overmount of ``/`` (covered mounts stay listed
-      while lookups traverse the covering tree), no escaped or
-      malformed mountinfo paths — an uncertain view is never
-      evidence.
-
-    A different pid namespace, a foreign/ancestor procfs (coincident
-    numeric pids included), a subtree bind, a restricted mount, a
-    task-dir or ancestor overlay, an unreadable/malformed mountinfo,
-    an unidentifiable view and a missing recorded namespace are all
-    unproven → not covered."""
-    if not recorded_ns:
+        pid, expected = int(pid), int(start)
+        if pid <= 0 or expected < 0 or not namespace:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise Conflict("spawn process identity is unknown")
+    if _pid_ns_link("self") != namespace:
+        raise Conflict("spawn process identity namespace is unknown")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    nspid = _self_nspid()
-    if nspid is None or len(nspid) != 1 or nspid[0] != os.getpid():
-        return False
-    if _resolver_pid_ns() != recorded_ns:
-        return False
-    lines = _self_mountinfo()
-    opts = _proc_mount_options(lines)
-    if opts is None or _proc_view_obstructed(lines):
-        return False
-    for opt in opts:
-        if opt.startswith("hidepid") and opt != "hidepid=0":
-            return False
+    except OSError:
+        raise Conflict("spawn process identity is unknown")
     return True
 
 
-# The only operator remedy for a retained unknown-identity lock (D-89).
-_LEGACY_OPERATOR_ACTION = (
-    "reboot the host, or wait for the session to finish")
-
-
-def _reboot_since_lock(lock):
-    """D-98: the ONLY reboot evidence is a ScopePilot-recorded kernel
-    boot identity compared with the CURRENT
-    ``/proc/sys/kernel/random/boot_id`` — ``boot_id`` (recorded at lock
-    creation, before spawn) takes precedence over ``observed_boot_id``
-    (recorded the first time ScopePilot observed a lock without one).
-    A different current id proves the recorded boot ended and every
-    process from it is dead; an EQUAL id means no reboot since the
-    record. An unreadable current id or no recorded id at all fails
-    closed — no wall clock and no /proc/stat btime is ever consulted."""
-    recorded = (dict(lock).get("boot_id")
-                or dict(lock).get("observed_boot_id"))
-    current = _kernel_boot_id()
-    return bool(recorded and current and recorded != current)
-
-
-def _process_alive(pid, start, pid_ns=None):
-    """True ONLY when the recorded process is PROVEN alive: inside a
-    procfs view proven to cover its recorded pid namespace, ``pid``
-    resolves to a task whose own namespace inode is the recorded one
-    and whose start ticks still match — the full recorded
-    pid/start/namespace identity is still running. A reused or
-    foreign task, an absent or unreadable entry, an unproven view and
-    a malformed identity all return False — this function never
-    proves death (that is _process_gone's job)."""
-    try:
-        pid = int(pid)
-        expected = int(start)
-        if pid <= 0 or expected < 0:
-            return False
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if not _procfs_view_covers(pid_ns):
-        return False
-    # the task's OWN namespace inode must equal the recorded one —
-    # a foreign task coincidentally sharing pid+start is not the
-    # recorded process (and cannot prove it alive either)
-    if _pid_ns_link(pid) != pid_ns:
-        return False
-    actual = _proc_start(pid)
-    return actual is not None and int(actual) == expected
-
-
-def _process_gone(pid, start, pid_ns=None):
-    try:
-        pid = int(pid)
-        expected = int(start)
-        if pid <= 0 or expected < 0:
-            return False
-    except (TypeError, ValueError, OverflowError):
-        return False
-    # Absence is death evidence ONLY inside a procfs view proven to
-    # cover the pid namespace the identity was recorded in (F6): a
-    # different or restricted view can hide a live process.
-    if not _procfs_view_covers(pid_ns):
-        return False
-    try:
-        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
-            stat = f.read()
-        actual = int(stat[stat.rindex(")") + 2:].split()[19])
-    except FileNotFoundError:
-        return True  # absent inside a covering view — provably dead
-    except (OSError, ValueError, IndexError):
-        return False
-    if actual != expected:
-        return True   # pid reused — the recorded process exited
-    # same pid+start ticks: the recorded identity is still running
-    # UNLESS the task's own namespace differs — then a foreign task
-    # shares the numbers and the recorded process is dead. An
-    # unreadable namespace link leaves it unproven.
-    ns = _pid_ns_link(pid)
-    return ns is not None and ns != pid_ns
-
-
-def _observe_lock_boot(conn, lock):
-    """D-98: a lock carrying no ScopePilot-recorded boot identity gets
-    the CURRENT kernel ``boot_id`` written as ``observed_boot_id`` the
-    first time ScopePilot observes it — it may release only after a
-    LATER boot change. An unreadable current boot_id records nothing
-    and the lock stays held. Returns the row as now recorded (the row
-    may be gone if it resolved concurrently)."""
-    if lock is None or lock["boot_id"] or lock["observed_boot_id"]:
-        return lock
-    boot = _kernel_boot_id()
-    if not boot:
-        return lock
-    conn.execute(
-        "UPDATE ao_spawn_lock SET observed_boot_id=? WHERE attempt_id=?"
-        " AND boot_id IS NULL AND observed_boot_id IS NULL",
-        (boot, lock["attempt_id"]))
-    return conn.execute(
-        "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
-        (lock["attempt_id"],)).fetchone()
-
-
 def _check_resolve_lock(lock, attempt_id, now):
-    """D-71/D-89/D-97/D-98 evidence gate for ``ao resolve``: refuse
-    unless it is proven that no ``ao spawn`` for this lock can still
-    be running. Lock AGE alone is never evidence.
-
-    - KNOWN-LIVE identity comes FIRST (D-97/F7): a recorded
-      coordinator or spawn child whose pid+start+namespace identity
-      is proven alive inside a covering procfs view retains the lock
-      before any reboot inference is consulted — reboot evidence can
-      never override a process demonstrably running.
-    - a host reboot established by a changed ScopePilot-recorded boot
-      identity (D-98: ``boot_id`` at creation or ``observed_boot_id``
-      at first sight, vs a readable different current kernel boot_id —
-      never a wall clock, btime, or the caller-supplied claimed_at)
-      proves every recorded process dead.
-    - owner identity recorded: the coordinator process must be
-      confirmed gone via /proc pid+start-time inside a procfs view
-      proven to cover the recorded pid namespace; a recorded spawn
-      child must be confirmed gone the same way (pid reuse is
-      detected — a different start time proves the recorded process
-      exited).
-    - owner recorded, spawn identity NULL (the claim->register_child
-      crash window): a confirmed-dead owner PROVES no ``ao`` process
-      exists. The gated child only execs after the owner writes the
-      gate byte, and that write happens only after the lock row
-      records the child identity — a NULL spawn_pid means the byte
-      was never written, so the child exited on pipe EOF without
-      exec'ing.
-    - owner identity NULL (a lock migrated from before process
-      tracking): neither a gate nor a process identity is established;
-      resolution needs the reboot evidence above — never an operator
-      assertion, a timestamp, or a missing process. Such a lock stays
-      held as ``legacy_unknown`` until a ScopePilot-recorded boot
-      identity differs from the current one."""
     if lock is None:
         return
-    owner_alive = (lock["owner_pid"] is not None
-                   and _process_alive(lock["owner_pid"],
-                                      lock["owner_start"],
-                                      lock["owner_pid_ns"]))
-    spawn_alive = (lock["spawn_pid"] is not None
-                   and _process_alive(lock["spawn_pid"],
-                                      lock["spawn_start"],
-                                      lock["spawn_pid_ns"]))
-    if owner_alive or spawn_alive:
-        raise Conflict(
-            f"attempt {attempt_id}: the recorded "
-            f"{'coordinator' if owner_alive else 'spawn child'} "
-            "process is still alive — the spawn may still be in "
-            "flight; confirm it has exited before resolving")
-    if _reboot_since_lock(lock):
-        # The recorded boot ended — no process from it can still run.
-        return
-    if lock["owner_pid"] is not None:
-        owner_gone = _process_gone(lock["owner_pid"], lock["owner_start"],
-                                   lock["owner_pid_ns"])
-    else:
-        owner_gone = False
-    if lock["spawn_pid"] is not None:
-        spawn_gone = _process_gone(lock["spawn_pid"], lock["spawn_start"],
-                                   lock["spawn_pid_ns"])
-    else:
-        # NULL spawn_pid means register_child never committed, so the
-        # gate byte was never written — the gated child died with the
-        # owner. For a migrated lock there is no evidence of a gate.
-        spawn_gone = owner_gone
-    if not (owner_gone and spawn_gone):
-        if lock["owner_pid"] is None:
-            raise Conflict(
-                f"attempt {attempt_id}: spawn lock carries no process "
-                "identity (claimed before process tracking landed) and "
-                "no host reboot after its creation is established — "
-                "legacy_unknown; operator action: "
-                f"{_LEGACY_OPERATOR_ACTION}")
-        raise Conflict(
-            f"attempt {attempt_id}: spawn may still be in flight or "
-            "process identity is unproven from this procfs view; "
-            "confirm both processes have exited")
+    path = lock["flock_path"]
+    if not path:
+        raise Conflict(f"attempt {attempt_id}: legacy_unknown spawn lock identity; no flock file")
+    try:
+        _check_flock_filesystem(os.path.dirname(path))
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (lock["flock_dev"], lock["flock_ino"]):
+                raise Conflict("spawn flock file identity is unknown")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _identity_alive(lock["owner_pid"], lock["owner_start"], lock["owner_pid_ns"]):
+                raise Conflict(f"attempt {attempt_id}: coordinator in flight")
+            if lock["spawn_pid"] is not None:
+                if _identity_alive(lock["spawn_pid"], lock["spawn_start"], lock["spawn_pid_ns"]):
+                    raise Conflict(f"attempt {attempt_id}: spawn child in flight")
+            elif lock["spawn_start"] is not None or lock["spawn_pid_ns"] is not None:
+                raise Conflict("spawn process identity is unknown")
+        finally:
+            os.close(fd)
+    except (OSError, ScopePilotError) as e:
+        if isinstance(e, Conflict):
+            raise
+        raise Conflict(f"attempt {attempt_id}: spawn flock unavailable or in flight: {e}") from e
 
 
 def _legacy_locks(conn, project_id):
-    """D-89/D-98: unknown-identity spawn locks retained because no
-    reboot since their record is established — surfaced in ``ao
-    status`` so the operator sees the only recovery action. Reading
-    them IS the first observation D-98 defines, so each row without a
-    recorded boot identity gets observed_boot_id stamped here."""
-    out = []
-    for lock in conn.execute(
-            "SELECT l.* FROM ao_spawn_lock l JOIN attempts a"
-            " ON a.attempt_id=l.attempt_id WHERE a.project_id=?",
-            (project_id,)):
-        lock = _observe_lock_boot(conn, lock)
-        if (lock is None or lock["owner_pid"] is not None
-                or _reboot_since_lock(lock)):
-            continue
-        out.append({"attempt_id": lock["attempt_id"],
-                    "project_id": lock["project_id"],
-                    "claimed_at": lock["claimed_at"],
-                    "status": "legacy_unknown",
-                    "operator_action": _LEGACY_OPERATOR_ACTION})
-    return out
+    return [{"attempt_id": lock["attempt_id"], "project_id": lock["project_id"],
+             "claimed_at": lock["claimed_at"], "status": "legacy_unknown",
+             "operator_action": _LEGACY_OPERATOR_ACTION}
+            for lock in conn.execute(
+                "SELECT l.* FROM ao_spawn_lock l JOIN attempts a"
+                " ON a.attempt_id=l.attempt_id WHERE a.project_id=?"
+                " AND l.flock_path IS NULL", (project_id,))]
 
 
 def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
@@ -1929,7 +1688,6 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
             "spawn lock — `ao resolve` applies only to a quarantined "
             "AO attempt or one holding the per-AO-project spawn lock")
     _mark_stale_spawn_locks(conn, att["project_id"], now)
-    lock = _observe_lock_boot(conn, lock)
     _check_resolve_lock(lock, attempt_id, now)
     snap = _spawn_snapshot(conn, attempt_id)
     ao_project = ((snap or {}).get("ao_project")

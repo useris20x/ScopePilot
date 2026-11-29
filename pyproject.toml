@@ -18,9 +18,6 @@ scopepilot = "scopepilot.cli:main"
 [tool.setuptools.packages.find]
 include = ["scopepilot*"]
 
-[tool.setuptools.package-data]
-scopepilot = ["templates/ao/*.md"]
-
 [tool.pytest.ini_options]
 markers = [
     "smoke: readiness and permissions checks",

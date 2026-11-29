@@ -334,58 +334,26 @@ ALTER TABLE ao_spawn_lock ADD COLUMN spawn_start TEXT;
 ALTER TABLE ao_spawn_lock ADD COLUMN spawn_stale INTEGER NOT NULL DEFAULT 0;
 """
 
+# Historical migrations retain their columns so existing databases upgrade safely.
+# These old boot and timestamp fields are no longer used for recovery.
 SCHEMA_V8 = """
--- D-89/D-71: durable evidence for spawn-lock resolution. *_pid_ns is
--- the pid namespace each recorded process identity was observed in
--- (readlink /proc/<pid>/ns/pid): an absent /proc/<pid> proves death
--- only when the resolver's procfs view provably covers that
--- namespace. boot_id is the kernel boot identity ScopePilot recorded
--- against the lock (at claim, or the boot it first observed a
--- pre-tracking row under): a different current boot_id is independent
--- proof every process from the recorded boot is dead.
 ALTER TABLE ao_spawn_lock ADD COLUMN owner_pid_ns TEXT;
 ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid_ns TEXT;
 ALTER TABLE ao_spawn_lock ADD COLUMN boot_id TEXT;
 """
 
-SCHEMA_V9 = """
--- D-97: the wall-clock creation time ScopePilot's own coordinator
--- wrote when it claimed the lock (str(time.time()) inside
--- _claim_reserved — never the caller-supplied `now` that claimed_at
--- records). It is the ONLY timestamp the reboot inference may
--- compare against the kernel btime: a caller-supplied claimed_at
--- can be backdated or skewed past the margin and never qualifies.
--- Rows predating this column keep NULL — their only recovery
--- evidence is a changed ScopePilot-recorded boot_id, otherwise they
--- stay held as legacy_unknown.
-ALTER TABLE ao_spawn_lock ADD COLUMN created_at TEXT;
-"""
+SCHEMA_V9 = "ALTER TABLE ao_spawn_lock ADD COLUMN created_at TEXT;"
+SCHEMA_V10 = "ALTER TABLE ao_spawn_lock ADD COLUMN observed_boot_id TEXT;"
 
-SCHEMA_V10 = """
--- D-98: observed_boot_id is the kernel boot identity ScopePilot wrote
--- the FIRST time it observed a lock row carrying no boot_id (migrated
--- or legacy rows, and rows claimed while procfs was unreadable).
--- Unlike boot_id — recorded at lock creation, before spawn — it only
--- bounds the observation: the lock becomes releasable solely after a
--- LATER boot_id change. An unreadable current boot_id records nothing
--- and the lock stays held. No wall-clock or /proc/stat btime reboot
--- inference remains (created_at stays for migrated rows, unread).
-ALTER TABLE ao_spawn_lock ADD COLUMN observed_boot_id TEXT;
+SCHEMA_V11 = """
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_path TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_dev INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_ino INTEGER;
 """
 
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
               5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
-              9: SCHEMA_V9, 10: SCHEMA_V10}
-
-
-def _kernel_boot_id():
-    """The host kernel boot identity (/proc/sys/kernel/random/boot_id) —
-    None when procfs cannot provide it."""
-    try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+              9: SCHEMA_V9, 10: SCHEMA_V10, 11: SCHEMA_V11}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
@@ -426,20 +394,6 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
                 (version, now),
             )
             ran.append(version)
-        # D-98: rows predating boot tracking (or claimed while procfs
-        # was unreadable) get the boot ScopePilot first observed them
-        # under recorded as observed_boot_id — only a LATER changed id
-        # is reboot evidence for their recovery. boot_id stays the
-        # creation-time record and is never back-filled here.
-        boot = _kernel_boot_id()
-        if boot:
-            try:
-                conn.execute(
-                    "UPDATE ao_spawn_lock SET observed_boot_id=?"
-                    " WHERE boot_id IS NULL AND observed_boot_id IS NULL",
-                    (boot,))
-            except sqlite3.OperationalError:
-                pass  # table/column absent on older schemas
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
