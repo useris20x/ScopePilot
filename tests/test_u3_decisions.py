@@ -19,8 +19,7 @@ def _running_attempt(env):
 
 
 def test_u3_decision_pause_releases_slot_and_resumes(env):
-    """I5/U3: an owner decision stops execution; the account slot frees;
-    only the affected task resumes after the answer."""
+    """Hold the slot until termination is proven; resume on the answer."""
     make_account(env, "acc-a", grants=[GRANT], capacity=1)
     make_task(env, "t1", selector=exact("acc-a"))
     make_task(env, "t2", selector=exact("acc-a"))
@@ -29,9 +28,16 @@ def test_u3_decision_pause_releases_slot_and_resumes(env):
     qid = decisions.ask(env.conn, project_id="p1", decision_class="design_flaw",
                         owner="boss", affected_tasks=["t1"],
                         now=env.clock.now())
+    assert attempt_row(env, att)["state"] == "quarantined"
+    assert task_row(env, "t1")["status"] == "waiting"
+    assert free_account_slots(env, "acc-a") == 0
+
+    reconciled = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                     now=env.clock.now(), project_id="p1")
+    assert att in reconciled["released"]
     assert attempt_row(env, att)["state"] == "stopped"
     assert task_row(env, "t1")["status"] == "waiting"
-    assert free_account_slots(env, "acc-a") == 1    # released while pending
+    assert free_account_slots(env, "acc-a") == 1
 
     # t2 (independent) can now take the same account — anti-stall
     out = scheduler.dispatch_pass(env.conn, "p1", {"fake": env.runner},
