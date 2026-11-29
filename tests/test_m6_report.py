@@ -4,8 +4,10 @@ import sqlite3
 
 import pytest
 
+from helpers import make_project
 from scopepilot import cli
 from scopepilot.db import connect, migrate, tx
+from scopepilot.policy import load_policy
 
 
 def test_owner_commands_and_project_spend_limit(tmp_path, capsys):
@@ -126,7 +128,12 @@ def test_tick_scopes_retry_and_reports_to_one_project(tmp_path):
         " WHERE notification_id LIKE 'owner_question%'"))
     assert statuses == {'owner_question:qp': 'delivered',
                         'owner_question:qo': 'pending'}
-    assert len(reports.list_reports(conn, project_id='p')) == 1
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 1
+    # reports.tick is also an export entry point: the row it just
+    # emitted lands its derived markdown in the same tick.
+    assert listed[0]['exported_at'] is not None
+    assert open(listed[0]['path']).read() == listed[0]['text']
     assert reports.list_reports(conn, project_id='other') == []
     reports.tick(conn, 'other', now=3)
     assert conn.execute("SELECT status FROM notifications WHERE notification_id='owner_question:qo'").fetchone()[0] == 'delivered'
@@ -448,3 +455,169 @@ def test_owner_report_events_migrate_into_report_rows(tmp_path, monkeypatch):
     path = reports.list_reports(conn, project_id='p')[0]['path']
     assert os.path.basename(path) == 'M1-r1-%d.md' % row['report_id']
     assert open(path).read() == '# old report\n'
+
+
+def _pending_report(tmp_path):
+    """A committed report row whose derived file was never written:
+    the exact state export_pending exists to recover."""
+    from scopepilot import reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,outcome,created_at) VALUES('p','o','g','outcome','1')")
+    reports.accepted(conn, 'p', 'M1-r1', now=2)
+    row = reports.list_reports(conn, project_id='p')[0]
+    assert row['exported_at'] is None
+    assert not os.path.exists(row['path'])
+    conn.close()
+    return row
+
+
+def test_owner_reports_cli_exports_pending_reports(tmp_path, capsys):
+    """F1/D-74: `owner reports` is a mandated export entry point — it
+    runs export_pending before listing, so a committed-but-unexported
+    row lands its markdown through the real CLI, and a repeat call is
+    idempotent. Removing the hook at cli.py's reports branch leaves the
+    file unwritten."""
+    from scopepilot import reports
+    row = _pending_report(tmp_path)
+    capsys.readouterr()
+    assert cli.main(['--data-dir', str(tmp_path), 'owner', 'reports']) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert len(listed) == 1
+    assert listed[0]['exported_at'] is not None
+    assert open(row['path']).read() == row['text']
+    # Repeated invocation: nothing pending, the one file is unchanged.
+    assert cli.main(['--data-dir', str(tmp_path), 'owner', 'reports']) == 0
+    json.loads(capsys.readouterr().out)
+    names = [p.name for p in (tmp_path / 'reports').iterdir()]
+    assert names == [os.path.basename(row['path'])]
+    conn = connect(str(tmp_path))
+    assert reports.list_reports(conn, project_id='p')[0]['exported_at'] == listed[0]['exported_at']
+
+
+def test_decision_tick_cli_exports_pending_reports(tmp_path, capsys):
+    """F1/D-74: `decision tick` is a mandated export entry point — the
+    same pending row lands its file through the real CLI tick, and the
+    tick stays idempotent on a second run."""
+    row = _pending_report(tmp_path)
+    capsys.readouterr()
+    assert cli.main(['--data-dir', str(tmp_path), 'decision', 'tick']) == 0
+    assert json.loads(capsys.readouterr().out)['defaulted'] == []
+    assert open(row['path']).read() == row['text']
+    assert cli.main(['--data-dir', str(tmp_path), 'decision', 'tick']) == 0
+    capsys.readouterr()
+    names = [p.name for p in (tmp_path / 'reports').iterdir()]
+    assert names == [os.path.basename(row['path'])]
+
+
+def test_real_autopilot_tick_exports_pending_report(env):
+    """F1/D-74: the real autopilot tick is an export entry point — a
+    row committed without its file is picked up by the tick's
+    transitions pass and lands identically, and the next tick is a
+    no-op."""
+    from scopepilot import autopilot, reports
+    make_project(env, 'p1')
+    reports.accepted(env.conn, 'p1', 'M1', now=1)
+    row = reports.list_reports(env.conn, project_id='p1')[0]
+    assert row['exported_at'] is None
+    assert not os.path.exists(row['path'])
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner},
+                   now=env.clock.now(), policy=load_policy())
+    listed = reports.list_reports(env.conn, project_id='p1')
+    assert len(listed) == 1 and listed[0]['exported_at'] is not None
+    assert open(row['path']).read() == row['text']
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner},
+                   now=env.clock.now(), policy=load_policy())
+    names = [p.name for p in
+             (env.tmp_path / 'data' / 'reports').iterdir()]
+    assert names == [os.path.basename(row['path'])]
+
+
+def test_real_tick_all_exports_pending_report(env):
+    """F1/D-74: tick_all's per-project transitions pass is likewise an
+    export entry point — the same pending row lands through the shared
+    multi-project tick."""
+    from scopepilot import autopilot, reports
+    make_project(env, 'p1')
+    reports.accepted(env.conn, 'p1', 'M1', now=1)
+    row = reports.list_reports(env.conn, project_id='p1')[0]
+    assert not os.path.exists(row['path'])
+    autopilot.tick_all(env.conn, {'fake': env.runner},
+                       now=env.clock.now(), policy=load_policy())
+    assert open(row['path']).read() == row['text']
+    assert reports.list_reports(
+        env.conn, project_id='p1')[0]['exported_at'] is not None
+
+
+def test_autopilot_tick_crash_after_write_recovers_identical(env, monkeypatch):
+    """F1/D-74 end-to-end: the real tick's transitions pass creates the
+    transition report and lands its file, then the process dies before
+    exported_at commits. The next real tick re-exports the same name
+    with identical bytes and marks it — one file, no stray temp, no
+    duplicate report."""
+    from scopepilot import autopilot, reports
+    make_project(env, 'p1')
+    env.conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',1,'p1','G1','M1','o','worker','fake','{}','waiting','1')")
+    real_replace = os.replace
+
+    def crash_after_rename(src, dst):
+        real_replace(src, dst)
+        raise RuntimeError('crash between write and mark')
+
+    monkeypatch.setattr(os, 'replace', crash_after_rename)
+    with pytest.raises(RuntimeError):
+        autopilot.tick(env.conn, 'p1', {'fake': env.runner},
+                       now=env.clock.now(), policy=load_policy())
+    monkeypatch.undo()
+    # The report committed inside the tick; the file landed; the mark
+    # did not.
+    row = reports.list_reports(env.conn, project_id='p1')[0]
+    assert row['key'] == 'transition:M1:0'
+    assert open(row['path']).read() == row['text']
+    assert env.conn.execute(
+        'SELECT exported_at FROM reports').fetchone()[0] is None
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner},
+                   now=env.clock.now(), policy=load_policy())
+    listed = reports.list_reports(env.conn, project_id='p1')
+    assert len(listed) == 1 and listed[0]['exported_at'] is not None
+    assert open(row['path']).read() == row['text']
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner},
+                   now=env.clock.now(), policy=load_policy())
+    names = [p.name for p in
+             (env.tmp_path / 'data' / 'reports').iterdir()]
+    assert names == [os.path.basename(row['path'])]
+
+
+def test_caller_owned_rollback_leaves_no_new_file_and_prior_intact(tmp_path):
+    """F1/D-74 caller-owned boundary: when the emission runs inside a
+    caller's transaction (the in_transaction branch, as a batched
+    caller uses it), the report row's fate is the caller's — a rollback
+    discards row, notification and digest together and no derived file
+    can exist for an uncommitted row. The earlier exported file is
+    untouched and recovery emits a fresh report beside it."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    reports.transitions(conn, 'p', now=2)
+    first = reports.list_reports(conn, project_id='p')[0]
+    committed = open(first['path']).read()
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t2',1,'p','g','M1-r1','o','worker','fake','{}','waiting','1')")
+    with pytest.raises(RuntimeError):
+        with tx(conn):
+            reports.transitions(conn, 'p', now=3)
+            raise RuntimeError('caller rollback')
+    assert conn.execute('SELECT count(*) FROM reports').fetchone()[0] == 1
+    assert [r['key'] for r in reports.list_reports(conn, project_id='p')] == [first['key']]
+    assert conn.execute('SELECT count(*) FROM notifications').fetchone()[0] == 1
+    names = [p.name for p in (tmp_path / 'reports').iterdir()]
+    assert names == [os.path.basename(first['path'])]
+    assert open(first['path']).read() == committed
+    reports.transitions(conn, 'p', now=4)
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 2
+    assert 't2' in listed[1]['text']
+    assert listed[1]['path'] != first['path']
+    assert open(listed[1]['path']).read() == listed[1]['text']
+    assert open(first['path']).read() == committed
+    names = sorted(p.name for p in (tmp_path / 'reports').iterdir())
+    assert names == sorted([os.path.basename(first['path']),
+                            os.path.basename(listed[1]['path'])])
