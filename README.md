@@ -228,9 +228,21 @@ expired account fails `accounts.eligibility`, so
 `accounts.next_pool_member` fails the dispatch over to the next pool
 member; once a cooldown lapses the account is eligible again.
 
-**Scope (M4).** `policy.py` and `quota.py` are delivered and
-integration-tested but not yet wired into `scheduler.py`/`cli.py` — no
-coordinator code calls them yet.
+**Scope (M4).** Dispatch enforces the policy's routing, cap and spend
+rules; the quota probe API is implemented and integration-tested.
+
+## Multi-project operation
+
+Each `[projects.<id>]` policy entry can set a scheduling `priority`,
+`spend_limit_usd`, and per-role concurrency limits under
+`[projects.<id>.caps]` (for example, `workers = 2`). The autopilot uses
+each project's canonical repository at
+`<data_dir>/repos/<project-id>.git`; a single-project deployment retains
+the legacy `canon.git` fallback next to the data directory (for example,
+`<data_dir>/../canon.git`). Each `tick_all` runs one
+weighted-fair-share dispatch round across active projects, so projects
+share account and worker capacity according to priority without one
+project draining the pool.
 
 ## Autopilot daemon (`scopepilot.autopilot`) and change-only alerts
 
