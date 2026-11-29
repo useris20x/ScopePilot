@@ -1,25 +1,73 @@
-"""Owner-facing milestone reports."""
-import fcntl
+"""Owner-facing milestone reports.
+
+D-74: the reports table is the source of truth. Creating a report
+inserts one row holding the full text inside the writer's transaction
+and never touches the filesystem, so a rollback leaves no file.
+export_pending() is the derived export: for each row whose exported_at
+is still NULL it writes reports/<milestone>-<rev>-<report_id>.md through
+a uniquely created tmp file plus os.replace, then marks exported_at. It
+refuses inside an open transaction and is invoked on every tick and
+from `owner reports`. A crash between the write and the mark only
+re-exports identical bytes, and file names are bound to the report row
+id, so they are never reused. Concurrent exporters never share a temp
+path, so a rival's rename or truncation cannot corrupt the write.
+"""
 import hashlib
 import json
 import os
+import tempfile
+import time
 from urllib.parse import quote
 
 from . import notify
 from .db import record_event, tx
 
 
+def _data_dir(conn):
+    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
+    return os.path.dirname(db_path) if db_path else '.'
+
+
+def _safe(value):
+    encoded = quote(value, safe='')
+    return encoded if encoded not in ('', '.', '..') else '%' + value.encode().hex()
+
+
+def _file_name(milestone_revision, report_id):
+    return _safe(milestone_revision) + '-' + str(report_id) + '.md'
+
+
+def _path(conn, milestone_revision, report_id):
+    return os.path.join(_data_dir(conn), 'reports',
+                        _file_name(milestone_revision, report_id))
+
+
 def list_reports(conn, *, project_id=None, since=None):
-    sql = "SELECT project_id,payload,created_at FROM events WHERE kind='owner.report'"
+    sql = ("SELECT report_id, project_id, milestone_revision, report_key,"
+           " notification_id, text, decision_ids, created_at, exported_at"
+           " FROM reports")
+    clauses = []
     args = []
     if project_id is not None:
-        sql += ' AND project_id=?'
+        clauses.append('project_id=?')
         args.append(project_id)
     if since is not None:
-        sql += ' AND CAST(created_at AS REAL)>=?'
+        clauses.append('CAST(created_at AS REAL)>=?')
         args.append(since)
-    return [dict(json.loads(row['payload']), project_id=row['project_id'], created_at=row['created_at'])
-            for row in conn.execute(sql + ' ORDER BY event_id', args)]
+    if clauses:
+        sql += ' WHERE ' + ' AND '.join(clauses)
+    return [
+        {'report_id': row['report_id'],
+         'notification_id': row['notification_id'],
+         'project_id': row['project_id'],
+         'milestone_revision': row['milestone_revision'],
+         'key': row['report_key'],
+         'text': row['text'],
+         'path': _path(conn, row['milestone_revision'], row['report_id']),
+         'decision_ids': json.loads(row['decision_ids']),
+         'created_at': row['created_at'],
+         'exported_at': row['exported_at']}
+        for row in conn.execute(sql + ' ORDER BY report_id', args)]
 
 
 def accepted(conn, project_id, milestone_revision, *, now):
@@ -27,82 +75,60 @@ def accepted(conn, project_id, milestone_revision, *, now):
                  'accepted:' + milestone_revision, now=now)
 
 
-def _emit(conn, project_id, milestone_revision, key, *, now, state=None,
-          pending=None):
-    """Write one report as a single durable change (F8/A2/F10): the
-    queued notification, the owner.report event and — for a transition —
-    the owner.report_state event commit in one db.tx, while the report
-    file is staged as ``<path>.<rowid>.tmp`` inside that transaction and
-    renamed into place only after the commit. A crash either leaves no
-    record (the next pass regenerates the report under the same key) or
-    the complete record (the key dedupe then suppresses re-emission and
-    restores a file that never landed), so recovery can neither lose the
-    transition, wedge on a reused notification identity nor clobber a
-    previously committed file.
-    When called inside a caller's transaction the caller owns the
-    boundary; staged renames are handed back through ``pending`` when the
-    caller completes the commit, otherwise the file is staged in place.
-    After our own commit we deliver only the freshly queued identity,
-    never the whole queue (F6)."""
+def export_pending(conn, data_dir, *, now=None):
+    """Derived export: write <data_dir>/reports/<milestone>-<rev>-
+    <report_id>.md for each report row whose exported_at is NULL —
+    through a uniquely created tmp file plus os.replace — then mark
+    exported_at. Refused inside an open transaction, so a rollback can
+    never leave a file behind. Idempotent: a crash between the write
+    and the mark re-runs the same write to the same name on the next
+    pass, and a written file is never clobbered by a different report.
+    Each pass stages to its own mkstemp path: a concurrent exporter
+    that selected the same row neither truncates this pass's temp nor
+    renames it away, and the losing pass's os.replace simply rewrites
+    identical bytes before its mark update no-ops."""
     if conn.in_transaction:
-        payload, _ = _emit_locked(conn, project_id, milestone_revision,
-                                  key, now=now, state=state,
-                                  pending=pending)
-        return payload
-    staged = []
-    try:
-        with tx(conn):
-            payload, _ = _emit_locked(conn, project_id, milestone_revision,
-                                      key, now=now, state=state,
-                                      pending=staged)
-    except BaseException:
-        _discard_staged(staged)
-        raise
-    _commit_staged(conn, staged, now=now, project_id=project_id)
-    return payload
-
-
-def _emit_locked(conn, project_id, milestone_revision, key, *, now,
-                 state=None, pending=None):
-    payload, row_id = _write(conn, project_id, milestone_revision, key,
-                             now=now, state=state, pending=pending)
-    if payload is None:
-        # The key deduped to an earlier committed report: no report row,
-        # and therefore no digest update (F11).
-        return None, None
-    if state is not None:
-        record_event(conn, 'owner.report_state', 'coordinator',
-                     project_id=project_id,
-                     payload=json.dumps({'milestone_revision': milestone_revision,
-                                         'state': state}), now=now)
-    return payload, row_id
-
-
-def _commit_staged(conn, staged, *, now, project_id):
-    """Rename each staged report file now that its row has committed
-    (F10), then deliver only the freshly queued identities (F6)."""
-    row_ids = []
-    for entry in staged:
-        os.replace(entry['tmp'], entry['final'])
-        row_ids.append(entry['row_id'])
-    if row_ids:
-        notify.retry(conn, now=now, project_id=project_id,
-                     notification_ids=set(row_ids))
-
-
-def _discard_staged(staged):
-    for entry in staged:
+        raise RuntimeError('export_pending requires a committed transaction')
+    rows = conn.execute(
+        "SELECT report_id, milestone_revision, text FROM reports"
+        " WHERE exported_at IS NULL ORDER BY report_id").fetchall()
+    if not rows:
+        return []
+    directory = os.path.join(data_dir, 'reports')
+    os.makedirs(directory, exist_ok=True)
+    stamp = str(now if now is not None else time.time())
+    written = []
+    for row in rows:
+        final = os.path.join(
+            directory, _file_name(row['milestone_revision'], row['report_id']))
+        fd, tmp = tempfile.mkstemp(
+            dir=directory,
+            prefix=_file_name(row['milestone_revision'], row['report_id']) + '.',
+            suffix='.tmp')
         try:
-            os.unlink(entry['tmp'])
-        except OSError:
-            pass
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(row['text'])
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, final)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
+        with tx(conn):
+            conn.execute("UPDATE reports SET exported_at=?"
+                         " WHERE report_id=? AND exported_at IS NULL",
+                         (stamp, row['report_id']))
+        written.append(row['report_id'])
+    return written
 
 
 def tick(conn, project_id, *, now):
     """Project-scoped tick hook for the coordinator loop: retry this
     project's pending notification deliveries, then emit change-only
-    blocked/overdue transition reports. Scoped so one project's tick
-    never runs another project's notification command."""
+    blocked/overdue transition reports. transitions() also exports
+    pending report files, so one tick both creates the rows and lands
+    their derived markdown."""
     notify.retry(conn, now=now, project_id=project_id)
     transitions(conn, project_id, now=now)
 
@@ -113,27 +139,27 @@ def transitions(conn, project_id, *, now):
     runs inside one BEGIN IMMEDIATE transaction (F11): a concurrent
     scan blocks at BEGIN, then reads the committed digest and emits
     nothing, so simultaneous scans produce exactly one report and
-    never a digest without its report."""
+    never a digest without its report. After the commit only the
+    freshly queued notification identities are delivered (F6) and the
+    pending report files are exported (D-74)."""
     if conn.in_transaction:
-        _transitions_locked(conn, project_id, now=now, pending=None)
+        _transitions_locked(conn, project_id, now=now)
         return
-    staged = []
-    try:
-        with tx(conn):
-            _transitions_locked(conn, project_id, now=now, pending=staged)
-    except BaseException:
-        _discard_staged(staged)
-        raise
-    _commit_staged(conn, staged, now=now, project_id=project_id)
+    with tx(conn):
+        emitted = _transitions_locked(conn, project_id, now=now)
+    if emitted:
+        notify.retry(conn, now=now, project_id=project_id,
+                     notification_ids=set(emitted))
+    export_pending(conn, _data_dir(conn), now=now)
 
 
-def _transitions_locked(conn, project_id, *, now, pending):
-    for report in list_reports(conn, project_id=project_id):
-        _restore_file(conn, report)
+def _transitions_locked(conn, project_id, *, now):
+    emitted = []
     for row in conn.execute("SELECT DISTINCT milestone_revision FROM promotions WHERE project_id=? AND status='applied'", (project_id,)):
-        _emit(conn, project_id, row['milestone_revision'],
-              'accepted:' + row['milestone_revision'], now=now,
-              pending=pending)
+        _, nid = _emit_locked(conn, project_id, row['milestone_revision'],
+                              'accepted:' + row['milestone_revision'], now=now)
+        if nid is not None:
+            emitted.append(nid)
     tasks = conn.execute("SELECT task_id,milestone_revision,status FROM tasks WHERE project_id=? AND role='worker'", (project_id,)).fetchall()
     overdue = set()
     for row in conn.execute("SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open' AND deadline IS NOT NULL AND CAST(deadline AS REAL)<=?", (project_id, float(now))):
@@ -162,29 +188,62 @@ def _transitions_locked(conn, project_id, *, now, pending):
         previous = history[-1]['state'] if history else {'blocked': [], 'overdue': []}
         if state == previous:
             continue
-        _emit(conn, project_id, milestone_revision,
-              f'transition:{milestone_revision}:{len(history)}',
-              now=now, state=state, pending=pending)
+        _, nid = _emit_locked(conn, project_id, milestone_revision,
+                              f'transition:{milestone_revision}:{len(history)}',
+                              now=now, state=state)
+        if nid is not None:
+            emitted.append(nid)
+    return emitted
 
 
-def _write(conn, project_id, milestone_revision, key, *, now, state=None,
-           pending=None):
-    data_dir = os.path.dirname(conn.execute('PRAGMA database_list').fetchone()['file'])
-    lock_dir = os.path.join(data_dir, 'reports')
-    os.makedirs(lock_dir, exist_ok=True)
-    lock_name = '.reports.lock'
-    with open(os.path.join(lock_dir, lock_name), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return _write_locked(conn, project_id, milestone_revision, key,
-                             now=now, state=state, pending=pending)
+def _emit(conn, project_id, milestone_revision, key, *, now, state=None):
+    """Write one report as a single durable change (F8/A2): the report
+    row — which holds the full text — plus the queued notification and,
+    for a transition, the owner.report_state event commit in one db.tx.
+    No file is written here (D-74); export_pending derives the markdown
+    after commit. When called inside a caller's transaction the caller
+    owns the boundary. After our own commit we deliver only the freshly
+    queued identity, never the whole queue (F6)."""
+    if conn.in_transaction:
+        payload, _ = _emit_locked(conn, project_id, milestone_revision,
+                                  key, now=now, state=state)
+        return payload
+    with tx(conn):
+        payload, nid = _emit_locked(conn, project_id, milestone_revision,
+                                    key, now=now, state=state)
+    if nid is not None:
+        notify.retry(conn, now=now, project_id=project_id,
+                     notification_ids={nid})
+    return payload
 
 
-def _write_locked(conn, project_id, milestone_revision, key, *, now,
-                  state=None, pending=None):
+def _emit_locked(conn, project_id, milestone_revision, key, *, now,
+                 state=None):
+    payload, nid = _write(conn, project_id, milestone_revision, key,
+                          now=now, state=state)
+    if payload is None:
+        # The key deduped to an earlier committed report: no report row,
+        # and therefore no digest update (F11).
+        return None, None
+    if state is not None:
+        record_event(conn, 'owner.report_state', 'coordinator',
+                     project_id=project_id,
+                     payload=json.dumps({'milestone_revision': milestone_revision,
+                                         'state': state}), now=now)
+    return payload, nid
+
+
+def _write(conn, project_id, milestone_revision, key, *, now, state=None):
+    """Insert the report row holding the full text inside the caller's
+    transaction — the reports table is the source of truth (D-74). Key
+    dedupe reads committed rows under BEGIN IMMEDIATE: a concurrent
+    emitter blocks at BEGIN, then sees the row and emits nothing, and
+    the unique index on (project_id, report_key) is the belt. Returns
+    (payload, notification_id) or (None, None) when the key already has
+    a report."""
     previous = list_reports(conn, project_id=project_id)
     for r in previous:
         if r['key'] == key:
-            _restore_file(conn, r)
             return None, None
     project = conn.execute('SELECT outcome FROM projects WHERE project_id=?', (project_id,)).fetchone()
     if project is None:
@@ -211,66 +270,17 @@ def _write_locked(conn, project_id, milestone_revision, key, *, now,
             '\n\n## Open owner questions\n' + lines([f'{r["question_id"]}: {r["decision_class"]}' for r in questions]) + '\n')
     if state is not None:
         text += '\n## Blocked and overdue\n' + lines([f'{name}: {", ".join(ids) or "None"}' for name, ids in state.items()]) + '\n'
-    data_dir = os.path.dirname(conn.execute('PRAGMA database_list').fetchone()['file'])
-    def safe(value):
-        encoded = quote(value, safe='')
-        return encoded if encoded not in ('', '.', '..') else '%' + value.encode().hex()
-    directory = os.path.join(data_dir, 'reports')
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, safe(milestone_revision) + '.md')
-    own = [r for r in previous if r.get('milestone_revision') == milestone_revision]
-    if own:
-        path = own[-1]['path']
-    elif os.path.exists(path):
-        suffix = hashlib.sha256(project_id.encode()).hexdigest()
-        path = os.path.join(directory, safe(milestone_revision) + '-' + suffix + '.md')
     notification_id = 'report-' + hashlib.sha256((project_id + '\0' + key).encode()).hexdigest()
+    decision_ids = [r['question_id'] for r in decisions]
+    cur = conn.execute(
+        "INSERT INTO reports (project_id, milestone_revision, report_key,"
+        " notification_id, text, decision_ids, created_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (project_id, milestone_revision, key, notification_id, text,
+         json.dumps(decision_ids), str(now)))
     payload = {'notification_id': notification_id, 'project_id': project_id,
                'milestone_revision': milestone_revision, 'key': key, 'text': text,
-               'path': path, 'decision_ids': [r['question_id'] for r in decisions]}
-    row_id = notify.send(conn, 'report', payload, now=now)
-    record_event(conn, 'owner.report', 'coordinator', project_id=project_id,
-                 payload=json.dumps(payload), now=now)
-    report_row = conn.execute('SELECT rowid FROM notifications WHERE notification_id=?',
-                              (row_id,)).fetchone()
-    tmp_path = f'{path}.{report_row[0]}.tmp'
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-    if pending is None:
-        # The caller owns the commit boundary: stage the file in place.
-        os.replace(tmp_path, path)
-    else:
-        pending.append({'tmp': tmp_path, 'final': path, 'row_id': row_id})
-    return payload, row_id
-
-
-def _restore_file(conn, report):
-    """Make a committed report row whole when its file never landed — a
-    crash between the commit and the post-commit rename leaves only the
-    rowid-staged .tmp behind (F10). Complete that exact rename — the
-    rowid binds the tmp to this report's row — or rewrite the file from
-    the stored payload."""
-    path = report.get('path')
-    if not path or os.path.exists(path):
-        return
-    row = conn.execute('SELECT rowid FROM notifications WHERE notification_id=?',
-                       (report.get('notification_id'),)).fetchone()
-    text = report.get('text')
-    tmp_path = f"{path}.{row[0] if row else 'restore'}.tmp"
-    if row and os.path.exists(tmp_path):
-        os.replace(tmp_path, path)
-        return
-    if text is None:
-        return
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+               'path': _path(conn, milestone_revision, cur.lastrowid),
+               'decision_ids': decision_ids}
+    notify.send(conn, 'report', payload, now=now)
+    return payload, 'report:' + notification_id

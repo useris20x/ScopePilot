@@ -341,8 +341,41 @@ SCHEMA_V7 = """
 ALTER TABLE notifications ADD COLUMN last_attempt_at TEXT;
 """
 
+# D-74: the reports table is the owner-report source of truth. The
+# migration creates it once and backfills any pre-table owner.report
+# events in the same transaction, so an upgraded database keeps its
+# report history and its report_key dedupe state.
+SCHEMA_V8 = """
+CREATE TABLE reports (
+    report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    milestone_revision TEXT NOT NULL,
+    report_key TEXT NOT NULL,
+    notification_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    decision_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    exported_at TEXT
+);
+CREATE UNIQUE INDEX uq_reports_key
+    ON reports(project_id, report_key);
+INSERT INTO reports (project_id, milestone_revision, report_key,
+                     notification_id, text, decision_ids, created_at)
+SELECT project_id,
+       COALESCE(json_extract(payload, '$.milestone_revision'), ''),
+       COALESCE(json_extract(payload, '$.key'), ''),
+       COALESCE(json_extract(payload, '$.notification_id'),
+                'report-migrated-' || event_id),
+       COALESCE(json_extract(payload, '$.text'), ''),
+       COALESCE(json_extract(payload, '$.decision_ids'), '[]'),
+       created_at
+FROM events
+WHERE kind='owner.report' AND json_valid(payload)
+ORDER BY event_id
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

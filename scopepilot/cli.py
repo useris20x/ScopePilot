@@ -269,6 +269,7 @@ def _dispatch(args, conn, clock):
             return [dict(row) for row in conn.execute(sql + " ORDER BY created_at, question_id", params)]
         if args.sub == "reports":
             from . import reports
+            reports.export_pending(conn, args.data_dir, now=now)
             return reports.list_reports(conn, project_id=args.project, since=args.since)
     if args.cmd == "project" and args.sub == "create":
         from . import template
@@ -428,8 +429,9 @@ def _dispatch(args, conn, clock):
                              answered_by=args.by, now=now)
             return {"question_id": args.id, "status": "answered"}
         if args.sub == "tick":
-            from . import notify
+            from . import notify, reports
             notify.retry(conn, now=now)
+            reports.export_pending(conn, args.data_dir, now=now)
             return {"defaulted": decisions.apply_due_defaults(conn, now=now)}
 
     if args.cmd == "run" and args.sub == "start":

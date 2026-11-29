@@ -34,6 +34,13 @@ def test_accepted_report_is_once_and_project_scoped(tmp_path):
     assert 'outcome p' in listed[0]['text']
     assert 'outcome other' not in listed[0]['text']
     assert len((tmp_path / 'outbox' / 'owner.jsonl').read_text().splitlines()) == 1
+    # D-74: creating the report only inserted the row holding the full
+    # text — no file yet; the derived export lands it.
+    assert listed[0]['exported_at'] is None
+    assert not os.path.exists(listed[0]['path'])
+    reports.export_pending(conn, str(tmp_path), now=4)
+    assert open(listed[0]['path']).read() == listed[0]['text']
+    assert reports.list_reports(conn, project_id='p')[0]['exported_at'] == '4'
 
 
 def test_waiting_transition_reports_once_and_again_after_recovery(tmp_path):
@@ -65,7 +72,7 @@ def test_report_markdown_path_and_overdue_transitions(tmp_path):
     reports.transitions(conn, 'p', now=12)
     result = reports.list_reports(conn, project_id='p')
     assert len(result) == 1
-    text = (tmp_path / 'reports' / 'M1-r1.md').read_text()
+    text = open(result[0]['path']).read()
     assert '\n## Checks\n' in text and '\\n' not in text
     assert 'overdue' in text.lower() and 't' in text
     conn.execute("UPDATE attempts SET state='completed' WHERE attempt_id='a'")
@@ -92,6 +99,7 @@ def test_report_path_does_not_overwrite_another_project(tmp_path):
     for project in ('p', 'q'):
         conn.execute("INSERT INTO projects(project_id,owner,goal_revision,outcome,created_at) VALUES(?,?,? ,?,'1')", (project, 'o', 'g', project))
         reports.accepted(conn, project, 'M1-r1', now=2)
+    reports.export_pending(conn, str(tmp_path), now=3)
     p = reports.list_reports(conn, project_id='p')[0]
     q = reports.list_reports(conn, project_id='q')[0]
     assert p['path'] != q['path']
@@ -143,13 +151,13 @@ def _project_with_waiting_task(tmp_path):
     return conn
 
 
-@pytest.mark.parametrize('fail_kind', ['owner.report', 'owner.report_state'])
+@pytest.mark.parametrize('fail_kind', ['report_row', 'owner.report_state'])
 def test_transition_report_write_is_atomic_and_recovers(tmp_path, monkeypatch, fail_kind):
-    """F8/A2: report event, transition state and notification commit in
-    one tx. A fault at either event write rolls back the whole emission —
-    nothing partial survives to wedge recovery or reuse an identity —
-    and a state change between the crash and the next pass is still
-    reported, exactly once."""
+    """F8/A2 + D-74: the report row, transition state and notification
+    commit in one tx. A fault at either write rolls back the whole
+    emission — nothing partial survives to wedge recovery or reuse an
+    identity — and a state change between the crash and the next pass is
+    still reported, exactly once."""
     from scopepilot import reports
     conn = _project_with_waiting_task(tmp_path)
     real = reports.record_event
@@ -159,11 +167,21 @@ def test_transition_report_write_is_atomic_and_recovers(tmp_path, monkeypatch, f
             raise RuntimeError('crash during report write')
         return real(c, kind, actor, **kw)
 
-    monkeypatch.setattr(reports, 'record_event', flaky)
+    if fail_kind == 'report_row':
+        # A fault inside the report write (the row insert's sibling
+        # notification write) discards the report row too.
+        monkeypatch.setattr(
+            reports.notify, 'send',
+            lambda *a, **kw: (_ for _ in ()).throw(
+                RuntimeError('crash during report write')))
+    else:
+        monkeypatch.setattr(reports, 'record_event', flaky)
     with pytest.raises(RuntimeError):
         reports.transitions(conn, 'p', now=2)
     assert conn.execute('SELECT count(*) FROM notifications').fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM events WHERE kind LIKE 'owner.report%'").fetchone()[0] == 0
+    assert conn.execute('SELECT count(*) FROM reports').fetchone()[0] == 0
+    assert list((tmp_path / 'reports').glob('*.md')) == []
     monkeypatch.undo()
 
     # The world moved on before the retry: the recovered report reflects
@@ -197,15 +215,17 @@ def test_report_notification_insert_failure_rolls_back(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert conn.execute('SELECT count(*) FROM notifications').fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM events WHERE kind LIKE 'owner.report%'").fetchone()[0] == 0
+    assert conn.execute('SELECT count(*) FROM reports').fetchone()[0] == 0
+    assert list((tmp_path / 'reports').glob('*.md')) == []
     reports.transitions(conn, 'p', now=3)
     assert len(reports.list_reports(conn, project_id='p')) == 1
 
 
-def test_rolled_back_transition_never_touches_committed_file(tmp_path, monkeypatch):
-    """F10: the report file is staged as <path>.<rowid>.tmp and renamed
-    into place only after its row commits. A rolled-back emission
-    leaves the previously committed file byte-identical and drops its
-    staged tmp — no file is created and none is touched."""
+def test_rolled_back_transition_leaves_no_file_and_prior_intact(tmp_path, monkeypatch):
+    """D-74: creating a report only inserts the row inside the writer's
+    transaction. A rolled-back emission therefore leaves no file behind
+    and never touches the previously exported file — the next pass
+    re-emits under a fresh report id, so names are never reused."""
     from scopepilot import reports
     conn = _project_with_waiting_task(tmp_path)
     reports.transitions(conn, 'p', now=2)
@@ -216,51 +236,114 @@ def test_rolled_back_transition_never_touches_committed_file(tmp_path, monkeypat
 
     def flaky(c, kind, actor, **kw):
         if kind == 'owner.report_state':
-            raise RuntimeError('crash after the file was staged')
+            raise RuntimeError('crash during report write')
         return real(c, kind, actor, **kw)
 
     monkeypatch.setattr(reports, 'record_event', flaky)
     with pytest.raises(RuntimeError):
         reports.transitions(conn, 'p', now=3)
     monkeypatch.undo()
-    assert open(path).read() == committed
+    assert conn.execute('SELECT count(*) FROM reports').fetchone()[0] == 1
     assert [r['key'] for r in reports.list_reports(conn, project_id='p')] == ['transition:M1-r1:0']
-    assert list((tmp_path / 'reports').glob('*.tmp')) == []
+    assert open(path).read() == committed
+    assert [p.name for p in (tmp_path / 'reports').iterdir()] == [os.path.basename(path)]
     reports.transitions(conn, 'p', now=4)
     listed = reports.list_reports(conn, project_id='p')
     assert len(listed) == 2
     assert 't2' in listed[1]['text']
+    assert listed[1]['path'] != path
     assert open(listed[1]['path']).read() == listed[1]['text']
+    assert open(path).read() == committed
 
 
-def test_committed_report_recovers_file_staged_by_row_id(tmp_path, monkeypatch):
-    """F10 crash window: the rows commit but the process dies before the
-    post-commit rename, leaving only the rowid-staged .tmp. The next
-    scan sees the committed key, completes the rename and does not
-    emit a duplicate report."""
+def test_export_crash_after_write_before_mark_recovers_identical(tmp_path, monkeypatch):
+    """D-74 crash window: the export lands the file, then the process
+    dies before exported_at is marked. The row is still pending, so the
+    next pass re-exports the same name with identical bytes and marks
+    it — no second file, no wedged .tmp."""
     from scopepilot import reports
     conn = _project_with_waiting_task(tmp_path)
+    reports.accepted(conn, 'p', 'M1-r1', now=2)
+    row = reports.list_reports(conn, project_id='p')[0]
+    assert row['exported_at'] is None
 
-    def boom(src, dst):
-        raise RuntimeError('crash before rename')
+    def boom(*a, **kw):
+        raise RuntimeError('crash between write and mark')
 
-    monkeypatch.setattr(os, 'replace', boom)
+    monkeypatch.setattr(reports, 'tx', boom)
     with pytest.raises(RuntimeError):
-        reports.transitions(conn, 'p', now=2)
+        reports.export_pending(conn, str(tmp_path), now=3)
     monkeypatch.undo()
+    # The file landed; the mark did not.
+    assert open(row['path']).read() == row['text']
+    assert conn.execute('SELECT exported_at FROM reports').fetchone()[0] is None
+    written = reports.export_pending(conn, str(tmp_path), now=4)
+    assert written == [row['report_id']]
     listed = reports.list_reports(conn, project_id='p')
-    assert len(listed) == 1
-    path = listed[0]['path']
-    assert not os.path.exists(path)
-    staged = [p for p in (tmp_path / 'reports').iterdir()
-              if p.name.startswith(os.path.basename(path) + '.')
-              and p.name.endswith('.tmp')]
-    assert len(staged) == 1
-    assert staged[0].name[len(os.path.basename(path)) + 1:-4].isdigit()
-    reports.transitions(conn, 'p', now=3)
-    listed = reports.list_reports(conn, project_id='p')
-    assert len(listed) == 1
-    assert open(path).read() == listed[0]['text']
+    assert listed[0]['exported_at'] == '4'
+    assert open(row['path']).read() == row['text']
+    # Idempotent afterwards: nothing pending, no stray files.
+    assert reports.export_pending(conn, str(tmp_path), now=5) == []
+    names = sorted(p.name for p in (tmp_path / 'reports').iterdir())
+    assert names == [os.path.basename(row['path'])]
+
+
+def test_concurrent_exporters_stage_distinct_temps(tmp_path, monkeypatch):
+    """D-74 concurrency: two export_pending passes on separate
+    connections can select the same pending row. Each stages a uniquely
+    created temp file, so the interleaved pass neither truncates the
+    other's temp nor renames it away — one .md lands with identical
+    bytes, the mark stays single and no stray temp remains."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    reports.accepted(conn, 'p', 'M1-r1', now=2)
+    row = reports.list_reports(conn, project_id='p')[0]
+    rival = connect(str(tmp_path))
+    staged = []
+    raced = {'done': False}
+    real_replace = os.replace
+
+    def racing_replace(src, dst):
+        staged.append(src)
+        if not raced['done']:
+            raced['done'] = True
+            # The rival pass runs to completion — stage, rename, mark —
+            # while this pass sits between stage and rename.
+            assert reports.export_pending(
+                rival, str(tmp_path), now=4) == [row['report_id']]
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', racing_replace)
+    try:
+        assert reports.export_pending(
+            conn, str(tmp_path), now=3) == [row['report_id']]
+    finally:
+        monkeypatch.undo()
+        rival.close()
+    # Two passes, two distinct staged temps, never the final name.
+    assert len(staged) == 2 and staged[0] != staged[1]
+    assert all(src != row['path'] for src in staged)
+    names = [p.name for p in (tmp_path / 'reports').iterdir()]
+    assert names == [os.path.basename(row['path'])]
+    assert open(row['path']).read() == row['text']
+    assert conn.execute(
+        'SELECT exported_at FROM reports').fetchone()[0] == '4'
+
+
+def test_export_pending_refused_inside_transaction(tmp_path):
+    """D-74: the export must run outside any transaction — a rolled-back
+    caller would otherwise leave files no committed row backs."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    reports.accepted(conn, 'p', 'M1-r1', now=2)
+    conn.execute('BEGIN IMMEDIATE')
+    with pytest.raises(RuntimeError):
+        reports.export_pending(conn, str(tmp_path), now=3)
+    conn.execute('ROLLBACK')
+    row = reports.list_reports(conn, project_id='p')[0]
+    assert row['exported_at'] is None
+    assert not os.path.exists(row['path'])
+    assert reports.export_pending(conn, str(tmp_path), now=4) == [row['report_id']]
 
 
 def test_simultaneous_transition_scans_emit_one_report(tmp_path, monkeypatch):
@@ -274,7 +357,7 @@ def test_simultaneous_transition_scans_emit_one_report(tmp_path, monkeypatch):
     rival = connect(str(tmp_path))
     rival.execute('PRAGMA busy_timeout=50')
     raced = {'done': False}
-    real_emit = reports._emit
+    real_emit = reports._emit_locked
 
     def racing_emit(c, project_id, milestone_revision, key, **kw):
         if not raced['done']:
@@ -289,7 +372,7 @@ def test_simultaneous_transition_scans_emit_one_report(tmp_path, monkeypatch):
                 pass  # still locked under the fix; lands pre-commit unfixed
         return real_emit(c, project_id, milestone_revision, key, **kw)
 
-    monkeypatch.setattr(reports, '_emit', racing_emit)
+    monkeypatch.setattr(reports, '_emit_locked', racing_emit)
     reports.transitions(conn, 'p', now=2)
     monkeypatch.undo()
     reports.transitions(conn, 'p', now=3)
@@ -322,3 +405,46 @@ def test_report_includes_deadline_default_decisions(tmp_path):
     assert applied[0] in listed[0]['text']
     assert 'extend (deadline-default)' in listed[0]['text']
     assert applied[0] in listed[0]['decision_ids']
+
+
+def test_owner_report_events_migrate_into_report_rows(tmp_path, monkeypatch):
+    """D-74 migration: a database created before the reports table keeps
+    its history — each owner.report event is backfilled into a report
+    row with exported_at NULL, so dedupe still suppresses re-emission
+    and the derived export lands the file under its new row-id name."""
+    from scopepilot import db, reports
+    conn = connect(str(tmp_path))
+    # Genuine pre-v8 database: the real migrate path applies versions
+    # 1-7 only, so no reports table exists and no v8 marker is recorded.
+    monkeypatch.setattr(db, 'MIGRATIONS',
+                        {v: s for v, s in db.MIGRATIONS.items() if v < 8})
+    assert db.migrate(conn) == [1, 2, 3, 4, 5, 6, 7]
+    monkeypatch.undo()
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
+    payload = json.dumps({
+        'notification_id': 'report-old', 'project_id': 'p',
+        'milestone_revision': 'M1-r1', 'key': 'accepted:M1-r1',
+        'text': '# old report\n', 'path': '/gone/M1-r1.md',
+        'decision_ids': ['q1']})
+    from scopepilot.db import record_event
+    record_event(conn, 'owner.report', 'coordinator', project_id='p',
+                 payload=payload, now=2)
+    # The upgrade applies only v8 — create plus backfill in one
+    # migration transaction — and a second run is a no-op.
+    assert db.migrate(conn) == [8]
+    assert db.migrate(conn) == []
+    row = conn.execute('SELECT * FROM reports').fetchone()
+    assert row['project_id'] == 'p'
+    assert row['milestone_revision'] == 'M1-r1'
+    assert row['report_key'] == 'accepted:M1-r1'
+    assert row['text'] == '# old report\n'
+    assert json.loads(row['decision_ids']) == ['q1']
+    assert row['exported_at'] is None
+    # Dedupe survives the upgrade: the accepted key emits no second row.
+    reports.accepted(conn, 'p', 'M1-r1', now=3)
+    assert len(reports.list_reports(conn, project_id='p')) == 1
+    written = reports.export_pending(conn, str(tmp_path), now=4)
+    assert written == [row['report_id']]
+    path = reports.list_reports(conn, project_id='p')[0]['path']
+    assert os.path.basename(path) == 'M1-r1-%d.md' % row['report_id']
+    assert open(path).read() == '# old report\n'
