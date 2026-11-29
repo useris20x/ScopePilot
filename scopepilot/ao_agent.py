@@ -184,6 +184,7 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
         err.pre_exec = True
         raise err
     cmd = [bin_path, *[str(a) for a in args]]
+    gated_child_started = False
     try:
         if on_spawn is None:
             proc = subprocess.run(cmd, capture_output=True, text=True,
@@ -203,36 +204,59 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
                 os.close(read_fd)
                 os.close(write_fd)
                 raise
+            gated_child_started = True
             os.close(read_fd)
             try:
-                on_spawn(child.pid)
+                try:
+                    on_spawn(child.pid)
+                except Exception as e:
+                    # No gate byte was attempted. Only a successfully reaped
+                    # child makes this a proven pre-execution failure.
+                    try:
+                        child.kill()
+                        child.wait()
+                    except (OSError, subprocess.SubprocessError) as cleanup_error:
+                        err = ScopePilotError(f"AO child cleanup failed: {cleanup_error}")
+                        err.ambiguous = True
+                        err.retain_spawn_lock = True
+                        raise err from e
+                    err = ScopePilotError(f"AO child registration failed: {e}")
+                    err.pre_exec = True
+                    raise err from e
+                # Even a failed write may have released the gate; classify all
+                # subsequent failures as ambiguous.
                 os.write(write_fd, b"1")
-            except BaseException:
-                child.kill()
-                child.wait()
-                raise
             finally:
                 os.close(write_fd)
             try:
                 stdout, stderr = child.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                child.kill()
-                child.communicate()
+                try:
+                    child.kill()
+                    child.communicate()
+                except (OSError, subprocess.SubprocessError) as e:
+                    err = ScopePilotError(f"AO timeout cleanup failed: {e}")
+                    err.ambiguous = True
+                    err.retain_spawn_lock = True
+                    raise err from e
                 raise
             except OSError as e:
                 # The gate is OPEN — the child may already be running
                 # `ao`: an I/O error here is never pre-exec. Kill and
                 # reap what we can, but the outcome stays ambiguous —
                 # the daemon may already have created a session.
+                child_reaped = False
                 try:
                     child.kill()
                     child.wait()
-                except OSError:
+                    child_reaped = True
+                except (OSError, subprocess.SubprocessError):
                     pass
                 err = ScopePilotError(
                     f"ao command failed after the gated spawn process "
                     f"was released: {' '.join(cmd)}: {e}")
                 err.ambiguous = True
+                err.retain_spawn_lock = not child_reaped
                 raise err
             proc = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
@@ -243,12 +267,17 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
     except OSError as e:
         err = ScopePilotError(
             f"ao command failed to start: {' '.join(cmd)}: {e}")
-        err.pre_exec = True
+        if gated_child_started:
+            err.ambiguous = True
+            err.retain_spawn_lock = True
+        else:
+            err.pre_exec = True
         raise err
     except subprocess.SubprocessError as e:
         err = ScopePilotError(
             f"ao command failed: {' '.join(cmd)}: {e}")
         err.ambiguous = True
+        err.retain_spawn_lock = gated_child_started
         raise err
     if proc.returncode != 0:
         err = ScopePilotError(
@@ -880,7 +909,8 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             # Post-exec ambiguous (non-zero exit, timeout, other
             # subprocess error): the daemon may have created a session.
             # Quarantine retains slots until evidence resolves it.
-            _quarantine(conn, att, target_id, str(e), now)
+            _quarantine(conn, att, target_id, str(e), now,
+                        retain_lock=getattr(e, "retain_spawn_lock", False))
         raise
 
     # AC-2: rc==0 but AO 0.15.6 has NO documented spawn stdout schema —
@@ -1183,7 +1213,7 @@ def _undo_claim(conn, att, target_id, reason, now):
                      payload=json.dumps({"error": reason}), now=now)
 
 
-def _quarantine(conn, att, target_id, error, now):
+def _quarantine(conn, att, target_id, error, now, *, retain_lock=False):
     """Ambiguous spawn outcome: keep slots until evidence resolves the
     attempt (quarantine invariant) and record ``ao.spawn_ambiguous``
     (D-44) — post-exec failure, unreachable or inconclusive session
@@ -1191,11 +1221,11 @@ def _quarantine(conn, att, target_id, error, now):
     states — an attempt stopped concurrently is left as the operator
     set it, while a decision-parked one still quarantines (a session
     may exist, so a parked NULL-handle attempt must never be
-    releasable). The spawn lock is freed in the same transaction
-    (D-58): the spawn is done, its outcome recorded as ambiguous — the
-    quarantined-NULL release guard now owns the slot hold."""
+    releasable). Retain the lock when the child may still be alive;
+    otherwise the quarantined-NULL release guard owns the slot hold."""
     with tx(conn):
-        _clear_spawn_lock(conn, target_id)
+        if not retain_lock:
+            _clear_spawn_lock(conn, target_id)
         cur = conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=?"
             " WHERE attempt_id=? AND state IN"
@@ -1466,35 +1496,6 @@ def _process_gone(pid, start):
     return actual != expected
 
 
-def _proc_boot_time():
-    """Epoch seconds of the last system boot (/proc/stat ``btime``),
-    or None when procfs cannot prove it."""
-    try:
-        with open("/proc/stat", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("btime "):
-                    return float(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
-
-
-def _claimed_before_boot(claimed_at):
-    """Affirmative evidence that every process a spawn-lock claim could
-    have launched is dead: the claim predates the current boot, so
-    nothing alive at claim time survived the shutdown. Used ONLY when
-    the lock row carries no process identity — never as a substitute
-    for a recorded pid/start check."""
-    try:
-        claimed = float(claimed_at)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if not math.isfinite(claimed):
-        return False
-    boot = _proc_boot_time()
-    return boot is not None and claimed < boot
-
-
 def _check_resolve_lock(lock, attempt_id, now):
     """D-71 evidence gate for ``ao resolve``: refuse unless it is
     proven that no ``ao spawn`` for this lock can still be running.
@@ -1512,32 +1513,27 @@ def _check_resolve_lock(lock, attempt_id, now):
       was never written, so the child exited on pipe EOF without
       exec'ing.
     - owner identity NULL (a lock migrated from before process
-      tracking): the only affirmative evidence is a claim timestamp
-      predating the last system boot — every process alive at claim
-      time died with the shutdown. Otherwise the spawn cannot be
-      proven finished and resolution refuses (fail closed): nothing
-      is inferred from absence."""
+      tracking): neither a gate nor a process identity is established;
+      resolution refuses regardless of claim time."""
     if lock is None:
         return
     if lock["owner_pid"] is not None:
         owner_gone = _process_gone(lock["owner_pid"], lock["owner_start"])
     else:
-        owner_gone = _claimed_before_boot(lock["claimed_at"])
+        owner_gone = False
     if lock["spawn_pid"] is not None:
         spawn_gone = _process_gone(lock["spawn_pid"], lock["spawn_start"])
     else:
         # NULL spawn_pid means register_child never committed, so the
         # gate byte was never written — the gated child died with the
-        # owner. For a migrated lock there is no gate either: the
-        # pre-boot claim lost every process to the shutdown.
+        # owner. For a migrated lock there is no evidence of a gate.
         spawn_gone = owner_gone
     if not (owner_gone and spawn_gone):
         if lock["owner_pid"] is None:
             raise Conflict(
                 f"attempt {attempt_id}: spawn lock carries no process "
                 "identity (claimed before process tracking landed) and "
-                "its claim does not predate the last system boot — the "
-                "spawn cannot be proven finished; refusing resolution")
+                "the spawn cannot be proven finished; refusing resolution")
         raise Conflict(
             f"attempt {attempt_id}: spawn may still be in flight or process "
             "identity is unknown; confirm both processes have exited")
@@ -1711,11 +1707,7 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
     Snapshot membership proves only that the row predates this spawn,
     never that it belongs to this attempt; an orchestrator-role row
     proves nothing either (a NULL-handle attempt has no own session, so
-    EVERY live same-branch row is unproven). The single exception is a
-    TERMINATED row: it provably charges no credential, it can never be
-    bound (--session refuses terminated sessions) and it cannot be
-    killed — counting it would make the attempt unresolvable while
-    adding no safety."""
+    EVERY same-branch row is unproven), including terminated rows."""
     unknown = [row["id"] for row in sessions
                if not row.get("branch", "").strip()
                or not row.get("harness", "").strip()]
@@ -1738,11 +1730,11 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
         branch = _worker_branch(attempt_id, starting)
     unproven = sorted(
         s["id"] for s in sessions
-        if s.get("id") and not s.get("isTerminated")
+        if s.get("id")
         and str(s.get("branch") or "") == branch)
     if unproven:
         raise Conflict(
-            f"attempt {attempt_id}: `ao session ls` lists live "
+            f"attempt {attempt_id}: `ao session ls` lists "
             f"session(s) {unproven} on branch {branch} that are not "
             "proven to be this attempt's own — bind one with --session "
             "or kill it first; refusing --none")

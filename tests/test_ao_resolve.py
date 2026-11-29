@@ -14,9 +14,8 @@ the id against a FRESH ``ao session ls`` plus the persisted
 ``ao.spawn_snapshot`` before_ids, then binds under CAS — 'running'
 while fence+account are current, else 'quarantined' with the handle
 recorded. ``--none`` requires ZERO live sessions on the attempt's
-branch not proven to be the attempt's own (M9F AC-1 — baseline ids
-and orchestrator roles prove nothing; terminated rows are the
-documented exception), then in one transaction drops the lock,
+branch not proven to be the attempt's own (M9F AC-1 — baseline ids,
+orchestrator roles and terminated rows prove nothing), then in one transaction drops the lock,
 stops the attempt and releases its slots (the F18/A5 deadlock fix).
 
 Decision 5: a stop of a resolve-bound attempt routes through the
@@ -457,10 +456,8 @@ def test_resolve_none_blocks_unproven_same_branch_sessions(
     attempt's branch is not proven to be the attempt's own. A session
     in the pre-spawn baseline only proves it predates this spawn — NOT
     that it belongs to this attempt — and an orchestrator-role row
-    proves nothing either: both block. Only sessions on OTHER branches
-    and TERMINATED rows (a dead session provably charges no credential
-    and can never be bound or killed, so counting it would deadlock
-    resolution) are ignored."""
+    proves nothing either: both block. Terminated same-branch rows also
+    block; only sessions on other branches are ignored."""
     att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
     env.conn.execute("DELETE FROM events WHERE kind='ao.spawn_snapshot'"
                      " AND attempt_id=?", (att_id,))
@@ -481,12 +478,15 @@ def test_resolve_none_blocks_unproven_same_branch_sessions(
         ao_agent.resolve_attempt(env.conn, att_id, none=True,
                                  now=env.clock.now())
     assert tao.free_slots(env, "a1") == 0
-    # foreign-branch sessions and terminated rows do not block
+    # A terminated row still lacks proof of ownership.
     tao.set_live_sessions(fake_ao, [
         tao.live_session("sess-foreign", branch="ao/foreign/root"),
         tao.live_session("sess-dead", branch=branch, terminated=True)])
-    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
-                                   now=env.clock.now())
+    with pytest.raises(Conflict, match="sess-dead"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+    tao.set_live_sessions(fake_ao, [tao.live_session("sess-foreign", branch="ao/foreign/root")])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
     assert out["state"] == "stopped"
     assert tao.free_slots(env, "a1") == 1
 
@@ -852,9 +852,7 @@ def test_stale_lock_alert_is_change_only_and_preserves_capacity(env, fake_ao, tm
 
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
-    """D-71: a lock carrying NO process identity whose claim does not
-    predate the last boot is genuinely unproven — nothing is inferred
-    from absence; both resolve forms refuse."""
+    """D-71: unknown process identities block both resolve forms."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -868,11 +866,7 @@ def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
 
 
 def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
-    """Migration keeps a v6 lock's UNKNOWN identity — it is never
-    silently treated as absent: a claim that does not predate the
-    last boot refuses resolution, while a claim that provably
-    predates it is evidence that every process it could have
-    launched died with the shutdown."""
+    """Migration preserves unknown identity, regardless of claim time."""
     conn = db.connect(str(tmp_path / "old"))
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
     for version in range(1, 7):
@@ -887,11 +881,11 @@ def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
     assert lock["owner_pid"] is None and lock["spawn_stale"] == 0
     with pytest.raises(Conflict, match="identity"):
         ao_agent._check_resolve_lock(lock, "a", 1000)
-    # a claim that predates the current boot is affirmative evidence:
-    # every process alive then exited with the shutdown
+    # A backdated claim cannot establish process identity.
     conn.execute("UPDATE ao_spawn_lock SET claimed_at='1'")
     lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
-    ao_agent._check_resolve_lock(lock, "a", 1000)
+    with pytest.raises(Conflict, match="identity"):
+        ao_agent._check_resolve_lock(lock, "a", 1000)
     assert db.migrate(conn) == []
     conn.close()
 
@@ -1025,26 +1019,29 @@ def test_claim_child_window_blocks_while_owner_lives(
     assert tao.free_slots(env, "a1") == 0
 
 
-def test_migrated_lock_predating_boot_resolves(env, fake_ao, tmp_path):
-    """F3/D-71: a lock migrated without any process identity resolves
-    when its claim predates the last system boot — every process alive
-    at claim time provably died with the shutdown (evidence, not an
-    assumption of absence)."""
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_backdated_migrated_lock_with_live_child_refuses(env, fake_ao, tmp_path, mode):
+    """A live ungated pre-migration child and backdated claim cannot resolve."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
-    env.conn.execute(
-        "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
-        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1'"
-        " WHERE attempt_id=?", (att_id,))
-    tao._record_snapshot(env, att_id, _branch(att_id, head))
-    tao.set_live_sessions(fake_ao, [])
-    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
-                                   now=env.clock.now())
-    assert out["state"] == "stopped"
-    assert _lock_row(env.conn, att_id) is None
-    assert tao.free_slots(env, "a1") == 1
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        env.conn.execute(
+            "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
+            " spawn_pid=NULL, spawn_start=NULL, claimed_at='1' WHERE attempt_id=?", (att_id,))
+        tao._record_snapshot(env, att_id, _branch(att_id, head))
+        tao.set_live_sessions(fake_ao, [tao.live_session("s", branch=_branch(att_id, head))])
+        with pytest.raises(Conflict, match="identity"):
+            ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(),
+                                     **({"none": True} if mode == "none" else {"session_id": "s"}))
+        assert child.poll() is None
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_paused_spawned_process_holds_slots_past_window(
@@ -1127,3 +1124,122 @@ def test_paused_spawned_process_holds_slots_past_window(
     assert len(outcome) == 1 and isinstance(outcome[0], dict), outcome
     assert tao.attempt(env, att_id)["external_handle"] == "sess-abc123"
     assert tao.free_slots(env, "a1") == 0
+
+@pytest.mark.parametrize("failure", ["kill", "cleanup_communicate", "cleanup_timeout"])
+def test_timeout_cleanup_failure_retains_lock(env, fake_ao, tmp_path, monkeypatch, failure):
+    """Once released, timeout cleanup failures cannot undo the claim."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    real_popen = subprocess.Popen
+    children = []
+
+    class TimeoutChild(real_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+            if self.args[1:2] == ["-c"]:
+                children.append(self)
+
+        def communicate(self, *args, **kwargs):
+            if self.args[1:2] == ["-c"]:
+                self.calls += 1
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired(self.args, 120)
+                if failure == "cleanup_communicate":
+                    raise OSError("cleanup communicate failed")
+                if failure == "cleanup_timeout":
+                    raise subprocess.TimeoutExpired(self.args, 120)
+            return super().communicate(*args, **kwargs)
+
+        def kill(self):
+            if self.args[1:2] == ["-c"] and failure == "kill":
+                raise OSError("kill failed")
+            return super().kill()
+
+    monkeypatch.setattr(ao_agent.subprocess, "Popen", TimeoutChild)
+    try:
+        with pytest.raises(ScopePilotError) as excinfo:
+            ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+        assert getattr(excinfo.value, "ambiguous", False)
+        assert not getattr(excinfo.value, "pre_exec", False)
+        assert tao.attempt(env, att_id)["state"] == "quarantined"
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+    finally:
+        for child in children:
+            if child.poll() is None:
+                real_popen.kill(child)
+            real_popen.wait(child)
+
+
+def test_registration_failure_classification(fake_ao, monkeypatch):
+    """Before gate release only a successfully reaped child is pre-exec."""
+    real_popen = subprocess.Popen
+    children = []
+    fail_cleanup = [False]
+
+    class RegistrationChild(real_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            children.append(self)
+
+        def kill(self):
+            if fail_cleanup[0]:
+                raise OSError("kill failed")
+            return super().kill()
+
+    monkeypatch.setattr(ao_agent.subprocess, "Popen", RegistrationChild)
+    def reject(pid):
+        raise ScopePilotError("registration failed")
+    try:
+        with pytest.raises(ScopePilotError) as excinfo:
+            ao_agent.run_ao(["spawn"], on_spawn=reject)
+        assert getattr(excinfo.value, "pre_exec", False)
+        fail_cleanup[0] = True
+        with pytest.raises(ScopePilotError) as excinfo:
+            ao_agent.run_ao(["spawn"], on_spawn=reject)
+        assert getattr(excinfo.value, "ambiguous", False)
+        assert not getattr(excinfo.value, "pre_exec", False)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                real_popen.kill(child)
+            real_popen.wait(child)
+
+
+def test_gate_write_failure_after_delivery_retains_lock(env, fake_ao, tmp_path, monkeypatch):
+    """A gate write error cannot prove that the release byte was not delivered."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    real_write = os.write
+    real_popen = subprocess.Popen
+    children = []
+
+    class CaptureChild(real_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if self.args[1:2] == ["-c"]:
+                children.append(self)
+
+    def deliver_then_fail(fd, data):
+        result = real_write(fd, data)
+        if data == b"1":
+            raise OSError("gate delivery uncertain")
+        return result
+
+    monkeypatch.setattr(ao_agent.subprocess, "Popen", CaptureChild)
+    monkeypatch.setattr(ao_agent.os, "write", deliver_then_fail)
+    try:
+        with pytest.raises(ScopePilotError) as excinfo:
+            ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+        assert getattr(excinfo.value, "ambiguous", False)
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.attempt(env, att_id)["state"] == "quarantined"
+        assert tao.free_slots(env, "a1") == 0
+    finally:
+        for child in children:
+            if child.poll() is None:
+                real_popen.kill(child)
+            real_popen.wait(child)
