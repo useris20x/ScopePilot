@@ -798,9 +798,14 @@ def test_ac2_nonzero_spawn_exit_quarantines(env, fake_ao, tmp_path):
     att = attempt(env, att_id)
     assert att["state"] == "quarantined"
     assert free_slots(env, "a1") == 0  # slots retained until resolved
-    # evidence resolution: the session is live on our dedicated branch
+    # evidence resolution (D-58): the tick warns — it never binds; the
+    # operator's `ao resolve` binds the verified novel session
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-abc123"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
+    assert attempt(env, att_id)["external_handle"] is None
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["state"] == "running"
     assert att["external_handle"] == "sess-abc123"
@@ -866,8 +871,9 @@ def test_ac2_preexec_spawn_failure_restores_reservation(
 
 def test_ac2_mid_spawn_crash_is_reconciled(env, fake_ao, tmp_path):
     """AC-2/F1: a running AO attempt whose handle was never recorded is
-    picked up by scheduler.reconcile and quarantined — and the next
-    detection tick binds the live session back as evidence."""
+    picked up by scheduler.reconcile and quarantined — the detection
+    tick then warns about the live session and `ao resolve` binds it
+    back as evidence."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = reserve_attempt(env)
@@ -884,9 +890,13 @@ def test_ac2_mid_spawn_crash_is_reconciled(env, fake_ao, tmp_path):
     att = attempt(env, att_id)
     assert att["state"] == "quarantined"
     assert free_slots(env, "a1") == 0
-    # the live session on the dedicated branch is evidence: bound back
+    # the live session on the dedicated branch warns on the tick
+    # (D-58: never binds); the operator's `ao resolve` binds it back
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-abc123"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["state"] == "running"
     assert att["external_handle"] == "sess-abc123"
@@ -1715,13 +1725,9 @@ def test_ac4_spoofed_scopepilot_branch_still_warns(env, fake_ao,
     ).fetchone()[0] == 1
 
 
-def test_ac4_inflight_running_attempt_pends_evidence(
+def test_ac4_running_attempt_without_lock_warns(
         env, fake_ao, tmp_path):
-    """AC-4/in-flight (F11/F12/F14): a live NEW session matching a
-    RUNNING attempt's fresh snapshot is the in-flight spawn's pending
-    evidence — the tick neither binds it (spawn_worker owns the
-    exactly-one decision) nor alerts on it. Once the attempt is
-    quarantined the same session binds as evidence."""
+    """Without a spawn lock, a novel session warns even within the window."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = reserve_attempt(env)
@@ -1734,20 +1740,26 @@ def test_ac4_inflight_running_attempt_pends_evidence(
         live_session("sess-abc123", branch=branch)])
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
     assert st["bound_sessions"] == []
-    assert st["unaccounted_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
     att = attempt(env, att_id)
     assert att["state"] == "running"
     assert att["external_handle"] is None
     assert env.conn.execute(
-        "SELECT 1 FROM events WHERE kind='ao.owner_alert'"
-    ).fetchone() is None
-    # once quarantined (spawn resolved ambiguous or stopped), the same
-    # session is bindable evidence again
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1
+    # Quarantine keeps the warning deduplicated until the operator resolves it.
     env.conn.execute(
         "UPDATE attempts SET state='quarantined' WHERE attempt_id=?",
         (att_id,))
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-abc123"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1
+    assert attempt(env, att_id)["external_handle"] is None
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["external_handle"] == "sess-abc123"
 
@@ -1779,9 +1791,10 @@ def test_ac4_stale_spawn_window_warns(env, fake_ao, tmp_path):
 
 def test_ac4_quarantined_attempt_resolves_on_current_fence(
         env, fake_ao, tmp_path):
-    """AC-4/in-flight: a quarantined attempt (ambiguous spawn) whose
-    fence is still current resolves to running when a NOVEL live
-    session surfaces on its dedicated branch."""
+    """AC-4/D-58: a quarantined attempt (ambiguous spawn) whose fence
+    is still current resolves to running via `ao resolve --session`
+    when a NOVEL live session surfaces on its dedicated branch — the
+    tick only warns about it."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = reserve_attempt(env)
@@ -1793,7 +1806,10 @@ def test_ac4_quarantined_attempt_resolves_on_current_fence(
     set_live_sessions(fake_ao, [
         live_session("sess-abc123", branch=branch)])
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-abc123"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["state"] == "running"
     assert att["external_handle"] == "sess-abc123"
@@ -1801,10 +1817,10 @@ def test_ac4_quarantined_attempt_resolves_on_current_fence(
 
 def test_ac4_quarantined_stale_fence_keeps_quarantine(env, fake_ao,
                                                     tmp_path):
-    """AC-4/in-flight + fence: a quarantined attempt whose fence was
-    revoked (stop/handoff) records the session id as evidence but is
-    NEVER resolved back to running — a superseded attempt keeps its
-    quarantine."""
+    """AC-4/D-58 + fence: a quarantined attempt whose fence was
+    revoked (stop/handoff) records the session id as evidence via
+    `ao resolve` but is NEVER resolved back to running — a superseded
+    attempt keeps its quarantine; the tick only warns."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = reserve_attempt(env)
@@ -1823,13 +1839,16 @@ def test_ac4_quarantined_stale_fence_keeps_quarantine(env, fake_ao,
         live_session("sess-abc123",
                      branch=f"scopepilot/{att_id}/{head[:12]}")])
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-abc123"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-abc123"]
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["state"] == "quarantined"          # fence preserved
     assert att["external_handle"] == "sess-abc123"  # evidence recorded
     assert env.conn.execute(
-        "SELECT 1 FROM events WHERE kind='ao.owner_alert'"
-    ).fetchone() is None
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1  # the tick warned — it never bound
 
 
 def test_ac4_base_ref_session_is_not_evidence(env, fake_ao, tmp_path):
@@ -2429,12 +2448,16 @@ def test_d44_cli_revoke_inflight_empty_listing_quarantines(
         "SELECT lifecycle FROM accounts WHERE account_id='a1'"
     ).fetchone()[0] == "active"
     # the session surfacing later is CAPTURED, not orphaned: the tick
-    # binds it onto the quarantined attempt (fence already revoked, so
-    # it stays quarantined as recorded evidence for the operator)
+    # warns about it, and `ao resolve` binds it onto the quarantined
+    # attempt (fence already revoked, so it stays quarantined as
+    # recorded evidence for the operator)
     set_live_sessions(fake_ao, [
         live_session("sess-late", branch=branch)])
     st = ao_agent.status(env.conn, "p1", now=env.clock.now())
-    assert st["bound_sessions"] == ["sess-late"]
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-late"]
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-late",
+                             now=env.clock.now())
     att = attempt(env, att_id)
     assert att["state"] == "quarantined"
     assert att["external_handle"] == "sess-late"

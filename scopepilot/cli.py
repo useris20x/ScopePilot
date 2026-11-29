@@ -221,6 +221,16 @@ def main(argv=None):
                    help="AO subscription account id; may only confirm "
                         "the account's enrolled credential_ref "
                         "(claude-code/codex only)")
+    c = ssub.add_parser("resolve",
+                        help="operator resolution for a lock-held or "
+                             "quarantined-NULL AO attempt (D-58)")
+    c.add_argument("attempt_id")
+    g = c.add_mutually_exclusive_group(required=True)
+    g.add_argument("--session", dest="session_id", default=None,
+                   help="bind this verified novel AO session id")
+    g.add_argument("--none", action="store_true",
+                   help="the spawn produced no session — verify the "
+                        "listing is clean, then stop and release")
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -303,14 +313,14 @@ def _dispatch(args, conn, clock):
             accounts.drain(conn, args.id, now=now)
             return {"account_id": args.id, "lifecycle": "draining"}
         if args.sub == "revoke":
-            # D-44/F7: revoke releases live attempts' slots inside
-            # accounts.revoke — kill the AO sessions of this account's
-            # live attempts first (recorded handle via kill+confirm;
-            # NULL-handle in-flight/ambiguous attempts via a novel
-            # branch-session kill) so no release bypasses the
-            # kill+confirm contract or strands an orphan session. An
-            # unconfirmable kill aborts the revoke rather than freeing
-            # a live session's slots.
+            # D-44/F7/D-58: revoke releases live attempts' slots inside
+            # accounts.revoke — ensure the AO sessions of this account's
+            # live attempts are dead first (recorded handle via
+            # kill+confirm; NULL-handle claimed attempts are an
+            # unresolved spawn → quarantine + refusal to `ao resolve`)
+            # so no release bypasses the kill+confirm contract or
+            # strands an orphan session. An unconfirmable kill aborts
+            # the revoke rather than freeing a live session's slots.
             for r in conn.execute(
                     "SELECT attempt_id FROM attempts WHERE account_id=?"
                     " AND backend='ao'"
@@ -537,6 +547,10 @@ def _dispatch(args, conn, clock):
                 conn, args.attempt_id, project_id=args.project,
                 harness=args.harness, account_id=args.account,
                 ao_account=args.ao_account, now=now)
+        if args.sub == "resolve":
+            return ao_agent.resolve_attempt(
+                conn, args.attempt_id, session_id=args.session_id,
+                none=args.none, now=now)
 
     if args.cmd == "receipt":
         return [dict(r) for r in conn.execute(
@@ -560,10 +574,9 @@ def _all_runners(args):
 def _ao_detect_all(conn, now, project_id=None):
     """Unaccounted-session detection on every coordinator tick: scan
     each project AO activity touches (ao-backend attempts) for live
-    sessions ScopePilot did not launch — warning-only alerts — and for
-    spawn evidence to bind to in-flight attempts. Read-only
-    ``ao session ls`` per project; an unreachable daemon fails closed
-    like every other ao call."""
+    sessions ScopePilot did not launch — warning-only alerts; the tick
+    never binds (D-58). Read-only ``ao session ls`` per project; an
+    unreachable daemon fails closed like every other ao call."""
     q = "SELECT DISTINCT project_id FROM attempts WHERE backend='ao'"
     if project_id:
         q = f"SELECT project_id FROM ({q}) WHERE project_id=?"

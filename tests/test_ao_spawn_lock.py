@@ -783,8 +783,9 @@ def test_tick_does_not_bind_lock_held_quarantined(
     QUARANTINED attempt that still holds its spawn lock — `ao spawn`
     may still be in flight and the spawn's own post-listing
     resolution owns the bind. The session stays pending: no handle
-    written, lock row kept, no owner_alert; once the lock frees (the
-    post-listing resolution or `ao resolve`) the next tick binds."""
+    written, lock row kept, no owner_alert; once the lock frees the
+    tick still never binds (it warns), and the operator's
+    `ao resolve --session` owns the bind."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -808,12 +809,29 @@ def test_tick_does_not_bind_lock_held_quarantined(
         "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
     ).fetchone()[0] == 0
 
-    # the spawn's own resolve (or `ao resolve`) frees the lock — the
-    # next tick binds the surfaced session as before
+    # once the lock frees the tick still never binds (D-58 decision
+    # 3): a novel session on a quarantined attempt's branch warns
+    # once — the operator's `ao resolve` owns the bind
     ao_agent._clear_spawn_lock(env.conn, att_id)
     scan = ao_agent.detect_unaccounted_sessions(
         env.conn, "p1", now=env.clock.now())
-    assert scan["bound"] == ["sess-late"]
+    assert scan["bound"] == []
+    assert scan["unaccounted"] == ["sess-late"]
+    att = tao.attempt(env, att_id)
+    assert att["external_handle"] is None
+    assert att["state"] == "quarantined"
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1
+    # deduplicated: a second tick does not re-alert
+    ao_agent.detect_unaccounted_sessions(
+        env.conn, "p1", now=env.clock.now())
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1
+    # the operator resolves: verified novel session binds -> running
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-late",
+                             now=env.clock.now())
     att = tao.attempt(env, att_id)
     assert att["external_handle"] == "sess-late"
     assert att["state"] == "running"

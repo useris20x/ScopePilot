@@ -18,7 +18,16 @@ def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
     session may yet be created, so the source stays quarantined keeping
     BOTH slots until evidence resolves it (F1). Idempotent per source
     attempt: a repeated handoff returns the live successor it already
-    recorded instead of fencing it out (A1)."""
+    recorded instead of fencing it out (A1).
+
+    D-58 decision 5 (documented limitation): the CLI is the enforced
+    surface — `scopepilot attempt handoff` runs
+    ao_agent.ensure_session_dead (kill + `ao session ls` confirm)
+    BEFORE this function may release a recorded-session AO attempt's
+    slots. A direct call relies on release_slots' D-58 guard, which
+    blocks only unresolved spawns (lock held / quarantined-NULL) — a
+    recorded-handle release below skips the kill, so callers must not
+    bypass the CLI."""
     with tx(conn):
         att = conn.execute(
             "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)

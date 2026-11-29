@@ -1,0 +1,763 @@
+"""D-58 decisions 3/4/5: warn-only detection tick + `ao resolve`.
+
+Decision 3: ``detect_unaccounted_sessions`` NEVER binds — binding
+happens only in ``spawn_worker``'s post-spawn listing or via the
+operator seam ``scopepilot ao resolve ATTEMPT``. The tick keeps only
+the pending suppression for a still-in-flight spawn's own session;
+everything else produces one deduplicated ``ao.owner_alert`` per
+unrecorded live session id — including a novel session on a
+quarantined attempt's ``scopepilot/`` branch (F4).
+
+Decision 4: ``ao resolve`` is the ONLY resolution path for a
+lock-held or quarantined-NULL AO attempt. ``--session ID`` verifies
+the id against a FRESH ``ao session ls`` plus the persisted
+``ao.spawn_snapshot`` before_ids, then binds under CAS — 'running'
+while fence+account are current, else 'quarantined' with the handle
+recorded. ``--none`` requires ZERO novel sessions in the listing,
+then in one transaction drops the lock, stops the attempt and
+releases its slots (the F18/A5 deadlock fix).
+
+Decision 5: a stop of a resolve-bound attempt routes through the
+existing ``ensure_session_dead`` kill+confirm contract; a kill that
+fails or a session still listed keeps quarantine and slots (F6/A2).
+
+The fake_ao/AO_BIN harness is reused via ``import test_ao_agent``
+(the way test_ao_spawn_lock.py and test_ao_integration.py do it).
+"""
+import json
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import test_ao_agent as tao
+import test_ao_spawn_lock as tsl
+from scopepilot import ao_agent, cli, db, scheduler
+from scopepilot.errors import Conflict, ScopePilotError
+
+
+@pytest.fixture
+def fake_ao(tmp_path, monkeypatch):
+    """The same fake `ao` as test_ao_agent/test_ao_spawn_lock."""
+    tao._AO_PROJECT_REPOS.clear()
+    script = tmp_path / "fake-ao"
+    script.write_text(tao.FAKE_AO_SCRIPT)
+    script.chmod(0o755)
+    state_path = tmp_path / "ao_state.json"
+    log = tmp_path / "ao_calls.log"
+    state = {
+        "log": str(log), "session_id": "sess-abc123",
+        "sessions": [],
+        "supported": [
+            {"id": "claude-code", "label": "Claude Code",
+             "authStatus": "authorized"},
+            {"id": "codex", "label": "Codex",
+             "authStatus": "authorized"},
+            {"id": "devin", "label": "Devin",
+             "authStatus": "authorized"},
+        ],
+        "accounts": [dict(a) for a in tao.FAKE_ACCOUNTS] + [
+            {"id": "device-claude-2", "provider": "claude",
+             "device": True, "kind": "subscription",
+             "signedIn": True, "loggedIn": True}],
+        "agent_credentials": {"devin": "dev-cred-9f3a"},
+        "projects": {},
+    }
+    state_path.write_text(json.dumps(state))
+    monkeypatch.setenv("AO_BIN", str(script))
+    monkeypatch.setenv("AO_FAKE_STATE", str(state_path))
+    return tao.FakeAo(str(script), state_path, log)
+
+
+def _branch(att_id, head):
+    """The dedicated --branch spawn_worker passes for an attempt."""
+    return f"scopepilot/{att_id}/{head[:12]}"
+
+
+def _lock_row(conn, att_id):
+    return conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone()
+
+
+def _alerts(env, pid="p1"):
+    return [json.loads(r["payload"])["session_id"] for r in
+            env.conn.execute(
+                "SELECT payload FROM events"
+                " WHERE kind='ao.owner_alert' AND project_id=?",
+                (pid,))]
+
+
+def _quarantined_attempt(env, fake_ao, tmp_path, *, snapshot=True):
+    """The unresolved-spawn shape `ao resolve` exists for: claimed,
+    quarantined, NULL handle, (optionally) a persisted snapshot and a
+    novel live session sitting on its dedicated branch."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._quarantined_null_attempt(env, att_id)
+    branch = _branch(att_id, head)
+    if snapshot:
+        tao._record_snapshot(env, att_id, branch)
+    return att_id, branch
+
+
+# ------------------------- decision 3: the tick never binds
+
+
+def test_tick_never_binds_novel_session_on_quarantined_branch(
+        env, fake_ao, tmp_path):
+    """D-58 (3): a NOVEL session on a quarantined attempt's dedicated
+    branch produces ao.owner_alert — never external_handle (the old
+    candidate/bind pass would have bound it)."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["bound_sessions"] == []
+    assert st["unaccounted_sessions"] == ["sess-late"]
+    att = tao.attempt(env, att_id)
+    assert att["external_handle"] is None
+    assert att["state"] == "quarantined"
+    assert _alerts(env) == ["sess-late"]
+    # deduplicated: the second tick lists it again but warns once
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-late"]
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.owner_alert'"
+    ).fetchone()[0] == 1
+
+
+def test_tick_pending_suppression_for_inflight_spawn(
+        env, fake_ao, tmp_path):
+    """D-58 (3): the ONE suppression survives — a novel session on a
+    lock-held attempt's branch inside the resolve window is PENDING
+    (the spawn's own post-listing owns the bind): no alert, no bind."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    scan = ao_agent.detect_unaccounted_sessions(
+        env.conn, "p1", now=env.clock.now())
+    assert scan["bound"] == []
+    assert scan["unaccounted"] == []
+    att = tao.attempt(env, att_id)
+    assert att["external_handle"] is None
+    assert _lock_row(env.conn, att_id) is not None
+    assert _alerts(env) == []
+
+
+def test_tick_novel_session_on_running_attempt_without_lock_warns(
+        env, fake_ao, tmp_path):
+    """D-58 (3): the pending suppression needs an in-flight spawn — a
+    claimed 'running' attempt holding NO lock warns even inside the
+    resolve window."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    branch = _branch(att_id, head)
+    env.conn.execute(
+        "UPDATE attempts SET state='running', runner='ao',"
+        " external_handle=NULL WHERE attempt_id=?", (att_id,))
+    tao._record_snapshot(env, att_id, branch)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    # A fresh snapshot without a lock is not proof of an in-flight spawn.
+    scan = ao_agent.detect_unaccounted_sessions(
+        env.conn, "p1", now=env.clock.now())
+    assert scan["bound"] == [] and scan["unaccounted"] == ["sess-late"]
+    # The alert remains deduplicated after the window.
+    env.clock.advance(3600)
+    st = ao_agent.status(env.conn, "p1", now=env.clock.now())
+    assert st["unaccounted_sessions"] == ["sess-late"]
+    assert tao.attempt(env, att_id)["external_handle"] is None
+    assert _alerts(env) == ["sess-late"]
+
+
+# ------------------------- decision 4: ao resolve --session
+
+
+def test_resolve_session_binds_running(env, fake_ao, tmp_path):
+    """D-58 (4): `ao resolve --session` on a quarantined-NULL attempt
+    binds the verified novel session and resolves to 'running' while
+    fence+account are current — recording ao.session_bound via
+    'ao resolve'."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    out = ao_agent.resolve_attempt(
+        env.conn, att_id, session_id="sess-late", now=env.clock.now())
+    assert out == {"attempt_id": att_id, "resolution": "bound",
+                   "session_id": "sess-late", "state": "running"}
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-late"
+    assert tao.free_slots(env, "a1") == 0  # running keeps its slots
+    ev = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.session_bound'"
+        " AND attempt_id=?", (att_id,)).fetchone()
+    assert ev is not None
+    payload = json.loads(ev["payload"])
+    assert payload["session_id"] == "sess-late"
+    assert payload["via"] == "ao resolve"
+
+
+def test_resolve_session_on_lock_held_attempt(env, fake_ao, tmp_path):
+    """D-58 (4): a lock-held attempt (the crash window) resolves the
+    same way — the lock row is deleted inside the bind transaction."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.clock.advance(181)
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    out = ao_agent.resolve_attempt(
+        env.conn, att_id, session_id="sess-late", now=env.clock.now())
+    assert out["state"] == "running"
+    att = tao.attempt(env, att_id)
+    assert att["external_handle"] == "sess-late"
+    assert _lock_row(env.conn, att_id) is None
+
+
+def test_resolve_session_stale_fence_keeps_quarantine(
+        env, fake_ao, tmp_path):
+    """D-58 (4): fence revoked before the resolve (stop/handoff raced
+    the spawn) — the handle is recorded as evidence but the attempt
+    keeps its quarantine; it is never resurrected to 'running'."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    env.conn.execute(  # what stop/handoff does to the fence
+        "INSERT INTO fences (created_at) VALUES (?)",
+        (str(env.clock.now()),))
+    env.conn.execute(
+        "UPDATE tasks SET active_fence=(SELECT max(fence) FROM fences)"
+        " WHERE task_id='t1'")
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    out = ao_agent.resolve_attempt(
+        env.conn, att_id, session_id="sess-late", now=env.clock.now())
+    assert out["state"] == "quarantined"
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] == "sess-late"
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_resolve_session_refuses_every_unverified_id(
+        env, fake_ao, tmp_path):
+    """D-58 (4): each verification failure is a Conflict and NOTHING
+    is written — absent from the listing, terminated, orchestrator
+    role, wrong branch, wrong harness, or present in before_ids."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao._record_snapshot(  # re-record with a baseline holding sess-old
+        env, att_id, branch, before=["sess-old"])
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch),
+        tao.live_session("sess-dead", branch=branch, terminated=True),
+        tao.live_session("sess-orch", branch=branch,
+                         role="orchestrator"),
+        tao.live_session("sess-other-branch",
+                         branch="scopepilot/other/deadbeef1234"),
+        tao.live_session("sess-wrong-harness", branch=branch,
+                         harness="droid"),
+        tao.live_session("sess-old", branch=branch)])
+    for sid in ("sess-missing", "sess-dead", "sess-orch",
+                "sess-other-branch", "sess-wrong-harness", "sess-old"):
+        with pytest.raises(Conflict) as excinfo:
+            ao_agent.resolve_attempt(
+                env.conn, att_id, session_id=sid, now=env.clock.now())
+        assert sid in str(excinfo.value)
+        att = tao.attempt(env, att_id)
+        assert att["state"] == "quarantined"
+        assert att["external_handle"] is None
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='ao.session_bound'"
+    ).fetchone()[0] == 0
+
+
+def test_resolve_session_refuses_session_recorded_elsewhere(
+        env, fake_ao, tmp_path):
+    """D-58 (4): a session id already recorded on ANOTHER attempt can
+    never be bound twice."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.make_account(env, "a2", credential_ref="device-claude-2",
+                     grants=[("p1", "worker", "ao")])
+    tao.make_ao_task(env, "t2", "a2")
+    tao.insert_ao_attempt(env, "att-other", task_id="t2",
+                          state="running", account_id="a2", fence=2)
+    env.conn.execute(
+        "UPDATE attempts SET external_handle='sess-late'"
+        " WHERE attempt_id='att-other'")
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(
+            env.conn, att_id, session_id="sess-late",
+            now=env.clock.now())
+    assert tao.attempt(env, att_id)["external_handle"] is None
+
+
+def test_resolve_session_missing_snapshot_fails_closed(
+        env, fake_ao, tmp_path):
+    """D-58 (4): without the persisted ao.spawn_snapshot novelty is
+    unverifiable — --session refuses even when a matching live session
+    exists."""
+    att_id, branch = _quarantined_attempt(
+        env, fake_ao, tmp_path, snapshot=False)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    with pytest.raises(Conflict) as excinfo:
+        ao_agent.resolve_attempt(
+            env.conn, att_id, session_id="sess-late",
+            now=env.clock.now())
+    assert "snapshot" in str(excinfo.value)
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+
+
+def test_resolve_eligibility_refusals(env, fake_ao, tmp_path):
+    """D-58 (4): the seam exists ONLY for backend='ao' + NULL handle +
+    (quarantined OR lock-held) — every other shape is a Conflict and
+    no verification listing even runs."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+
+    # a recorded-handle attempt has nothing to resolve
+    tao.insert_ao_attempt(env, "att-bound", task_id="t1",
+                          state="running", account_id="a1", fence=2)
+    env.conn.execute(
+        "UPDATE attempts SET external_handle='sess-x'"
+        " WHERE attempt_id='att-bound'")
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, "att-bound",
+                                 session_id="sess-y",
+                                 now=env.clock.now())
+
+    # a reserved attempt holds no lock and is not quarantined
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-y",
+                                 now=env.clock.now())
+    # a claimed 'running' attempt without the lock is not eligible
+    env.conn.execute(
+        "UPDATE attempts SET state='running', runner='ao'"
+        " WHERE attempt_id=?", (att_id,))
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-y",
+                                 now=env.clock.now())
+    # a decision-parked claimed-NULL attempt: not quarantined, no lock
+    env.conn.execute(
+        "UPDATE attempts SET state='waiting_decision'"
+        " WHERE attempt_id=?", (att_id,))
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-y",
+                                 now=env.clock.now())
+    # a non-ao backend attempt is not eligible either
+    tao.helpers.make_task(env, "t2", selector=tao.helpers.exact("a1"),
+                          backend="fake")
+    tao.insert_ao_attempt(env, "att-fake", task_id="t2",
+                          state="quarantined", account_id="a1",
+                          backend="fake")
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, "att-fake",
+                                 session_id="sess-y",
+                                 now=env.clock.now())
+    assert not fake_ao.calls()
+
+
+# ------------------------- decision 4: ao resolve --none
+
+
+def test_resolve_none_releases_slots(env, fake_ao, tmp_path):
+    """D-58 (4)/F18-A5: `ao resolve --none` on a quarantined-NULL
+    attempt whose fresh listing shows ZERO novel sessions stops the
+    attempt and releases its slots in one transaction — the only
+    release path this shape has."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out == {"attempt_id": att_id, "resolution": "none",
+                   "state": "stopped"}
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "stopped"
+    assert tao.free_slots(env, "a1") == 1
+    # the pending intent is abandoned — a reconcile must not re-hold
+    # the freed slots as a pending quarantine
+    intent = env.conn.execute(
+        "SELECT status FROM dispatch_intents WHERE attempt_id=?",
+        (att_id,)).fetchone()
+    assert intent["status"] == "abandoned"
+    assert env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.resolved'"
+        " AND attempt_id=?", (att_id,)).fetchone() is not None
+    report = scheduler.reconcile(env.conn, {}, now=env.clock.now())
+    assert att_id not in report["quarantined"]
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_resolve_none_clears_lock_row(env, fake_ao, tmp_path):
+    """D-58 (4): --none on a lock-held attempt drops the lock row in
+    the same transaction — the project's spawn serialization frees."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.clock.advance(181)
+    tao._record_snapshot(env, att_id, _branch(att_id, head))
+    tao.set_live_sessions(fake_ao, [])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    assert _lock_row(env.conn, att_id) is None
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_resolve_none_novel_session_conflict_names_ids(
+        env, fake_ao, tmp_path):
+    """D-58 (4): a novel session on the attempt's branch in the fresh
+    listing refuses --none, naming the ids — nothing is written."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-n1", branch=branch),
+        tao.live_session("sess-n2", branch=branch)])
+    with pytest.raises(Conflict) as excinfo:
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert "sess-n1" in str(excinfo.value)
+    assert "sess-n2" in str(excinfo.value)
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_resolve_none_ignores_foreign_and_baseline_sessions(
+        env, fake_ao, tmp_path):
+    """D-58 (4): sessions on OTHER branches, orchestrator rows and
+    sessions already in before_ids do not block --none — only novel
+    sessions on the attempt's own branch do."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    env.conn.execute("DELETE FROM events WHERE kind='ao.spawn_snapshot'"
+                     " AND attempt_id=?", (att_id,))
+    tao._record_snapshot(env, att_id, branch, before=["sess-old"])
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-old", branch=branch),  # baseline
+        tao.live_session("sess-foreign", branch="ao/foreign/root"),
+        tao.live_session("sess-orch", branch=branch,
+                         role="orchestrator")])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_resolve_none_missing_snapshot_fails_closed(
+        env, fake_ao, tmp_path):
+    """D-58 (4)/F16: no persisted snapshot — the novelty rule cannot
+    be replayed, so --none refuses while ANY live session sits on the
+    attempt's derived branch+harness, and resolves only on a clean
+    listing."""
+    att_id, branch = _quarantined_attempt(
+        env, fake_ao, tmp_path, snapshot=False)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    with pytest.raises(Conflict) as excinfo:
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert "sess-late" in str(excinfo.value)
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+    assert tao.free_slots(env, "a1") == 0
+    # a session on a DIFFERENT branch is not the attempt's — the clean
+    # listing resolves
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-foreign", branch="ao/foreign/root")])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_resolve_requires_session_or_none(env, fake_ao, tmp_path):
+    """D-58 (4): bare resolve_attempt with neither selector is a
+    Conflict — an explicit operator choice is required."""
+    att_id, _ = _quarantined_attempt(env, fake_ao, tmp_path)
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, att_id,
+                                 now=env.clock.now())
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+
+
+# ------------------- decision 5: stop of a resolve-bound attempt
+
+
+def test_stop_resolve_bound_attempt_kills_confirms_releases(
+        env, fake_ao, tmp_path):
+    """D-58 (5): an attempt whose session was bound by `ao resolve`
+    keeps the D-44 stop contract — `ao session kill`, then a
+    confirming `ao session ls`, then release."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-late",
+                             now=env.clock.now())
+    calls_before = len(fake_ao.calls())
+    ao_agent.stop_session(env.conn, att_id, now=env.clock.now())
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "stopped"
+    assert tao.free_slots(env, "a1") == 1
+    calls = fake_ao.calls()[calls_before:]
+    kills = [c for c in calls if c[:2] == ["session", "kill"]]
+    assert kills == [["session", "kill", "sess-late",
+                      "--project", "p1"]]
+    kill_idx = calls.index(kills[0])
+    assert any(c[:2] == ["session", "ls"] for c in calls[kill_idx:])
+
+
+def test_stop_resolve_bound_zombie_keeps_quarantine(
+        env, fake_ao, tmp_path, monkeypatch):
+    """D-58 (5)/F6-A2: a kill that returns rc 0 but leaves the session
+    listed live keeps the resolve-bound attempt quarantined with its
+    slots held — release NEVER happens on a kill error."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-late",
+                             now=env.clock.now())
+    real_run_ao = ao_agent.run_ao
+
+    def zombie_kill(args, **kw):
+        if args[:2] == ["session", "kill"]:
+            return ""  # rc 0, but the session stays listed
+        return real_run_ao(args, **kw)
+
+    monkeypatch.setattr(ao_agent, "run_ao", zombie_kill)
+    with pytest.raises(Conflict):
+        ao_agent.stop_session(env.conn, att_id, now=env.clock.now())
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] == "sess-late"
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_stop_resolve_bound_kill_failure_keeps_quarantine(
+        env, fake_ao, tmp_path, monkeypatch):
+    """D-58 (5)/F6-A2: a kill that itself fails is unresolved even if
+    a later listing would show the session gone — Conflict, quarantine
+    kept, slots held."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-late",
+                             now=env.clock.now())
+
+    def failing(args, **kw):
+        if args[:2] == ["session", "kill"]:
+            raise ScopePilotError("ao session kill failed (rc=3)")
+        raise AssertionError("no other ao call may run")
+
+    monkeypatch.setattr(ao_agent, "run_ao", failing)
+    with pytest.raises(Conflict):
+        ao_agent.stop_session(env.conn, att_id, now=env.clock.now())
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_cli_resolve_session_end_to_end(env, fake_ao, tmp_path):
+    """D-58 (4): the `scopepilot ao resolve ATTEMPT --session ID`
+    subparser wires through to resolve_attempt — rc 0 and the attempt
+    resolves to 'running' with the session bound."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-late", branch=branch)])
+    assert cli.main(["--data-dir", env.data_dir, "ao", "resolve",
+                     att_id, "--session", "sess-late"]) == 0
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-late"
+
+
+def test_cli_resolve_none_end_to_end(env, fake_ao, tmp_path):
+    """D-58 (4): `scopepilot ao resolve ATTEMPT --none` releases the
+    quarantined-NULL attempt's slots — rc 0, state 'stopped'."""
+    att_id, _ = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [])
+    assert cli.main(["--data-dir", env.data_dir, "ao", "resolve",
+                     att_id, "--none"]) == 0
+    assert tao.attempt(env, att_id)["state"] == "stopped"
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_cli_resolve_conflict_is_rc2(env, fake_ao, tmp_path):
+    """D-58 (4): an ineligible attempt or a failed verification maps
+    to the standard error exit code."""
+    att_id, _ = _quarantined_attempt(env, fake_ao, tmp_path)
+    tao.set_live_sessions(fake_ao, [])
+    assert cli.main(["--data-dir", env.data_dir, "ao", "resolve",
+                     att_id, "--session", "sess-missing"]) == 2
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+
+
+def test_cli_resolve_requires_a_selector(env, fake_ao, tmp_path):
+    """D-58 (4): exactly one of --session/--none is required at the
+    argument level — argparse exits non-zero on neither or both."""
+    att_id, _ = _quarantined_attempt(env, fake_ao, tmp_path)
+    with pytest.raises(SystemExit):
+        cli.main(["--data-dir", env.data_dir, "ao", "resolve", att_id])
+    with pytest.raises(SystemExit):
+        cli.main(["--data-dir", env.data_dir, "ao", "resolve", att_id,
+                  "--session", "sess-x", "--none"])
+
+
+@pytest.mark.parametrize("state", ["running", "quarantined"])
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_fresh_spawn_lock_blocks_operator_resolution(env, fake_ao, tmp_path, state, mode):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    if state == "quarantined":
+        env.conn.execute("UPDATE attempts SET state='quarantined' WHERE attempt_id=?", (att_id,))
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    sessions = [] if mode == "none" else [tao.live_session("sess-late", branch=branch)]
+    tao.set_live_sessions(fake_ao, sessions)
+    kwargs = {"none": True} if mode == "none" else {"session_id": "sess-late"}
+    with pytest.raises(Conflict, match="(?i)(in.flight|resolve window|retry)"):
+        ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(), **kwargs)
+    assert _lock_row(env.conn, att_id) is not None
+    assert tao.free_slots(env, "a1") == 0
+    assert tao.attempt(env, att_id)["external_handle"] is None
+
+
+@pytest.mark.parametrize("payload", [[], {}, {"data": {}}, {"data": ["bad"]}])
+@pytest.mark.parametrize("operation", ["none", "kill"])
+def test_malformed_listing_never_releases_capacity(env, fake_ao, tmp_path, monkeypatch, payload, operation):
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    if operation == "kill":
+        env.conn.execute("UPDATE attempts SET external_handle='sess-late' WHERE attempt_id=?", (att_id,))
+    original = ao_agent.run_ao
+    def malformed(argv, **kwargs):
+        if argv[:2] == ["session", "ls"]:
+            return payload
+        if argv[:2] == ["session", "kill"]:
+            return ""  # successful kill; only confirmation is malformed
+        return original(argv, **kwargs)
+    monkeypatch.setattr(ao_agent, "run_ao", malformed)
+    with pytest.raises((Conflict, ScopePilotError)):
+        if operation == "none":
+            ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+        else:
+            ao_agent.ensure_session_dead(env.conn, att_id, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+
+
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_override_project_persisted_for_ambiguous_spawn_resolution(env, fake_ao, tmp_path, mode):
+    head, repo = tao._ao_env(env, fake_ao, tmp_path)
+    tao.add_ao_project(fake_ao, "other-project", repo)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tao.set_spawn_mode(fake_ao, "fail")
+    with pytest.raises(ScopePilotError):
+        ao_agent.spawn_worker(env.conn, att_id, project_id="other-project", now=env.clock.now())
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+    assert _lock_row(env.conn, att_id) is None
+    if mode == "none":
+        with pytest.raises(Conflict, match="sess-abc123"):
+            ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+        assert tao.free_slots(env, "a1") == 0
+    else:
+        result = ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123", now=env.clock.now())
+        assert result["session_id"] == "sess-abc123"
+    assert fake_ao.calls()[-1] == ["session", "ls", "--project", "other-project", "--json"]
+    if mode == "session":
+        ao_agent.stop_session(env.conn, att_id, now=env.clock.now())
+        assert ["session", "kill", "sess-abc123", "--project", "other-project"] in fake_ao.calls()
+        assert fake_ao.calls()[-1] == ["session", "ls", "--project", "other-project", "--json"]
+        assert tao.free_slots(env, "a1") == 1
+
+
+def test_tick_quarantined_lock_holder_is_pending(env, fake_ao, tmp_path):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.conn.execute("UPDATE attempts SET state='quarantined' WHERE attempt_id=?", (att_id,))
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    tao.set_live_sessions(fake_ao, [tao.live_session("sess-late", branch=branch)])
+    result = ao_agent.detect_unaccounted_sessions(env.conn, "p1", now=env.clock.now())
+    assert result["unaccounted"] == []
+    assert _alerts(env) == []
+
+
+def test_unparseable_lock_timestamp_fails_closed(env, fake_ao, tmp_path):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.conn.execute("UPDATE ao_spawn_lock SET claimed_at='invalid' WHERE attempt_id=?", (att_id,))
+    tao._record_snapshot(env, att_id, _branch(att_id, head))
+    with pytest.raises(Conflict):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+    assert _lock_row(env.conn, att_id) is not None
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_resolution_cannot_release_during_overlapping_spawn(
+        env, fake_ao, tmp_path, monkeypatch):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    entered, resume = threading.Event(), threading.Event()
+    real_run = ao_agent.run_ao
+    outcome = []
+
+    def paused_run(args, **kwargs):
+        if args[0] == "spawn":
+            entered.set()
+            if not resume.wait(10):
+                raise RuntimeError("test did not resume spawn")
+        return real_run(args, **kwargs)
+
+    def spawn():
+        conn = db.connect(env.data_dir)
+        try:
+            outcome.append(ao_agent.spawn_worker(
+                conn, att_id, now=env.clock.now()))
+        except Exception as exc:
+            outcome.append(exc)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(ao_agent, "run_ao", paused_run)
+    worker = threading.Thread(target=spawn)
+    worker.start()
+    try:
+        assert entered.wait(10), outcome
+        with pytest.raises(Conflict, match="in flight"):
+            ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                     now=env.clock.now())
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+    finally:
+        resume.set()
+        worker.join(15)
+    assert not worker.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], dict), outcome
+    assert tao.attempt(env, att_id)["external_handle"] == "sess-abc123"
+    assert tao.free_slots(env, "a1") == 0

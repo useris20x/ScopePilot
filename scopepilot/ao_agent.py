@@ -51,10 +51,14 @@ resolution replaces guessing.
 
 Status scans warn once per distinct UNKNOWN live session id —
 ``ao.owner_alert`` — including orchestrator-role rows and sessions on
-``scopepilot/`` branches that are not in-flight launch evidence. Only
-a session id recorded on a LIVE attempt is quiet; a recorded id on a
-terminal attempt whose session still lists live warns (leaked
-session).
+``scopepilot/`` branches (a branch-name match alone never suppresses
+the warning; the detection tick NEVER binds — binding happens only in
+``spawn_worker``'s post-spawn listing or via operator
+``scopepilot ao resolve``, D-58 decision 3). The single suppression is
+pending evidence of a still-in-flight spawn (fresh snapshot, lock held,
+inside the resolve window). Only a session id recorded
+on a LIVE attempt is quiet; a recorded id on a terminal attempt whose
+session still lists live warns (leaked session).
 
 All AO CLI calls go through run_ao(); no ao internals are touched. Fencing,
 slot and packet machinery is reused from scopepilot.scheduler, never
@@ -108,6 +112,7 @@ commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -119,7 +124,7 @@ from .errors import Conflict, FenceError, NotFound, ScopePilotError
 from .scheduler import (_account_active, _bump_task_fence,
                         _ensure_quarantined_slots, _release_and_finish,
                         _recycle_task_if_unclaimed, packet_digest,
-                        stop_attempt)
+                        release_slots, stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
 # (AO 0.15.6 --help: "Claude Code or Codex account id to start on").
@@ -228,11 +233,13 @@ def _session_ls(project_id):
     """Live AO sessions for a project via the documented read-only
     ``ao session ls --project <id> --json`` (AO 0.15.6 --help: the
     --json output is a {data, meta} envelope; without -a orchestrator
-    sessions are hidden). Returns the data rows that are dicts."""
+    sessions are hidden). Reject malformed envelopes, never infer absence."""
     data = run_ao(["session", "ls", "--project", project_id, "--json"],
                   parse_json=True)
-    rows = data.get("data", []) if isinstance(data, dict) else []
-    return [s for s in rows if isinstance(s, dict)]
+    if (not isinstance(data, dict) or not isinstance(data.get("data"), list)
+            or any(not isinstance(row, dict) for row in data["data"])):
+        raise ScopePilotError("ao session ls returned a malformed data envelope")
+    return data["data"]
 
 
 def _session_ids(project_id):
@@ -248,9 +255,9 @@ def status(conn, project_id, *, now=None):
     attempts, cross-checked against the documented read-only
     ``ao session ls --project <id> --json``. A live session ScopePilot
     did not launch is a WARNING only — one ``ao.owner_alert`` event per
-    distinct session id, no shadow attempt and no slot hold — while a
-    live session on an in-flight attempt's dedicated branch is bound as
-    spawn evidence (see detect_unaccounted_sessions)."""
+    distinct session id, no shadow attempt and no slot hold; the tick
+    never binds — the operator's ``ao resolve`` does (see
+    detect_unaccounted_sessions)."""
     scan = detect_unaccounted_sessions(conn, project_id, now=now)
     live = {s.get("id"): s for s in scan["sessions"]}
     sessions = []
@@ -371,6 +378,7 @@ def _spawn_snapshot(conn, attempt_id):
         t0 = None
     return {"branch": data.get("branch"),
             "harness": data.get("harness"),
+            "ao_project": data.get("ao_project"),
             "before_ids": set(data.get("before_ids") or []),
             "t0": t0}
 
@@ -397,35 +405,30 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
     the documented read-only ``ao session ls --project <id> --json``
     and compare them with recorded attempt handles.
 
-    - A live session on a QUARANTINED attempt's dedicated
-      ``scopepilot/<attempt>/<sha12>`` branch, running the bound
-      harness and NEW relative to the attempt's persisted pre-spawn
-      snapshot, is documented spawn EVIDENCE — exactly ONE such
-      session may bind (``_bind_session_evidence`` resolves a
-      quarantine only while fence and account stay current). Zero or
-      multiple novel matches keep the quarantine — the same ambiguity
-      rule ``spawn_worker`` applies, replayed after restarts (D-44).
-      Only quarantined attempts bind: a 'running' attempt's evidence
-      is still in flight — spawn_worker alone makes the exactly-one
-      decision, so a novel matching session is PENDING evidence while
-      its snapshot is inside the spawn-resolve window: the tick
-      neither binds it (a premature bind can be contradicted by the
-      final listing — F11 — and can be mistaken for the finished spawn
-      — F14) nor alerts on it. Once the window lapses the spawn
-      provably ended, and the session warns below.
-    - Every other live session ScopePilot did not launch is a WARNING
-      ONLY: one ``ao.owner_alert`` event per distinct session id. No
-      shadow attempts, no slot holds, no capacity accounting — an
-      unrecorded session id stays external evidence for the operator.
-      A ``scopepilot/`` branch name alone never suppresses the warning:
-      the named attempt must be genuinely in flight AND the session
-      novel (a preexisting or foreign session on the dedicated branch
-      still alerts exactly once). An orchestrator-role row is never
-      launch evidence either — our spawn is ``--kind worker`` — so an
-      unknown one warns like any other (D-44). Only a session id
-      recorded on a LIVE attempt is quiet: a recorded id on a terminal
-      attempt whose session still lists live is a leaked session and
-      warns (D-44).
+    D-58 decision 3: the tick NEVER binds — a session id is recorded
+    only by ``spawn_worker``'s own post-spawn listing (the
+    exactly-one-new-session rule) or by the operator's
+    ``scopepilot ao resolve``. Every live session ScopePilot did not
+    record is a WARNING ONLY: one ``ao.owner_alert`` event per
+    distinct session id — no shadow attempts, no slot holds, no
+    capacity accounting. A ``scopepilot/`` branch name alone never
+    suppresses the warning (F4): a novel session on a quarantined
+    attempt's dedicated branch alerts exactly once like any other —
+    it is evidence for the operator's ``ao resolve``, never an
+    automatic bind.
+
+    The ONE suppression: a session matching a still-in-flight spawn
+    stays PENDING — novel relative to the attempt's persisted
+    ``ao.spawn_snapshot``, on its dedicated branch with the spawned
+    harness, inside the spawn-resolve window, while the attempt
+    holds the spawn lock (F11/F12/F14:
+    the spawn's own post-listing owns the exactly-one decision, so a
+    healthy spawn's own session must not alert mid-bind). Once the
+    window lapses the spawn provably ended, and the session warns
+    like any other unaccounted one. An orchestrator-role row is never
+    evidence and warns too. Only a session id recorded on a LIVE
+    attempt is quiet: a recorded id on a terminal attempt whose
+    session still lists live is a leaked session and warns (D-44).
     """
     sessions = _session_ls(project_id)
     rows = conn.execute(
@@ -440,16 +443,13 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
     warned = _warned_session_ids(conn, project_id)
     out = {"scanned": len(sessions), "sessions": sessions,
            "unaccounted": [], "bound": []}
-    # First pass: candidate launch evidence per quarantined attempt —
-    # live sessions on the attempt's dedicated branch, running the
-    # spawned harness, whose id is absent from the persisted pre-spawn
-    # snapshot (the D-44 novelty rule). A stale or foreign session is
-    # never a candidate; neither is a session on an attempt that never
-    # reached its spawn snapshot. A session matching a 'running'
-    # attempt's fresh snapshot is the in-flight spawn's PENDING
-    # evidence — neither bound nor warned while spawn_worker owns the
-    # decision (F11/F12/F14).
-    candidates = {}
+    locked = {r[0] for r in conn.execute(
+        "SELECT attempt_id FROM ao_spawn_lock")}
+    # Pending spawn evidence: a NOVEL session on an in-flight attempt's
+    # dedicated branch+harness whose spawn may still be resolving —
+    # never bound by the tick, never alerted while in the window
+    # (F11/F12/F14). The lock-held clause covers a spawn still running
+    # in another process (or crashed holding the row).
     pending = set()
     for sess in sessions:
         sid = sess.get("id")
@@ -465,33 +465,15 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
                 or str(sess.get("branch") or "") != snap["branch"]
                 or sess.get("harness") != snap["harness"]):
             continue
-        if att["state"] == "running":
-            if (snap["t0"] is None
-                    or now is None
-                    or float(now) - snap["t0"]
-                    <= _SPAWN_RESOLVE_WINDOW_S):
-                pending.add(sid)
-            continue
-        candidates.setdefault(att["attempt_id"], []).append(sid)
-    bound_ids = set()
-    locked = {r[0] for r in conn.execute(
-        "SELECT attempt_id FROM ao_spawn_lock")}
-    for attempt_id, sids in candidates.items():
-        if attempt_id in locked:
-            # D-58/C4: the attempt still holds its spawn lock — `ao
-            # spawn` is in flight (or crashed holding it) and its own
-            # post-listing resolution owns this evidence. Keep the
-            # session pending: never bound by the tick, never alerted.
-            pending.update(sids)
-            continue
-        if len(sids) == 1 and _bind_session_evidence(
-                conn, by_id[attempt_id], sids[0], now):
-            bound_ids.add(sids[0])
-            out["bound"].append(sids[0])
+        in_window = (snap["t0"] is None or now is None
+                     or float(now) - snap["t0"]
+                     <= _SPAWN_RESOLVE_WINDOW_S)
+        if in_window and att["attempt_id"] in locked:
+            pending.add(sid)
     for sess in sessions:
         sid = sess.get("id")
         if (not sid or sess.get("isTerminated")
-                or sid in known or sid in bound_ids or sid in pending):
+                or sid in known or sid in pending):
             continue
         out["unaccounted"].append(sid)
         if sid not in warned:
@@ -505,77 +487,6 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
                               "branch": sess.get("branch")}),
                          now=now)
     return out
-
-
-def _bind_session_evidence(conn, att, session_id, now):
-    """Bind a documented ``ao session ls`` id to a QUARANTINED attempt:
-    record the handle under a state CAS. A 'running' attempt is bound
-    only by spawn_worker's own final listing — the tick never binds
-    in-flight evidence (F11/F12/F14). A quarantined attempt resolves
-    to running ONLY while its fence is still the task's active fence
-    and the bound account is still active — otherwise the session id
-    is recorded as evidence and the quarantine (with its slots) is
-    left for the operator (in-flight quarantine + fence preserved)."""
-    attempt_id = att["attempt_id"]
-    with tx(conn):
-        cur = conn.execute(
-            "SELECT state, external_handle FROM attempts"
-            " WHERE attempt_id=?", (attempt_id,)).fetchone()
-        if (cur is None or cur["external_handle"] is not None
-                or cur["state"] != "quarantined"):
-            return False
-        if conn.execute(
-                "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
-                (attempt_id,)).fetchone() is not None:
-            # D-58/C4: the attempt still holds its spawn lock — `ao
-            # spawn` may still be in flight (or crashed holding it),
-            # and the spawn's own post-listing resolution owns the
-            # bind. A tick bind here would free the lock mid-spawn and
-            # preempt that resolution, so the session stays unbound.
-            return False
-        other = conn.execute(
-            "SELECT attempt_id FROM attempts WHERE external_handle=?"
-            " AND attempt_id<>?", (session_id, attempt_id)).fetchone()
-        if other is not None:
-            record_event(conn, "ao.session_id_conflict", "coordinator",
-                         project_id=att["project_id"],
-                         attempt_id=attempt_id,
-                         payload=json.dumps(
-                             {"session_id": session_id,
-                              "recorded_on": other["attempt_id"]}),
-                         now=now)
-            return False
-        resolve = (_fence_current(conn, att)
-                   and _account_active(conn, att))
-        conn.execute(
-            "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
-            " state=?, updated_at=? WHERE attempt_id=?"
-            " AND external_handle IS NULL"
-            " AND state='quarantined'",
-            (session_id, now,
-             "running" if resolve else "quarantined",
-             str(now), attempt_id))
-        # The listing is resolved — the bound session IS the spawn's
-        # outcome — so the spawn lock frees in the same transaction
-        # (D-58); the recorded handle is the evidence an operator
-        # `ao resolve` would have bound by hand.
-        _clear_spawn_lock(conn, attempt_id)
-        conn.execute(
-            "UPDATE dispatch_intents SET status='launched'"
-            " WHERE attempt_id=? AND status='pending'", (attempt_id,))
-        if resolve:
-            conn.execute(
-                "UPDATE tasks SET status='in_progress' WHERE task_id=?"
-                " AND task_revision=? AND active_fence=?",
-                (att["task_id"], att["task_revision"], att["fence"]))
-        record_event(conn, "ao.session_bound", "coordinator",
-                     project_id=att["project_id"],
-                     attempt_id=attempt_id,
-                     payload=json.dumps(
-                         {"session_id": session_id,
-                          "via": "ao session ls branch evidence",
-                          "resolved": resolve}), now=now)
-        return True
 
 
 def _fence_current(conn, att):
@@ -646,7 +557,7 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
        (``_spawn_evidence``); zero or multiple new matches — or an
        unreachable listing — is an ambiguous outcome → quarantine,
        holding the slots, with ``ao.spawn_ambiguous`` recorded (the
-       detection tick re-binds when the session later surfaces).
+       tick warns; the operator binds it with ``ao resolve``).
     7. The session id replaces the NULL handle under a state CAS — if
        the attempt was stopped/revoked mid-flight, the live session id
        is recorded in an event instead of resurrecting the attempt.
@@ -858,6 +769,7 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                      project_id=att["project_id"], attempt_id=target_id,
                      payload=json.dumps(
                          {"branch": branch, "harness": chosen_harness,
+                          "ao_project": ao_project,
                           "before_ids": sorted(before_ids)}), now=now)
 
     try:
@@ -878,8 +790,8 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     # documented `ao session ls` row on this attempt's dedicated
     # branch that is NEW relative to the pre-spawn snapshot; zero or
     # multiple new matches is an ambiguous response → quarantine,
-    # holding the slots (the detection tick re-binds when the session
-    # later surfaces).
+    # holding the slots (the tick warns; the operator binds it with
+    # `ao resolve`).
     try:
         session_id = _spawn_evidence(ao_project, branch, chosen_harness,
                                      before_ids)
@@ -888,12 +800,14 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         raise
 
     with tx(conn):
-        # The detection tick never binds 'running' attempts — a CAS
-        # miss here can only mean the attempt genuinely left 'running'
-        # (stop/revoke/handoff raced the spawn): the session this
-        # listing selected is then unowned evidence, not our handle
-        # (F11/F12/F14). Either way the listing is resolved, so the
-        # project's spawn lock frees in this same transaction (D-58).
+        # The detection tick never binds — a CAS miss here means the
+        # attempt genuinely left 'running' (stop/revoke/handoff raced
+        # the spawn) OR the operator's `ao resolve` already bound this
+        # same session: the first is unowned evidence, the second is
+        # a recorded resolution — distinguishable by the handle now
+        # on the row (F11/F12/F14). Either way the listing is
+        # resolved, so the project's spawn lock frees in this same
+        # transaction (D-58).
         _clear_spawn_lock(conn, target_id)
         cur = conn.execute(
             "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
@@ -901,6 +815,29 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             " AND external_handle IS NULL",
             (session_id, now, str(now), target_id))
         recorded = cur.rowcount == 1
+        if not recorded:
+            already = conn.execute(
+                "SELECT state, external_handle FROM attempts"
+                " WHERE attempt_id=?", (target_id,)).fetchone()
+            if (already is not None
+                    and already["external_handle"] == session_id):
+                # `ao resolve` bound the very session this listing
+                # selected while the spawn was in flight — the outcome
+                # is recorded; no orphan to report. Keep whatever
+                # state the operator resolution left (running or
+                # quarantined-with-handle).
+                conn.execute(
+                    "UPDATE dispatch_intents SET status='launched'"
+                    " WHERE attempt_id=? AND status='pending'",
+                    (target_id,))
+                return {"attempt_id": target_id,
+                        "source_attempt_id": attempt_id,
+                        "session_id": session_id,
+                        "state": already["state"],
+                        "project_id": ao_project,
+                        "harness": chosen_harness, "branch": branch,
+                        "base_branch": base_branch, "account_id": acct,
+                        "ao_account": ao_acct}
         if recorded:
             conn.execute(
                 "UPDATE dispatch_intents SET status='launched'"
@@ -1225,7 +1162,8 @@ def ensure_session_dead(conn, attempt_id, *, now=None):
         # Unclaimed, reserved and terminal attempts return early
         # inside.
         return ensure_no_live_session(conn, attempt_id, now=now)
-    project_id = att["project_id"]
+    snap = _spawn_snapshot(conn, attempt_id)
+    project_id = (snap or {}).get("ao_project") or att["project_id"]
     try:
         run_ao(["session", "kill", session_id, "--project",
                 project_id])
@@ -1329,7 +1267,7 @@ def ensure_no_live_session(conn, attempt_id, *, now=None):
                          "spawn_snapshot": _spawn_snapshot(
                              conn, attempt_id) is not None}), now=now)
     if bound is not None:
-        # A detection-tick bind interleaved between the read and the
+        # An `ao resolve` bind interleaved between the read and the
         # transaction — the now-recorded session is still live; route
         # the recorded-session contract (kill + confirm) instead.
         return ensure_session_dead(conn, attempt_id, now=now)
@@ -1394,6 +1332,264 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
             payload=json.dumps(
                 {"session_id": att["external_handle"],
                  "final_state": final_state}), now=now)
+
+
+def _check_resolve_lock(lock, attempt_id, now):
+    if lock is None:
+        return
+    try:
+        claimed = float(lock["claimed_at"])
+        current = float(now)
+        stale = (math.isfinite(claimed) and math.isfinite(current)
+                 and current - claimed > _SPAWN_RESOLVE_WINDOW_S)
+    except (TypeError, ValueError, OverflowError):
+        stale = False
+    if not stale:
+        raise Conflict(
+            f"attempt {attempt_id}: spawn may still be in flight or its "
+            "lock timestamp is invalid; retry after the resolve window")
+
+
+def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
+                    now=None):
+    """D-58 decision 4: the operator ``scopepilot ao resolve`` seam —
+    the ONLY way a lock-held or quarantined-NULL-handle AO attempt
+    resolves (F18/A5). Eligibility: backend 'ao', no recorded session
+    handle, and either 'quarantined' or holding the per-AO-project
+    spawn lock — anything else is a Conflict.
+
+    ``--session ID``: verify in a FRESH
+    ``ao session ls --project P --json`` that ID is present, live,
+    non-orchestrator, on the attempt's dedicated branch running the
+    spawned harness, and ABSENT from the persisted
+    ``ao.spawn_snapshot`` before_ids — then bind under CAS: resolve to
+    'running' only while fence and account stay current, else keep
+    'quarantined' with the handle recorded; the lock row is deleted in
+    the same transaction. Any verification failure is a Conflict —
+    nothing is written.
+
+    ``--none``: the fresh listing must show ZERO novel sessions for
+    the attempt's branch (non-orchestrator, branch+harness match, id
+    absent from before_ids); a missing snapshot fails closed — the
+    listing must show zero live sessions on the derived
+    branch+harness AT ALL. Then in ONE transaction the lock row is
+    deleted, the attempt moves to 'stopped' and its slots release —
+    the only path that frees a quarantined-NULL attempt's slots. A
+    novel match is a Conflict naming the ids."""
+    att = conn.execute(
+        "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if att is None:
+        raise NotFound(f"attempt {attempt_id}")
+    if att["backend"] != "ao":
+        raise Conflict(
+            f"attempt {attempt_id} is backend {att['backend']}, not ao")
+    if att["external_handle"] is not None:
+        raise Conflict(
+            f"attempt {attempt_id} already has recorded session "
+            f"{att['external_handle']} — nothing to resolve")
+    if now is None:
+        now = time.time()
+    lock = conn.execute(
+        "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if att["state"] != "quarantined" and lock is None:
+        raise Conflict(
+            f"attempt {attempt_id} is {att['state']} and holds no "
+            "spawn lock — `ao resolve` applies only to a quarantined "
+            "AO attempt or one holding the per-AO-project spawn lock")
+    _check_resolve_lock(lock, attempt_id, now)
+    snap = _spawn_snapshot(conn, attempt_id)
+    ao_project = ((snap or {}).get("ao_project")
+                  or (lock["project_id"] if lock else None)
+                  or att["project_id"])
+    try:
+        sessions = _session_ls(ao_project)
+    except ScopePilotError as e:
+        raise Conflict(
+            f"attempt {attempt_id}: the verification listing "
+            f"(ao session ls --project {ao_project}) failed: {e}")
+    if none:
+        return _resolve_none(conn, att, attempt_id, sessions, now)
+    if not session_id:
+        raise Conflict("resolve requires --session ID or --none")
+    return _resolve_session(conn, att, attempt_id, session_id,
+                            sessions, now)
+
+
+def _resolve_session(conn, att, attempt_id, session_id, sessions, now):
+    """`ao resolve --session`: verify the named session against a fresh
+    listing and the persisted spawn snapshot, then bind it under CAS."""
+    snap = _spawn_snapshot(conn, attempt_id)
+    if snap is None or not snap["branch"]:
+        raise Conflict(
+            f"attempt {attempt_id}: no persisted ao.spawn_snapshot — "
+            "the session's novelty cannot be verified; refusing "
+            "--session (fail closed)")
+    sess = next((s for s in sessions if s.get("id") == session_id), None)
+    if sess is None:
+        raise Conflict(
+            f"session {session_id} is absent from the fresh "
+            "`ao session ls`")
+    if sess.get("isTerminated"):
+        raise Conflict(f"session {session_id} is terminated")
+    if sess.get("role") == "orchestrator":
+        raise Conflict(
+            f"session {session_id} is an orchestrator session — our "
+            "spawn is --kind worker")
+    if str(sess.get("branch") or "") != snap["branch"]:
+        raise Conflict(
+            f"session {session_id} is on branch {sess.get('branch')!r},"
+            f" not the attempt's {snap['branch']!r}")
+    if sess.get("harness") != snap["harness"]:
+        raise Conflict(
+            f"session {session_id} runs harness {sess.get('harness')},"
+            f" not the spawned {snap['harness']}")
+    if session_id in snap["before_ids"]:
+        raise Conflict(
+            f"session {session_id} is in the persisted pre-spawn "
+            "snapshot — it predates this spawn and is not evidence")
+    with tx(conn):
+        cur = conn.execute(
+            "SELECT state, external_handle FROM attempts"
+            " WHERE attempt_id=?", (attempt_id,)).fetchone()
+        lock = conn.execute(
+            "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+            (attempt_id,)).fetchone()
+        _check_resolve_lock(lock, attempt_id, now)
+        locked = lock is not None
+        if (cur is None or cur["external_handle"] is not None
+                or (cur["state"] != "quarantined" and not locked)):
+            raise Conflict(
+                f"attempt {attempt_id} resolved concurrently "
+                f"(state={None if cur is None else cur['state']})")
+        other = conn.execute(
+            "SELECT attempt_id FROM attempts WHERE external_handle=?"
+            " AND attempt_id<>?", (session_id, attempt_id)).fetchone()
+        if other is not None:
+            raise Conflict(
+                f"session {session_id} is already recorded on attempt "
+                f"{other['attempt_id']} — refusing to bind it twice")
+        resolve = (_fence_current(conn, att)
+                   and _account_active(conn, att))
+        conn.execute(
+            "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
+            " state=?, updated_at=? WHERE attempt_id=?"
+            " AND external_handle IS NULL",
+            (session_id, now,
+             "running" if resolve else "quarantined",
+             str(now), attempt_id))
+        # The listing is resolved — the bound session IS the spawn's
+        # outcome — so the spawn lock frees in the same transaction.
+        _clear_spawn_lock(conn, attempt_id)
+        conn.execute(
+            "UPDATE dispatch_intents SET status='launched'"
+            " WHERE attempt_id=? AND status='pending'", (attempt_id,))
+        if resolve:
+            conn.execute(
+                "UPDATE tasks SET status='in_progress' WHERE task_id=?"
+                " AND task_revision=? AND active_fence=?",
+                (att["task_id"], att["task_revision"], att["fence"]))
+        record_event(conn, "ao.session_bound", "operator",
+                     project_id=att["project_id"],
+                     attempt_id=attempt_id,
+                     payload=json.dumps(
+                         {"session_id": session_id,
+                          "via": "ao resolve",
+                          "resolved": resolve}), now=now)
+    return {"attempt_id": attempt_id, "resolution": "bound",
+            "session_id": session_id,
+            "state": "running" if resolve else "quarantined"}
+
+
+def _resolve_none(conn, att, attempt_id, sessions, now):
+    """`ao resolve --none`: the operator asserts the spawn produced no
+    session — verified against a FRESH listing, then the attempt stops
+    and its slots release in one transaction (the only release path a
+    quarantined-NULL attempt has)."""
+    snap = _spawn_snapshot(conn, attempt_id)
+    if snap is not None and snap["branch"]:
+        novel = sorted(
+            s["id"] for s in sessions
+            if s.get("id") and not s.get("isTerminated")
+            and s.get("role") != "orchestrator"
+            and str(s.get("branch") or "") == snap["branch"]
+            and s.get("harness") == snap["harness"]
+            and s["id"] not in snap["before_ids"])
+        if novel:
+            raise Conflict(
+                f"attempt {attempt_id}: `ao session ls` shows novel "
+                f"live session(s) {novel} on branch {snap['branch']} — "
+                "bind one with --session or kill it; refusing --none")
+    else:
+        # Missing snapshot (the claim->snapshot crash window, F16):
+        # the novelty rule cannot be replayed, so fail closed — refuse
+        # unless the listing shows ZERO live sessions on the attempt's
+        # branch+harness at all.
+        starting = att["checkpoint_sha"] or att["base_sha"]
+        if not starting:
+            raise Conflict(
+                f"attempt {attempt_id}: no persisted ao.spawn_snapshot "
+                "and no base/checkpoint SHA — the attempt's branch "
+                "cannot be derived; refusing --none (fail closed)")
+        acct = conn.execute(
+            "SELECT harness FROM accounts WHERE account_id=?",
+            (att["account_id"],)).fetchone() if att["account_id"] else None
+        harness = acct["harness"] if acct else None
+        branch = _worker_branch(attempt_id, starting)
+        live = sorted(
+            s["id"] for s in sessions
+            if s.get("id") and not s.get("isTerminated")
+            and str(s.get("branch") or "") == branch
+            and (harness is None or s.get("harness") == harness))
+        if live:
+            raise Conflict(
+                f"attempt {attempt_id}: no persisted ao.spawn_snapshot "
+                f"and `ao session ls` still lists live session(s) "
+                f"{live} on branch {branch} — refusing --none "
+                "(fail closed)")
+    with tx(conn):
+        cur = conn.execute(
+            "SELECT state, external_handle FROM attempts"
+            " WHERE attempt_id=?", (attempt_id,)).fetchone()
+        lock = conn.execute(
+            "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+            (attempt_id,)).fetchone()
+        _check_resolve_lock(lock, attempt_id, now)
+        locked = lock is not None
+        if (cur is None or cur["external_handle"] is not None
+                or (cur["state"] != "quarantined" and not locked)):
+            raise Conflict(
+                f"attempt {attempt_id} resolved concurrently "
+                f"(state={None if cur is None else cur['state']})")
+        _clear_spawn_lock(conn, attempt_id)
+        # the spawn is resolved as 'nothing launched' — the pending
+        # intent must die with it or _restore_pending_quarantines
+        # would re-hold the freed slots
+        conn.execute(
+            "UPDATE dispatch_intents SET status='abandoned'"
+            " WHERE attempt_id=? AND status='pending'", (attempt_id,))
+        if _fence_current(conn, att):
+            # revoke submission authority while it is still ours —
+            # mirrors stop_attempt
+            _bump_task_fence(
+                conn, att["task_id"], att["task_revision"], now)
+        conn.execute(
+            "UPDATE attempts SET state='stopped', updated_at=?"
+            " WHERE attempt_id=?", (str(now), attempt_id))
+        # 'stopped' + NULL handle + no lock row: the D-58 release guard
+        # no longer blocks this attempt — the operator's verified
+        # listing IS the resolution
+        release_slots(conn, attempt_id)
+        if att["account_id"]:
+            accounts.record_attempt_usage(conn, att, now)
+        _recycle_task_if_unclaimed(
+            conn, att["task_id"], att["task_revision"], attempt_id)
+        record_event(conn, "ao.resolved", "operator",
+                     project_id=att["project_id"], attempt_id=attempt_id,
+                     payload=json.dumps({"resolution": "none"}), now=now)
+    return {"attempt_id": attempt_id, "resolution": "none",
+            "state": "stopped"}
 
 
 def _ao_account(conn, chosen_harness, acct_row, ao_account):
