@@ -1,20 +1,28 @@
-"""Integration tests for Orchestrator.inc (AO) support (M9, AC-5, AC-6).
+"""Integration tests for Orchestrator.inc (AO) support (M9D re-plan,
+owner decision D-41, correction D-44).
 
-AC-5: ``test_ac5_cli_ao_enable_status_spawn_worker_disable`` runs the
-REAL ``python3 -m scopepilot`` CLI end to end — ``ao enable`` ->
-``ao status`` -> ``ao spawn-worker`` -> ``ao disable`` — against a fake
-``ao`` executable (AO_BIN) that records every argv call and answers
-from a JSON state file modelling the verified AO 0.15.6 surface. No
-live AO daemon or ~/.ao state is touched.
+AO 0.15.6 is the WORKER RUNTIME ONLY — the orchestrator-mode surface
+(``ao enable``/``ao disable``, config snapshot/restore) is gone, so
+``test_d44_cli_ao_spawn_worker_status_stop`` drives the remaining real
+CLI end to end — ``ao spawn-worker`` -> ``ao status`` ->
+``attempt stop`` — against a fake ``ao`` executable (AO_BIN) that
+records every argv call and answers from a JSON state file modelling
+the verified AO 0.15.6 surface. No live AO daemon or ~/.ao state is
+touched. The test proves the D-44 evidence chain through the real CLI:
+spawn stdout is never parsed (the session id is bound from
+``ao session ls``), and the recorded-session stop runs
+``ao session kill`` followed by a confirmation listing before slots
+are released.
 
-``test_ac5_live_ao_status_scopepilot_readonly`` is opt-in
+``test_live_ao_status_scopepilot_readonly`` is opt-in
 (``@pytest.mark.live``): it runs ``scopepilot ao status scopepilot``
-against the real installed ``ao``. It is strictly read-only — ``ao
-status`` performs ``ao project get`` and nothing else; no set-config,
-no spawn, no ~/.ao mutation.
+against the real installed ``ao``. It is strictly read-only —
+``ao session ls`` and nothing else; no spawn, no kill, no ~/.ao
+mutation.
 
 AC-6 (README "Use ScopePilot from Orchestrator.inc") is documentation,
-not a test.
+not a test. The full AO integration flow is a dependent task and is
+deliberately not asserted here.
 """
 import json
 import os
@@ -30,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import helpers
 import test_ao_agent as tao
-from scopepilot import ao_agent, gitops
+from scopepilot import gitops
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -78,99 +86,87 @@ def run_cli(data_dir, *argv):
 
 
 @pytest.mark.integration
-def test_ac5_cli_ao_enable_status_spawn_worker_disable(
-        env, fake_ao, tmp_path):
-    """AC-5: the real CLI drives enable -> status -> spawn-worker ->
-    disable end to end against the fake `ao` recording calls."""
+def test_d44_cli_ao_spawn_worker_status_stop(env, fake_ao, tmp_path):
+    """D-44/AC-1/AC-2: the real CLI drives spawn-worker -> status ->
+    attempt stop against the fake `ao` — session id bound from
+    `ao session ls` (never stdout), stop runs `ao session kill` +
+    confirmation before releasing."""
     # AO project 'p1' is backed by a real repo holding the attempt base.
     _, head, seed = helpers.make_repo(tmp_path)
     tao.add_ao_project(fake_ao, "p1", seed)
-    original_cfg = fake_ao.get_config("p1")
-    # ScopePilot-side state: enrolled devin account, ao task, queued attempt.
-    tao.make_account(env, "a1", harness="devin",
-                     grants=[("p1", "worker", "ao")])
+    tao._sync_ao_repos(env)
+    tao.make_account(env, "a1", grants=[("p1", "worker", "ao")])
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
-    tao.insert_ao_attempt(env, "att1", account_id="a1", base_sha=head,
-                          fence=7)
+    att_id = tao.reserve_attempt(env)
 
-    # --- enable -------------------------------------------------------
-    r = run_cli(env.data_dir, "ao", "enable", "p1")
+    # --- spawn-worker -------------------------------------------------
+    r = run_cli(env.data_dir, "ao", "spawn-worker", att_id)
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
-    assert out["enabled"] is True
+    assert out["session_id"] == "sess-abc123"
+    assert out["state"] == "running"
     assert out["harness"] == "claude-code"
-    assert out["rules_file"] == ao_agent.DEFAULT_REPO_RULES_RELPATH
-    rules = Path(seed) / ao_agent.DEFAULT_REPO_RULES_RELPATH
-    assert rules.is_file()
-    assert rules.read_text() == \
-        ao_agent.RULES_TEMPLATE_PATH.read_text()
-    cfg = fake_ao.get_config("p1")
-    assert cfg["orchestrator"]["agent"] == "claude-code"
-    assert cfg["orchestratorRulesFile"] == \
-        ao_agent.DEFAULT_REPO_RULES_RELPATH
-    # unrelated saved config preserved through the CLI path
-    assert cfg["orchestrator"]["agentConfig"] == {"x": 1}
-    assert cfg["worker"] == original_cfg["worker"]
-    assert cfg["customKey"] == original_cfg["customKey"]
+    spawn = fake_ao.spawn_calls()
+    assert len(spawn) == 1
+    assert spawn[0][:3] == ["spawn", "--project", "p1"]
+    assert spawn[0][spawn[0].index("--kind") + 1] == "worker"
+    assert spawn[0][spawn[0].index("--harness") + 1] == "claude-code"
+    assert spawn[0][spawn[0].index("--account") + 1] == "device-claude"
+    assert spawn[0][spawn[0].index("--branch") + 1] == \
+        f"scopepilot/{att_id}/{head[:12]}"
+    assert spawn[0][spawn[0].index("--base") + 1] == \
+        f"scopepilot/{att_id}-base"
+    # base ref published in the AO project's own repository
+    assert gitops.rev_parse_or_none(seed, f"scopepilot/{att_id}-base") \
+        == head
+    att = helpers.attempt_row(env, att_id)
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-abc123"
+    assert att["runner"] == "ao"
 
     # --- status --------------------------------------------------------
     r = run_cli(env.data_dir, "ao", "status", "p1")
     assert r.returncode == 0, r.stderr
     st = json.loads(r.stdout)
-    assert st["enabled"] is True
-    assert st["orchestrator_agent"] == "claude-code"
-    assert st["rules_file"] == ao_agent.DEFAULT_REPO_RULES_RELPATH
-    assert st["repo_path"] == str(seed)
+    assert st["project_id"] == "p1"
+    assert st["sessions"] == [{
+        "attempt_id": att_id, "session_id": "sess-abc123",
+        "state": "running", "account_id": "a1", "live": True,
+        "harness": "claude-code",
+        "branch": f"scopepilot/{att_id}/{head[:12]}"}]
+    assert st["unaccounted_sessions"] == []
 
-    # --- spawn-worker --------------------------------------------------
-    r = run_cli(env.data_dir, "ao", "spawn-worker", "att1")
+    # --- attempt stop: kill + confirm, then release --------------------
+    r = run_cli(env.data_dir, "attempt", "stop", "--id", att_id)
     assert r.returncode == 0, r.stderr
-    out = json.loads(r.stdout)
-    assert out["session_id"] == "sess-abc123"
-    assert out["state"] == "running"
-    assert out["harness"] == "devin"
-    spawn = fake_ao.spawn_calls()
-    assert len(spawn) == 1
-    assert spawn[0][:3] == ["spawn", "--project", "p1"]
-    assert spawn[0][spawn[0].index("--kind") + 1] == "worker"
-    assert spawn[0][spawn[0].index("--harness") + 1] == "devin"
-    assert spawn[0][spawn[0].index("--branch") + 1].startswith(
-        "scopepilot/att1/")
-    assert spawn[0][spawn[0].index("--base") + 1] == "scopepilot/att1-base"
-    # base ref published in the AO project's own repository
-    assert gitops.rev_parse_or_none(seed, "scopepilot/att1-base") == head
-    att = helpers.attempt_row(env, "att1")
-    assert att["state"] == "running"
-    assert att["external_handle"] == "sess-abc123"
-    assert att["runner"] == "ao"
-
-    # --- disable -------------------------------------------------------
-    r = run_cli(env.data_dir, "ao", "disable", "p1")
-    assert r.returncode == 0, r.stderr
-    out = json.loads(r.stdout)
-    assert out["enabled"] is False
-    assert fake_ao.get_config("p1") == original_cfg
-    r = run_cli(env.data_dir, "ao", "status", "p1")
-    assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["enabled"] is False
-
-    # recorded AO call sequence: exactly one spawn, field-flag
-    # set-config on both enable and restore — AO 0.15.6 exposes no
-    # config revision/CAS, so --config-json (a whole-config replace
-    # that would erase a racing external write) is never sent
+    att = helpers.attempt_row(env, att_id)
+    assert att["state"] == "stopped"
+    kills = [c for c in fake_ao.calls()
+             if c[:2] == ["session", "kill"]]
+    assert kills == [["session", "kill", "sess-abc123",
+                      "--project", "p1"]]
+    # the confirmation listing ran after the kill
     calls = fake_ao.calls()
-    assert sum(1 for c in calls if c and c[0] == "spawn") == 1
-    sc = [c for c in calls if c[:2] == ["project", "set-config"]]
-    assert len(sc) == 2
-    assert all("--orchestrator-agent" in c for c in sc)
-    assert not any("--config-json" in c for c in sc)
+    kill_idx = calls.index(kills[0])
+    assert any(c[:2] == ["session", "ls"] for c in calls[kill_idx:])
+
+    # recorded AO call sequence: only the allowed runtime verbs —
+    # spawn, session ls, session kill — never a set-config,
+    # --config-json or --clear argv
+    allowed = {("spawn",), ("session", "ls"), ("session", "kill")}
+    for c in calls:
+        head_args = tuple(c[:2]) if c[:1] == ["session"] else tuple(c[:1])
+        assert head_args in allowed
+        assert "set-config" not in c
+        assert "--config-json" not in c
+        assert "--clear" not in c
 
 
 @pytest.mark.live
-def test_ac5_live_ao_status_scopepilot_readonly(tmp_path, monkeypatch):
-    """AC-5 (live): `scopepilot ao status scopepilot` against the real
-    installed `ao`. Read-only: status performs `ao project get` only —
-    no set-config, no spawn, no ~/.ao mutation."""
+def test_live_ao_status_scopepilot_readonly(tmp_path, monkeypatch):
+    """Live (opt-in): `scopepilot ao status scopepilot` against the real
+    installed `ao`. Read-only: status performs `ao session ls` only —
+    no spawn, no kill, no ~/.ao mutation."""
     monkeypatch.delenv("AO_BIN", raising=False)
     ao = shutil.which("ao")
     if ao is None:
@@ -183,7 +179,7 @@ def test_ac5_live_ao_status_scopepilot_readonly(tmp_path, monkeypatch):
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     assert out["project_id"] == "scopepilot"
-    assert isinstance(out["enabled"], bool)
-    assert "orchestrator_agent" in out
-    assert "rules_file" in out
-    assert out["repo_path"]
+    assert isinstance(out["sessions"], list)
+    assert isinstance(out["scanned_sessions"], int)
+    assert isinstance(out["unaccounted_sessions"], list)
+    assert isinstance(out["bound_sessions"], list)

@@ -1,238 +1,113 @@
-"""Orchestrator.inc (AO) integration: make ScopePilot the orchestrating
-agent of an AO project and spawn supervised worker sessions.
+"""Orchestrator.inc (AO) integration: AO 0.15.6 is the WORKER RUNTIME
+ONLY (M9D re-plan, owner decision D-41). ScopePilot launches supervised
+worker sessions through the documented ``ao spawn``, audits live
+sessions through the read-only ``ao session ls``, and terminates a
+recorded session through ``ao session kill`` — the complete allowed
+runtime command set. The orchestrator-mode machinery
+(``ao enable|disable``, the config snapshot/restore and the packaged
+rules template) was removed: no code path here builds a
+``project set-config``, ``--config-json`` or ``--clear`` argv and no AO
+project config is ever written. No OTHER AO command is invoked at
+runtime either — ``ao project get``, ``ao agent ls`` and
+``ao account ls`` are gone: there is no documented runtime need for
+them, so every AO call ScopePilot makes is one of the three allowed
+verbs.
+
+Spawn evidence is a SET DIFF (D-44): the live session ids are
+snapshotted with ``ao session ls`` immediately before ``ao spawn`` runs
+and listed again after; exactly ONE NEW live session on the attempt's
+dedicated ``--branch`` running the bound harness binds as the session
+id. A preexisting session on that branch is never evidence (it was
+seen before our spawn ran); zero or multiple new matches are an
+ambiguous outcome — the attempt quarantines holding its slots and an
+``ao.spawn_ambiguous`` event is recorded. Spawn stdout is never parsed.
+
+Stopping a recorded-session attempt is kill-then-confirm (D-44):
+``ao session kill <id>`` is invoked, then ``ao session ls`` must show
+the session absent or terminated before slots are released. A kill
+that cannot be confirmed dead — the listing still shows the session
+live, or the confirmation itself fails — quarantines the attempt,
+retaining its slots. The CLI stop/handoff/revoke/decision paths route
+through ``ensure_session_dead`` so no release can bypass it;
+scheduler.reconcile is already fail-closed for AO (no 'ao' runner is
+ever registered, so an AO attempt's probe is always "unknown" →
+quarantine, never release).
+
+Status scans warn once per distinct UNKNOWN live session id —
+``ao.owner_alert`` — including orchestrator-role rows and sessions on
+``scopepilot/`` branches that are not in-flight launch evidence. Only
+a session id recorded on a LIVE attempt is quiet; a recorded id on a
+terminal attempt whose session still lists live warns (leaked
+session).
 
 All AO CLI calls go through run_ao(); no ao internals are touched. Fencing,
-slot and attach logic is reused from scopepilot.handoff/scheduler, never
+slot and packet machinery is reused from scopepilot.scheduler, never
 duplicated.
 
 Verified AO 0.15.6 CLI surface (binary: ~/.local/bin/ao, version 0.15.6
-commit 65dfabd449b9, evidence captured 2026-11-28):
+commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
 
-- ``ao project get <id> --json`` — CONFIRMED against the live daemon:
-  ``{"status": "ok", "project": {"id": "...", "name": "...", "kind":
-  "single_repo", "path": "/abs/repo/path", "repo": "<url>",
-  "defaultBranch": "main", "agent": "claude-code", "config":
-  {"containerReap": {}, "agentConfig": {}, "worker": {"agent": "devin",
-  "agentConfig": {}}, "orchestrator": {"agent": "devin", "agentConfig":
-  {}}, "trackerIntake": {}}}}``.
-- ``ao agent ls --json`` — CONFIRMED live: ``{"supported": [{"id":
-  "claude-code", "label": "Claude Code", "authStatus": "authorized"},
-  ...]}``; authStatus values observed: "authorized", "unknown".
-- ``ao account ls --json`` — CONFIRMED live: ``{"accounts": [{"id":
-  "device-claude", "provider": "claude", "device": true, "kind":
-  "subscription", "default": true, "signedIn": false, "loggedIn": true},
-  {"id": "device-codex", "provider": "codex", ...}]}``. Only Claude Code
-  and Codex subscription accounts exist (command help: "List Claude Code
-  and Codex subscription accounts").
-- ``ao project set-config <id> --orchestrator-agent <h>
-  --orchestrator-rules-file <relpath> --json`` — CONFIRMED via --help:
-  "Field flags change only the fields they name and keep the rest of the
-  saved config". Field placement CONFIRMED from the installed binary and
-  the Electron renderer source (resources/app.asar):
-  ``--orchestrator-agent`` writes ``config.orchestrator.agent``
-  (renderer maps the draft field ``orchestratorAgent`` into
-  ``orchestrator: {agent, agentConfig}``); ``--orchestrator-rules-file``
-  writes the TOP-LEVEL config key ``config.orchestratorRulesFile``
-  (Go tag ``json:"orchestratorRulesFile,omitempty"``; the renderer reads
-  the sibling key ``config.orchestratorRules`` at top level; NO
-  ``json:"rulesFile"`` nested variant exists in the binary).
-  ``--config-json <json>`` replaces the whole saved ``config`` object —
-  ScopePilot never sends it (see the CAS note below).
 - ``ao spawn --project <p> --kind worker --harness <h> --branch <b>
-  --base <branch> --name <n> --prompt <text>`` — the documented spawn
-  contract is the ``ao spawn --help`` flag list (captured 2026-11-28):
+  --base <branch> --name <n> --prompt <text> --account <id>`` — the
+  documented spawn contract is the ``ao spawn --help`` flag list:
   ``--project`` selects the registered project, ``--kind`` the session
   role (worker|orchestrator), ``--harness`` the agent, ``--branch``
   must be a new branch, ``--base`` starts that branch from the named
   branch, ``--name`` is required (max 100 chars), ``--prompt`` is the
   initial prompt, ``--account`` selects a Claude Code/Codex
-  subscription account. There is NO ``--json`` flag on spawn and no
-  documented stdout schema; the CLI fetches the session over the
-  daemon JSON API (``doJSON``, client.go:111) and prints ONE human
-  line. The single output field ScopePilot consumes — the session id —
-  was recovered from the version-pinned binary itself
-  (``go tool objdump`` of ``cli.newSpawnCommand.func1``; the
-  ``fmt.Fprintf`` at spawn.go:253 loads the format at vaddr 0x19e8458,
-  31 bytes, 5 interface args):
-  ``spawned session <sessionId> "<name>" (<harness>)<s1><s2>\n`` where
-  arg1 is the session id (first whitespace-delimited token after
-  ``spawned session ``), arg2 the ``%q``-quoted display name, arg3 the
-  harness, ``<s1>`` is ``" (claimed %s)"`` emitted ONLY when the spawn
-  response's claimed-PR ref field is non-nil (we never pass
-  ``--claim-pr``, so it is always empty for us), and ``<s2>`` is
-  ``" [prompt %d B, system %d B]"`` emitted whenever prompt or system
-  prompt byte counts are nonzero (we always pass ``--prompt``, so it
-  is always present). The CLI itself fails with "daemon returned
-  empty session id for spawn" instead of printing when the id is
-  empty, so a parseable line always yields a non-empty id. The parser
-  extracts ONLY the session id — every other field is undocumented
-  and ignored, and output that contains no anchored contract line is
-  refused (the caller quarantines; C2-4).
+  subscription account. There is NO ``--json`` flag on spawn and NO
+  documented stdout schema, so stdout is NEVER parsed as evidence
+  (AC-2): the session id is bound only from the documented
+  ``ao session ls`` row carrying this attempt's dedicated ``--branch``
+  — a field set confirmed live (id/branch/harness/projectId/role/
+  isTerminated). A ``spawned session %s %q (%s)%s%s`` format string
+  exists in the pinned binary, but an inferred line is not a
+  documented contract; when the session-ls row is absent or ambiguous
+  the outcome is treated as unknown and the attempt quarantines
+  holding its slots (fail closed).
 - ``ao session ls --project <id> --json`` — CONFIRMED live
   (2026-11-28): ``{"data": [{"id", "projectId", "role", "status",
   "harness", "branch", "isTerminated", "lastActivityAt", "createdAt",
   ...}], "meta": {"hiddenTerminatedCount": N,
   "hiddenOrchestratorCount": N}}``. ``--project`` filters by project
   id (``--help``); without ``-a`` orchestrator sessions are hidden,
-  so the default listing is exactly the live WORKER sessions F13
+  so the default listing is exactly the live WORKER sessions status
   scans for.
-- ``ao spawn --account <id>`` — CONFIRMED via --help and the embedded
-  docs table inside the binary: "Claude Code or Codex account id to
-  start on (from `ao account ls`); the account must be signed in". The
-  binary carries ``AGENT_ACCOUNT_UNSUPPORTED``; other harnesses have no
-  per-session account selection. Harnesses such as ``devin``
-  authenticate through the daemon's single per-agent credential store
-  ("Devin API key", ``/agents/{agent}/auth/...`` API paths), so a devin
-  spawn provably uses the one devin credential the daemon holds; we
-  verify via ``ao agent ls`` that the harness's authStatus is
-  "authorized" before launch (§6.3 "recheck the exact installed
-  harness, daemon and auth state before launch"). ``ao agent ls``
-  exposes ONLY ``id``/``label``/``authStatus`` — no credential identity
-  — so for account-less harnesses the demonstrable binding is a
-  declared exclusive ``ao:<harness>`` credential_ref claim plus the
-  authorized authStatus (F3). The credential the daemon actually
-  charges for a spawn is asserted end-to-end in tests (D-38): the
-  fake daemon resolves the billed identity from argv (``--account``)
-  or its own per-agent credential store and refuses a spawn whose
-  embedded ScopePilot packet declares any other binding.
-- ``ao project set-config --help`` (captured 2026-11-28, full flag
-  list): field flags "change only the fields they name and keep the
-  rest of the saved config; a repeatable flag replaces that whole list
-  or map"; ``--config-json`` "replaces the whole config with the given
-  object, and --clear removes all config"; field flags "refuse a
-  degraded project". The embedded docs add: "--config-json ... The CLI
-  silently ignores unknown keys in it". There is NO compare-and-set /
-  expected-revision flag, ``project get`` returns NO config
-  revision/etag, and no ``configRevision``/``expectedConfig`` field
-  exists in the binary — a truly atomic CAS cannot be expressed
-  through the CLI, so ``--config-json`` (which would erase an
-  external write landing after our last read) is never sent.
-  ``disable`` instead applies the strongest compare-and-set the CLI
-  offers on the two leaves it restores: it re-reads the config
-  IMMEDIATELY before the single daemon-side merge and refuses when
-  the orchestrator keys moved (refuse-or-merge); a live config that
-  already equals the recorded pre-ScopePilot snapshot is recognized
-  and closed without a write. The restore is expressed only through
-  the field flags enable touched; the daemon merges them into the
-  saved config in ONE atomic update, so an external write racing the
-  restore is preserved for every field we do not name (F5).
-  Empty field-flag values (C2-A2): the pinned binary carries
-  ``,omitempty`` struct tags on ``OrchestratorAgent`` (inside
-  RoleOverride), ``orchestratorRules`` and ``orchestratorRulesFile``,
-  and a non-mutating live probe (2026-11-28) — ``ao project
-  set-config <nonexistent-id> --orchestrator-agent ""
-  --orchestrator-rules-file "" --json`` — showed the CLI transmits
-  ``""`` unchanged (the daemon answered PROJECT_NOT_FOUND; there is
-  no client-side empty-value rejection). An ``""`` field-flag write
-  therefore serializes back as ABSENT on the next ``ao project get``
-  readback, so removing a previously-unset field is expressible
-  non-destructively. The restored leaf fields are then verified
-  against the recorded snapshot by a post-write read; any observable
-  mismatch fails closed (ao.restore_unverified, enable record
-  retained). Residual (documented, C2-1): a racing external
-  write to one of the two restored leaf fields landing inside the
-  single set-config call is last-writer-wins and undetectable
-  through the CLI — no revision token exists to eliminate it.
-- ``AO_DATA_DIR`` is honored for daemon data, but the CLI always
-  discovers the daemon through ``~/.ao/running.json`` — a second daemon
-  cannot run without mutating ~/.ao, so no isolated-daemon set-config
-  roundtrip was performed and no live spawn was run (both are live AO
-  mutations, out of scope). Version-pinned SOURCE for the spawn output
-  is unavailable: the module repo moved (aoagents/agent-orchestrator →
-  aoagents/ReverbCode) and its public history does not contain commit
-  65dfabd449b9 — the pinned binary's disassembled code path is the
-  inspectable version-pinned evidence above. Residuals: the
-  daemon-side STORED form of an ``""`` field-flag value (empty
-  string vs deleted key) is unobservable through ``project get`` —
-  both serialize identically (C2-A2) — and a real spawn's stdout
-  remains unobserved; both are bounded by post-write verification
-  failing closed.
+- ``ao session kill <id> [-p <project>]`` — documented session
+  termination (``--help``). ScopePilot does not kill sessions on its
+  own initiative; the verb is part of the allowed set for operator
+  tooling.
+- ``ao spawn --account <id>`` — CONFIRMED via --help: "Claude Code or
+  Codex account id to start on (from `ao account ls`)". Per-session
+  credential binding is DOCUMENTED FOR claude-code AND codex ONLY —
+  the binary carries AGENT_ACCOUNT_UNSUPPORTED for other agents.
+  Every other harness is therefore refused before spawn: a
+  self-declared ``ao:<harness>`` claim cannot demonstrably bind the
+  credential the daemon charges (F1).
+- The AO project's repository path is declared ScopePilot-side in
+  ``projects.policy["ao_repo_path"]``: the allowed runtime command
+  set exposes no project lookup, and ``--base`` requires the verified
+  ref materialized in the repository AO actually uses. Undeclared
+  fails closed before any launch.
 """
 
-import copy
 import json
 import os
-import re
 import shutil
 import subprocess
-from pathlib import Path
 
-from . import accounts, gitops, handoff
+from . import accounts, gitops
 from .db import record_event, tx
-from .errors import Conflict, NotFound, ScopePilotError
-from .scheduler import packet_digest, release_slots
-
-RULES_TEMPLATE_PATH = (
-    Path(__file__).parent / "templates" / "ao" / "SCOPEPILOT_ORCHESTRATOR.md")
-DEFAULT_REPO_RULES_RELPATH = ".scopepilot/SCOPEPILOT_ORCHESTRATOR.md"
-
-# Fallback rules content, identical to the packaged template at
-# RULES_TEMPLATE_PATH. Wheels built without package-data still install a
-# working orchestrator rules file (F7 is owned by the package task; this
-# is belt-and-braces only).
-DEFAULT_RULES_CONTENT = """\
-# ScopePilot Orchestrator Rules
-
-You are the orchestrator session for this project and you act as
-**ScopePilot**, the coordinator that turns approved milestone plans into
-verified, published work. Drive everything through the `scopepilot` CLI —
-it is the system of record for contracts, dispatch, verification, gates
-and publication. Orchestrator.inc (AO) supplies supervised sessions; it
-does not replace ScopePilot authority.
-
-## Task contracts and dispatch
-
-- Define task contracts with `scopepilot task add`, approve milestone
-  plans with `scopepilot plan approve`, and register mandatory checks
-  with `scopepilot check define`.
-- Dispatch eligible work with `scopepilot run start` and inspect it with
-  `scopepilot run status`.
-
-## Spawning worker sessions
-
-Spawn worker sessions ONLY through
-`scopepilot ao spawn-worker <ATTEMPT_ID>` — it binds the AO session to
-the fenced ScopePilot attempt. NEVER run `ao spawn` yourself: a session
-not launched through ScopePilot is detected, quarantined and charged
-against capacity until it ends.
-
-Never spawn orchestrator-role sessions yourself, and never start workers
-outside a ScopePilot attempt.
-
-## Verification, gates and publication
-
-- Collect worker candidates through `scopepilot attempt submit`.
-- Run mandatory checks with `scopepilot check run` and validate ancestry
-  and scope with `scopepilot submission verify`.
-- Record review outcomes with `scopepilot gate verdict`.
-- Integrate approved work with `scopepilot integrate`; accept and publish
-  milestones with `scopepilot milestone accept` and `scopepilot publish`.
-- Audit what happened with `scopepilot receipt`.
-
-## Git ref discipline
-
-- Never push outside `refs/scopepilot/*`
-  (`refs/scopepilot/attempts/*`, `refs/scopepilot/checkpoints/*`).
-- Coordinator-owned refs — `refs/heads/staging` and
-  `refs/heads/accepted` — move ONLY through `scopepilot integrate` and
-  `scopepilot milestone accept` / `scopepilot publish`. Do not update,
-  force-push or delete them yourself.
-
-## Asking the owner
-
-Ask the owner ONLY for:
-
-- a real design flaw in the approved plan, or
-- spend above the project's spend limit (USD 0 by default).
-
-Resolve routine implementation and technical questions autonomously, or
-file them through `scopepilot decision ask` and apply the recorded
-answer or default.
-"""
+from .errors import Conflict, FenceError, NotFound, ScopePilotError
+from .scheduler import (_account_active, _bump_task_fence,
+                        _ensure_quarantined_slots, _release_and_finish,
+                        _recycle_task_if_unclaimed, packet_digest,
+                        stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
-# (AO 0.15.6: subscription accounts exist only for Claude Code and Codex;
-# `ao account ls` reports provider "claude" for harness claude-code).
+# (AO 0.15.6 --help: "Claude Code or Codex account id to start on").
+# These are the ONLY harnesses with a documented per-session credential
+# binding; anything else is refused before spawn (F1).
 _AO_ACCOUNT_PROVIDERS = {"claude-code": "claude", "codex": "codex"}
 
 # attempts.runner value for AO-bound attempts. No 'ao' entry exists in
@@ -241,30 +116,6 @@ _AO_ACCOUNT_PROVIDERS = {"claude-code": "claude", "codex": "codex"}
 # from the wrong backend.
 _AO_RUNNER = "ao"
 
-# Config keys our enable touches / snapshots (AO 0.15.6 schema).
-_ORCH_CONFIG_KEYS = ("orchestrator", "orchestratorRules",
-                     "orchestratorRulesFile")
-
-# Canonical credential_ref declaring the binding to the AO daemon's
-# single per-agent credential for harnesses without `ao spawn
-# --account` support (F3). AO never identifies that credential, so the
-# only demonstrable binding is a declared, exclusively-held claim.
-def _daemon_binding_ref(harness):
-    return f"ao:{harness}"
-
-
-def _normalize_credential_ref(ref):
-    """Canonical form for credential_ref comparisons (C2-2): enrolled
-    references are stored verbatim, so two operators can declare the
-    same AO credential with different surrounding whitespace and evade
-    the exclusivity check. AO account ids and the ``ao:<harness>``
-    binding token never carry significant edge whitespace, so
-    stripping is the full canonicalization — interior characters
-    (including case) stay significant because AO itself compares ids
-    verbatim."""
-    return (ref or "").strip()
-
-
 # Attempt states that may still consume a credential: the session is
 # live or the reservation/quarantine still holds slots. 'stopped',
 # 'completed', 'failed' and 'abandoned' prove nothing is running;
@@ -272,9 +123,19 @@ def _normalize_credential_ref(ref):
 _LIVE_ATTEMPT_STATES = ("reserved", "running", "waiting_decision",
                         "cancelling", "quarantined", "submitted")
 
-# attempts.attempt_id prefix for the synthetic quarantine records F13
-# creates for AO sessions ScopePilot did not launch.
-_FOREIGN_ATTEMPT_PREFIX = "ao-foreign-"
+# Terminal states (the same set scheduler.stop_attempt treats as
+# finished). A session id recorded on a terminal attempt does NOT
+# quiet the status scan — the attempt provably ended, so a session
+# still listing live is a leak the operator must see (D-44).
+_TERMINAL_ATTEMPT_STATES = ("stopped", "failed", "abandoned",
+                            "submitted", "completed")
+
+# States a recorded session id quiets the status scan for — the live
+# states minus 'submitted' (a submitted attempt's session should have
+# ended; one still listing live warns). 'queued' attempts can never
+# carry a recorded handle.
+_QUIET_ATTEMPT_STATES = ("reserved", "running", "waiting_decision",
+                         "cancelling", "quarantined")
 
 
 def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False):
@@ -346,511 +207,6 @@ def _ao_bin(ao_bin=None):
     return None
 
 
-def _project(project_id):
-    data = run_ao(["project", "get", project_id, "--json"], parse_json=True)
-    proj = data.get("project", data) if isinstance(data, dict) else {}
-    if not isinstance(proj, dict) or not (proj.get("id") or proj.get("path")):
-        raise ScopePilotError(
-            f"ao project get {project_id} returned unexpected data: "
-            f"{str(data)[:200]}")
-    return proj
-
-
-def _supported_agents():
-    data = run_ao(["agent", "ls", "--json"], parse_json=True)
-    return {a.get("id"): a for a in data.get("supported", [])
-            if isinstance(a, dict)}
-
-
-def _ao_accounts():
-    """`ao account ls --json` -> list of subscription account entries.
-    AO 0.15.6 shape CONFIRMED live: {"accounts": [{"id", "provider",
-    "kind", "signedIn", "loggedIn", ...}]} — claude/codex only."""
-    data = run_ao(["account", "ls", "--json"], parse_json=True)
-    entries = data.get("accounts", []) if isinstance(data, dict) else []
-    return [a for a in entries if isinstance(a, dict)]
-
-
-def _rules_file_value(config):
-    """Read the orchestrator rules-file pointer from a project config.
-    AO 0.15.6 stores it as the TOP-LEVEL key ``orchestratorRulesFile``
-    (binary struct tag + renderer evidence); a nested
-    ``orchestrator.rulesFile`` variant is tolerated so status/disable
-    never misread a schema variant."""
-    if not isinstance(config, dict):
-        return None
-    if config.get("orchestratorRulesFile"):
-        return str(config["orchestratorRulesFile"])
-    orch = config.get("orchestrator")
-    if isinstance(orch, dict) and orch.get("rulesFile"):
-        return str(orch["rulesFile"])
-    return None
-
-
-def _active_enable_event(conn, project_id):
-    """Latest ao.enabled payload for project_id, or None when the most
-    recent enable/disable marker is a disable (or none exists). This is
-    how enable/disable/status agree on whether ScopePilot is *currently*
-    installed by us."""
-    row = conn.execute(
-        "SELECT kind, payload FROM events WHERE project_id=?"
-        " AND kind IN ('ao.enabled','ao.disabled')"
-        " ORDER BY event_id DESC LIMIT 1", (project_id,)).fetchone()
-    if row is None or row["kind"] != "ao.enabled":
-        return None
-    return _event_payload(row)
-
-
-def _latest_snapshot_record(conn, project_id):
-    """Latest enable-attempt record — (kind, payload) of a confirmed
-    ``ao.enabled`` OR an ``ao.enable_pending`` left by a failed/ambiguous
-    enable — provided no ``ao.disabled`` marker is newer."""
-    row = conn.execute(
-        "SELECT kind, payload FROM events WHERE project_id=?"
-        " AND kind IN ('ao.enabled','ao.enable_pending','ao.disabled')"
-        " ORDER BY event_id DESC LIMIT 1", (project_id,)).fetchone()
-    if row is None or row["kind"] == "ao.disabled":
-        return None, None
-    return row["kind"], _event_payload(row)
-
-
-def _latest_orch_snapshot(conn, project_id):
-    """Latest enable-attempt snapshot — a confirmed ``ao.enabled`` OR an
-    ``ao.enable_pending`` left by a failed/ambiguous enable — provided no
-    ``ao.disabled`` marker is newer. This is what lets a retry enable (or
-    a disable) recover the ORIGINAL pre-ScopePilot config after a crash
-    or failed set-config (F5)."""
-    return _latest_snapshot_record(conn, project_id)[1]
-
-
-def _event_payload(row):
-    try:
-        saved = json.loads(row["payload"] or "{}")
-    except ValueError:
-        return None
-    return saved if isinstance(saved, dict) else None
-
-
-def _orch_keys(config):
-    """The orchestrator-related keys present in a config snapshot."""
-    return {k: copy.deepcopy(config[k]) for k in _ORCH_CONFIG_KEYS
-            if k in (config or {})}
-
-
-def _orch_keys_match(config, expected):
-    """Deep-equality over ALL orchestrator config keys (F5): an external
-    change to any of them — including orchestrator.agentConfig and
-    top-level orchestratorRules — is a mismatch, not silent noise."""
-    return all((config or {}).get(k) == (expected or {}).get(k)
-               for k in _ORCH_CONFIG_KEYS)
-
-
-def _install_matches(config, saved):
-    """True when the live AO config still matches what our recorded
-    enable installed. Records carrying ``install_orch_keys`` (every
-    enable written by this version) compare the full orchestrator key
-    set; older records fall back to rules-file + harness equality."""
-    if not saved or saved.get("rules_relpath") is None:
-        return False
-    expected = saved.get("install_orch_keys")
-    if expected is not None:
-        return _orch_keys_match(config, expected)
-    orch = (config or {}).get("orchestrator") or {}
-    return (_rules_file_value(config) == saved["rules_relpath"]
-            and orch.get("agent") == saved.get("harness"))
-
-
-def _prev_matches(config, saved):
-    """True when the live config's orchestrator keys already equal the
-    recorded pre-ScopePilot snapshot (a previous enable's set-config
-    never landed, or an operator restored it manually)."""
-    prev = (saved or {}).get("prev_orch_keys")
-    if prev is None:
-        return False
-    return _orch_keys_match(config, prev)
-
-
-def _restore_argv(project_id, prev_keys):
-    """Field-flag argv restoring exactly the two config leaves our
-    enable touched — ``orchestrator.agent`` and the top-level
-    ``orchestratorRulesFile``. Both go in ONE set-config call, a single
-    atomic daemon-side merge that cannot erase external writes to any
-    field it does not name (F5; no CAS exists in AO 0.15.6, so this is
-    the only non-destructive restore). An absent prev value is sent as
-    ``""`` — the ``,omitempty`` schema serializes it back as absent on
-    the next read, so a previously-unset field is genuinely removed
-    rather than left as an empty string."""
-    prev_orch = prev_keys.get("orchestrator")
-    prev_agent = (prev_orch.get("agent")
-                  if isinstance(prev_orch, dict) else None)
-    prev_rules = prev_keys.get("orchestratorRulesFile")
-    return ["project", "set-config", project_id,
-            "--orchestrator-agent", str(prev_agent or ""),
-            "--orchestrator-rules-file", str(prev_rules or ""),
-            "--json"]
-
-
-def _write_rules_file(project_path, rules_relpath, content):
-    """Write the rules file inside the project repo without following
-    symlinks (F9). Every path component is opened with O_NOFOLLOW
-    relative to its pinned parent directory fd, so neither a leaf
-    symlink nor a mid-traversal ancestor-directory swap can redirect the
-    write outside the repository — check and use are the same syscall,
-    closing the realpath-check/open TOCTOU race."""
-    components = [c for c in rules_relpath.split("/")
-                  if c not in ("", ".")]
-    if not components or any(c == ".." for c in components):
-        raise ScopePilotError(
-            f"--rules-file must be a repo-relative path: {rules_relpath}")
-    if not (os.open in os.supports_dir_fd
-            and os.mkdir in os.supports_dir_fd):
-        _write_rules_file_checked(project_path, rules_relpath, content)
-        return
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dirfd = os.open(project_path, dir_flags)
-    except OSError as e:
-        raise ScopePilotError(
-            f"AO project path {project_path} is not a directory: {e}")
-    try:
-        for comp in components[:-1]:
-            try:
-                os.mkdir(comp, 0o755, dir_fd=dirfd)
-            except FileExistsError:
-                pass
-            except OSError as e:
-                raise ScopePilotError(
-                    f"cannot create rules directory {comp!r}: {e}")
-            try:
-                newfd = os.open(comp, dir_flags | nofollow, dir_fd=dirfd)
-            except OSError as e:
-                raise ScopePilotError(
-                    f"rules path component {comp!r} is not a real "
-                    f"directory: {e}")
-            os.close(dirfd)
-            dirfd = newfd
-        try:
-            fd = os.open(components[-1],
-                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow,
-                         dir_fd=dirfd, mode=0o644)
-        except OSError as e:
-            raise ScopePilotError(
-                f"refusing to write rules file through non-regular path "
-                f"{components[-1]!r}: {e}")
-        with os.fdopen(fd, "w") as f:
-            f.write(content)
-    finally:
-        os.close(dirfd)
-
-
-def _write_rules_file_checked(project_path, rules_relpath, content):
-    """Fallback for platforms without dir_fd support: realpath the
-    destination and refuse escapes, then open the leaf with O_NOFOLLOW.
-    Weaker than the dir-fd walk (the realpath check and the open are
-    separate syscalls) — documented residual risk."""
-    real_root = os.path.realpath(project_path)
-    real_dest = os.path.realpath(os.path.join(real_root, rules_relpath))
-    if not real_dest.startswith(real_root + os.sep):
-        raise ScopePilotError(
-            f"--rules-file resolves outside the project repository "
-            f"through a symlink: {rules_relpath}")
-    os.makedirs(os.path.dirname(real_dest), exist_ok=True)
-    fd = os.open(real_dest,
-                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(content)
-
-
-def enable(conn, project_id, *, harness=None,
-           rules_relpath=DEFAULT_REPO_RULES_RELPATH, now=None):
-    """Install the ScopePilot orchestrator rules file into the project
-    repo and point AO's orchestrator config at it.
-
-    Snapshot lifecycle (F5, crash-safe in both directions):
-
-    1. The pre-ScopePilot orchestrator config is snapshotted into an
-       ``ao.enable_pending`` event BEFORE AO is mutated — so a crash or
-       failed/ambiguous ``set-config`` never loses the original.
-    2. ``set-config`` then applies only the two orchestrator fields,
-       preserving every other saved config key.
-    3. A confirmed ``ao.enabled`` marker is written only after the
-       set-config succeeded.
-
-    A retry while a pending snapshot exists reuses the ORIGINAL
-    snapshot: if the earlier attempt's config actually landed
-    (install matches live) or never landed (live still equals the
-    snapshot's prev), ``prev`` is preserved instead of being overwritten
-    by a re-read of the live config. A repeated enable while our install
-    is live likewise reuses the recorded pre-ScopePilot snapshot.
-    """
-    rules_relpath = os.path.normpath(rules_relpath)
-    if (os.path.isabs(rules_relpath)
-            or rules_relpath.startswith("..")
-            or rules_relpath in ("", ".")):
-        raise ScopePilotError(
-            f"--rules-file must be a repo-relative path: {rules_relpath}")
-
-    proj = _project(project_id)
-    project_path = proj.get("path")
-    config = copy.deepcopy(proj.get("config") or {})
-    saved = _active_enable_event(conn, project_id)
-    snapshot = _latest_orch_snapshot(conn, project_id)
-
-    supported = _supported_agents()
-    if harness is None:
-        agent = supported.get("claude-code")
-        if not agent or agent.get("authStatus") != "authorized":
-            raise ScopePilotError(
-                "claude-code is not authorized in ao agent ls; "
-                "pass --harness explicitly")
-        chosen_harness = "claude-code"
-    else:
-        agent = supported.get(harness)
-        if agent is None:
-            raise ScopePilotError(
-                f"harness {harness} is not supported by ao agent ls")
-        if agent.get("authStatus") not in ("authorized", "unknown"):
-            raise ScopePilotError(
-                f"harness {harness} authStatus is "
-                f"{agent.get('authStatus')}")
-        chosen_harness = harness
-
-    if not project_path or not os.path.isdir(project_path):
-        raise ScopePilotError(
-            f"ao project {project_id} path {project_path!r} is not an "
-            "existing directory")
-    if RULES_TEMPLATE_PATH.is_file():
-        rules_src = RULES_TEMPLATE_PATH.read_text()
-    else:
-        rules_src = DEFAULT_RULES_CONTENT
-    _write_rules_file(project_path, rules_relpath, rules_src)
-
-    if saved is not None and _install_matches(config, saved):
-        # Already enabled: keep the true pre-ScopePilot snapshot so a
-        # repeated enable does not overwrite the real backup.
-        prev_keys = copy.deepcopy(saved.get("prev_orch_keys") or {})
-    elif snapshot is not None and (_install_matches(config, snapshot)
-                                   or _prev_matches(config, snapshot)):
-        # A previous attempt's pending/enabled snapshot is still
-        # authoritative: its config either landed (live == install) or
-        # never landed (live == recorded prev). Reuse it so a failed or
-        # ambiguous enable cannot replace the original (F5).
-        prev_keys = copy.deepcopy(snapshot.get("prev_orch_keys") or {})
-    else:
-        prev_keys = _orch_keys(config)
-
-    # The exact orchestrator state our field flags should leave behind
-    # (they merge into the saved config): the recorded install, used by
-    # _install_matches, post-write verification, disable and status.
-    install_keys = _orch_keys(config)
-    orch = install_keys.get("orchestrator")
-    if not isinstance(orch, dict):
-        orch = {}
-    else:
-        orch = copy.deepcopy(orch)
-    orch["agent"] = chosen_harness
-    install_keys["orchestrator"] = orch
-    install_keys["orchestratorRulesFile"] = rules_relpath
-
-    payload = json.dumps({
-        "harness": chosen_harness,
-        "rules_relpath": rules_relpath,
-        "prev_orch_keys": prev_keys,
-        "install_orch_keys": install_keys,
-    })
-    with tx(conn):
-        record_event(conn, "ao.enable_pending", "coordinator",
-                     project_id=project_id, payload=payload, now=now)
-
-    # Field flags change only the named fields and keep the rest of the
-    # saved config (AO 0.15.6 --help). Exit 0 means applied; the exact
-    # stdout shape is not part of the contract, so it is not parsed.
-    run_ao(["project", "set-config", project_id,
-            "--orchestrator-agent", chosen_harness,
-            "--orchestrator-rules-file", rules_relpath,
-            "--json"])
-
-    # Verify before confirming: a reported success that did not leave
-    # exactly the recorded install is NOT an enable — the pending
-    # snapshot stays the authoritative recovery record (F5/F12).
-    live = copy.deepcopy(_project(project_id).get("config") or {})
-    if not _orch_keys_match(live, install_keys):
-        raise ScopePilotError(
-            f"ao set-config on {project_id} reported success but the "
-            "live orchestrator config does not match the ScopePilot "
-            "install; the pending enable record is retained for "
-            "recovery")
-
-    with tx(conn):
-        record_event(conn, "ao.enabled", "coordinator",
-                     project_id=project_id, payload=payload, now=now)
-    return {"project_id": project_id, "enabled": True,
-            "harness": chosen_harness, "rules_file": rules_relpath,
-            "previous_orchestrator": prev_keys.get("orchestrator")}
-
-
-def disable(conn, project_id, *, now=None):
-    """Restore the pre-ScopePilot orchestrator config recorded by
-    `enable` while preserving every other saved config field. Refuses
-    when there is no enable record (nothing we may restore) or when the
-    live orchestrator config no longer matches any recorded install —
-    an external change must never be overwritten by our snapshot.
-
-    Recovery record selection (F12): BOTH the newest snapshot (an
-    ``ao.enable_pending`` whose set-config landed but whose confirmation
-    was never written) AND the newest confirmed ``ao.enabled`` authorize
-    the restore — the pending record is consulted first because it is
-    the newer install attempt.
-
-    Config restore is NEVER a whole-config replace (F5): AO 0.15.6
-    exposes no config revision token, etag or expected-revision flag
-    (verified against the installed binary — no ``configRevision``/
-    ``expectedConfig`` exists), so an atomic compare-and-set cannot be
-    guaranteed and ``--config-json`` — which would erase an external
-    write landing after our last read — is never sent. The restore is
-    expressed only through the two field flags enable touched; the
-    daemon merges them into the saved config in ONE atomic update, so
-    external changes to every other field survive at every instant,
-    racing or not.
-
-    Compare-and-set on the touched leaves (C2-1): because the CLI
-    exposes no revision/etag, the restore re-reads the config
-    IMMEDIATELY before the single merge call and refuses when the
-    orchestrator keys moved since the record check — the
-    refuse-or-merge is the strongest CAS the CLI offers. A live config
-    that already equals the recorded pre-ScopePilot snapshot is closed
-    without any write. The post-write read must then show ALL
-    orchestrator keys equal to the recorded pre-ScopePilot snapshot —
-    a concurrent write that touched our key-space fails closed: an
-    ``ao.restore_unverified`` event is recorded, no ``ao.disabled``
-    marker is written and the enable record survives for a retry.
-    Residual (documented): a racing external write to one of the two
-    restored leaf fields inside the single set-config call is
-    last-writer-wins and undetectable through the CLI."""
-    proj = _project(project_id)
-    config = copy.deepcopy(proj.get("config") or {})
-
-    snap_kind, snap = _latest_snapshot_record(conn, project_id)
-    saved = _active_enable_event(conn, project_id)
-    record = pending = already_restored = None
-    for cand, is_pending in ((snap, snap_kind == "ao.enable_pending"),
-                             (saved, False)):
-        if cand is not None and _install_matches(config, cand):
-            record, pending = cand, is_pending
-            break
-    if record is None:
-        for cand, is_pending in ((snap, snap_kind == "ao.enable_pending"),
-                                 (saved, False)):
-            if cand is not None and _prev_matches(config, cand):
-                record, pending = cand, is_pending
-                already_restored = True
-                break
-    if record is None:
-        if snap is None and saved is None:
-            raise Conflict(
-                f"ScopePilot has no enable record on AO project "
-                f"{project_id}; refusing to modify externally-managed "
-                "orchestrator config")
-        raise Conflict(
-            f"orchestrator config on AO project {project_id} no longer "
-            "matches the recorded ScopePilot enable; refusing to "
-            "overwrite externally-managed configuration")
-
-    prev_keys = record.get("prev_orch_keys") or {}
-    restored = prev_keys.get("orchestrator")
-    if not already_restored:
-        # Compare-and-set on the touched leaves (C2-1): re-read the
-        # config immediately before the single atomic daemon-side merge
-        # and refuse-or-merge — the strongest CAS the AO 0.15.6 CLI can
-        # express (no revision/etag exists; this is a bounded
-        # read-check-write, not a claim of atomicity).
-        live = copy.deepcopy(_project(project_id).get("config") or {})
-        if _prev_matches(live, record):
-            # An operator (or a retried restore) already put the
-            # pre-ScopePilot config back — close the marker, no write.
-            already_restored = True
-        elif not _install_matches(live, record):
-            raise Conflict(
-                f"orchestrator config on AO project {project_id} "
-                "changed between verification and restore; refusing "
-                "to overwrite the concurrent modification")
-    if not already_restored:
-        # Restore through the two field flags enable touched — one
-        # atomic daemon-side merge (F5). "" removes a previously-unset
-        # field (,omitempty serializes it back as absent); the merge
-        # cannot erase external writes to any other field.
-        run_ao(_restore_argv(project_id, prev_keys))
-        # Set: the live orchestrator keys must now equal the recorded
-        # pre-ScopePilot snapshot. A mismatch means the restore is
-        # unverified — fail closed: leave the enable record in place
-        # and report, never mark disabled.
-        live = copy.deepcopy(_project(project_id).get("config") or {})
-        if not _orch_keys_match(live, prev_keys):
-            with tx(conn):
-                record_event(
-                    conn, "ao.restore_unverified", "coordinator",
-                    project_id=project_id,
-                    payload=json.dumps(
-                        {"expected_orch_keys": prev_keys,
-                         "observed_orch_keys": _orch_keys(live)}),
-                    now=now)
-            raise ScopePilotError(
-                f"config restore on AO project {project_id} could not "
-                "be verified after set-config; the enable record is "
-                "retained for a retry")
-
-    with tx(conn):
-        record_event(conn, "ao.disabled", "coordinator",
-                     project_id=project_id,
-                     payload=json.dumps(
-                         {"restored_orchestrator": restored,
-                          "from_pending": bool(pending)}),
-                     now=now)
-    return {"project_id": project_id, "enabled": False,
-            "restored_orchestrator": restored}
-
-
-def status(conn, project_id, *, now=None):
-    """Report whether ScopePilot is the project's orchestrator. Enabled
-    only when an active enable event exists AND the live orchestrator
-    config still matches it — an unrelated file that merely shares the
-    rules filename is never reported as ScopePilot (F6). A pending
-    enable whose config landed but was never confirmed is reported
-    separately as ``pending_install`` — including when it supersedes an
-    older confirmed enable whose install no longer matches (F12).
-
-    Every call also runs the F13 detection tick: live AO sessions for
-    the project are listed through the documented read-only
-    ``ao session ls`` and compared with our attempts; an unaccounted
-    session is recorded, quarantined and charged a slot (see
-    detect_unaccounted_sessions)."""
-    proj = _project(project_id)
-    config = proj.get("config") or {}
-    scan = detect_unaccounted_sessions(conn, project_id, now=now)
-    saved = _active_enable_event(conn, project_id)
-    snap_kind, snap = _latest_snapshot_record(conn, project_id)
-    orch = config.get("orchestrator") or {}
-    out = {"project_id": project_id,
-           "enabled": _install_matches(config, saved),
-           "orchestrator_agent": orch.get("agent"),
-           "rules_file": _rules_file_value(config),
-           "repo_path": proj.get("path"),
-           "unaccounted_sessions": scan["unaccounted"],
-           "resolved_sessions": scan["resolved"],
-           "over_capacity_sessions": scan["over_capacity"]}
-    out["pending_install"] = bool(
-        not out["enabled"]
-        and snap_kind == "ao.enable_pending"
-        and _install_matches(config, snap))
-    if saved is not None or snap is not None:
-        rec = saved or snap
-        out["expected_rules_file"] = rec.get("rules_relpath")
-        out["expected_harness"] = rec.get("harness")
-    return out
-
-
 def _session_ls(project_id):
     """Live AO sessions for a project via the documented read-only
     ``ao session ls --project <id> --json`` (AO 0.15.6 --help: the
@@ -862,258 +218,366 @@ def _session_ls(project_id):
     return [s for s in rows if isinstance(s, dict)]
 
 
-def _shadow_attempt_id(session_id):
-    """Deterministic attempts key for an unaccounted session's
-    quarantine record — repeat ticks and coordinator restarts dedupe on
-    it instead of alerting again (F13)."""
-    safe = re.sub(r"[^A-Za-z0-9_.:-]", "-", str(session_id))
-    return (_FOREIGN_ATTEMPT_PREFIX + safe)[:64]
+def _session_ids(project_id):
+    """Every session id ``ao session ls`` currently reports for the
+    project (live or terminated) — the pre-spawn baseline the evidence
+    diff subtracts, so a session row that predates our ``ao spawn`` can
+    never be mistaken for its result (D-44)."""
+    return {s["id"] for s in _session_ls(project_id) if s.get("id")}
 
 
-def _is_scopepilot_branch(branch, attempt_ids):
-    """True when the session branch is one our spawn_worker publishes:
-    ``scopepilot/<attempt_id>/<sha12>`` (or its ``-base`` ref). An
-    in-flight spawn — session live before its handle is recorded — is
-    ours, never an unaccounted bypass."""
+def status(conn, project_id, *, now=None):
+    """AC-4: list the AO sessions recorded for this project's ScopePilot
+    attempts, cross-checked against the documented read-only
+    ``ao session ls --project <id> --json``. A live session ScopePilot
+    did not launch is a WARNING only — one ``ao.owner_alert`` event per
+    distinct session id, no shadow attempt and no slot hold — while a
+    live session on an in-flight attempt's dedicated branch is bound as
+    spawn evidence (see detect_unaccounted_sessions)."""
+    scan = detect_unaccounted_sessions(conn, project_id, now=now)
+    live = {s.get("id"): s for s in scan["sessions"]}
+    sessions = []
+    for r in conn.execute(
+            "SELECT attempt_id, external_handle, state, account_id"
+            " FROM attempts WHERE project_id=? AND backend='ao'"
+            " AND external_handle IS NOT NULL"
+            " ORDER BY created_at, attempt_id", (project_id,)):
+        sess = live.get(r["external_handle"]) or {}
+        sessions.append({
+            "attempt_id": r["attempt_id"],
+            "session_id": r["external_handle"],
+            "state": r["state"],
+            "account_id": r["account_id"],
+            "live": bool(sess) and not sess.get("isTerminated"),
+            "harness": sess.get("harness"),
+            "branch": sess.get("branch")})
+    return {"project_id": project_id,
+            "sessions": sessions,
+            "scanned_sessions": scan["scanned"],
+            "unaccounted_sessions": scan["unaccounted"],
+            "bound_sessions": scan["bound"]}
+
+
+def _branch_attempt_id(branch):
+    """The attempt id a ``scopepilot/<attempt_id>/<sha12>`` worker branch
+    or a ``scopepilot/<attempt_id>-base`` provenance ref names, else
+    None. Used to attribute a listed session's branch."""
     if not branch.startswith("scopepilot/"):
-        return False
+        return None
     head = branch[len("scopepilot/"):].split("/", 1)[0]
     if head.endswith("-base"):
         head = head[:-len("-base")]
-    return head in attempt_ids
+    return head or None
 
 
-def _match_foreign_account(conn, harness):
-    """The single enabled account declaring the ``ao:<harness>`` daemon
-    credential the foreign session consumes (F13), or None when zero or
-    several claim it — ambiguous attribution falls back to a global
-    worker slot."""
-    binding = _daemon_binding_ref(harness)
-    matches = [r["account_id"] for r in conn.execute(
-        "SELECT account_id, credential_ref, enabled, lifecycle"
-        " FROM accounts")
-        if _normalize_credential_ref(r["credential_ref"]) == binding
-        and r["enabled"] != 0 and r["lifecycle"] != "revoked"]
-    return matches[0] if len(matches) == 1 else None
+def _worker_branch(attempt_id, sha):
+    """The exact ``--branch`` spawn_worker passes for an attempt."""
+    return f"scopepilot/{attempt_id}/{sha[:12]}"
+
+
+def _in_flight(att):
+    """A spawn outcome is still unrecorded: the attempt was claimed for
+    AO launch ('running', handle not yet bound) or quarantined on an
+    ambiguous outcome, and no session id was ever recorded."""
+    return (att["backend"] == "ao"
+            and att["external_handle"] is None
+            and att["state"] in ("running", "quarantined"))
+
+
+# Bound on the spawn evidence window: run_ao's documented spawn timeout
+# (120 s) plus slack for the pre/post session listings and the bind.
+# Within it a session matching a 'running' attempt's snapshot is the
+# spawn's own pending evidence — spawn_worker alone owns the exactly-one
+# decision, so the tick neither binds it nor alerts on it (F11/F12/F14).
+# Past it the spawn provably ended (crash without a disposition), so a
+# matching session warns like any other unaccounted one.
+_SPAWN_RESOLVE_WINDOW_S = 180.0
+
+
+def _spawn_snapshot(conn, attempt_id):
+    """The persisted pre-spawn session baseline — recorded immediately
+    before ``ao spawn`` ran (D-44). The detection tick replays the same
+    novelty rule: only session ids absent from ``before_ids`` can be
+    launch evidence for this attempt. ``None`` means the spawn never
+    reached its snapshot — for a CLAIMED attempt (runner == 'ao') that
+    is the claim->snapshot window or a crash before it, i.e. still an
+    unresolved spawn, never proof that nothing launched (F13).
+    ``t0`` is the event's recorded time, bounding the spawn-resolve
+    window the tick suppresses pending evidence for."""
+    row = conn.execute(
+        "SELECT payload, created_at FROM events"
+        " WHERE kind='ao.spawn_snapshot'"
+        " AND attempt_id=? ORDER BY event_id DESC LIMIT 1",
+        (attempt_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        data = json.loads(row["payload"])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        t0 = float(row["created_at"])
+    except (TypeError, ValueError):
+        t0 = None
+    return {"branch": data.get("branch"),
+            "harness": data.get("harness"),
+            "before_ids": set(data.get("before_ids") or []),
+            "t0": t0}
+
+
+def _warned_session_ids(conn, project_id):
+    """Session ids already alerted for this project — durable dedup
+    across ticks and coordinator restarts (AC-4: exactly one alert
+    event per distinct unrecorded session id)."""
+    warned = set()
+    for r in conn.execute(
+            "SELECT payload FROM events WHERE kind='ao.owner_alert'"
+            " AND project_id=?", (project_id,)):
+        try:
+            sid = json.loads(r["payload"]).get("session_id")
+        except ValueError:
+            continue
+        if sid:
+            warned.add(sid)
+    return warned
 
 
 def detect_unaccounted_sessions(conn, project_id, *, now=None):
-    """F13 detection tick (owner ruling D-33 "Rules + detect"): list the
-    project's live AO sessions through the documented read-only
-    ``ao session ls --project <id> --json`` and compare them with our
-    attempts.
+    """AC-4 detection tick: list the project's live AO sessions through
+    the documented read-only ``ao session ls --project <id> --json``
+    and compare them with recorded attempt handles.
 
-    - A session ScopePilot did not launch is recorded once as an
-      ``ao.unaccounted_session`` event and quarantined through a
-      synthetic ``ao-foreign-<session>`` attempt — the same
-      hold-slots-until-evidence-resolves invariant a real quarantined
-      attempt keeps.
-    - It holds ONE slot: the matched account's slot when a single
-      enabled account claims the session's ``ao:<harness>`` credential,
-      else a global worker slot — until the session ends. At FULL
-      capacity no slot can be bound immediately: the shadow still
-      carries a pending dispatch intent, so every ``reserve`` re-binds
-      the next freed slot to the shadow before a new reservation can
-      claim it — new reservations stay blocked until the session ends
-      — and an ``ao.over_capacity`` event records the unbound hold.
-    - An ``ao.owner_alert`` event is raised ONCE per session; repeated
-      ticks (and coordinator restarts) find the deterministic shadow
-      attempt and never re-alert.
-    - A shadow whose session disappeared (or became accounted for)
-      releases its slot, closes its pending intent and closes
-      'stopped'.
-
-    The orchestrator session itself is skipped (hidden by the default
-    listing, and skipped again defensively): it is AO-managed, not
-    worker capacity.
+    - A live session on a QUARANTINED attempt's dedicated
+      ``scopepilot/<attempt>/<sha12>`` branch, running the bound
+      harness and NEW relative to the attempt's persisted pre-spawn
+      snapshot, is documented spawn EVIDENCE — exactly ONE such
+      session may bind (``_bind_session_evidence`` resolves a
+      quarantine only while fence and account stay current). Zero or
+      multiple novel matches keep the quarantine — the same ambiguity
+      rule ``spawn_worker`` applies, replayed after restarts (D-44).
+      Only quarantined attempts bind: a 'running' attempt's evidence
+      is still in flight — spawn_worker alone makes the exactly-one
+      decision, so a novel matching session is PENDING evidence while
+      its snapshot is inside the spawn-resolve window: the tick
+      neither binds it (a premature bind can be contradicted by the
+      final listing — F11 — and can be mistaken for the finished spawn
+      — F14) nor alerts on it. Once the window lapses the spawn
+      provably ended, and the session warns below.
+    - Every other live session ScopePilot did not launch is a WARNING
+      ONLY: one ``ao.owner_alert`` event per distinct session id. No
+      shadow attempts, no slot holds, no capacity accounting — an
+      unrecorded session id stays external evidence for the operator.
+      A ``scopepilot/`` branch name alone never suppresses the warning:
+      the named attempt must be genuinely in flight AND the session
+      novel (a preexisting or foreign session on the dedicated branch
+      still alerts exactly once). An orchestrator-role row is never
+      launch evidence either — our spawn is ``--kind worker`` — so an
+      unknown one warns like any other (D-44). Only a session id
+      recorded on a LIVE attempt is quiet: a recorded id on a terminal
+      attempt whose session still lists live is a leaked session and
+      warns (D-44).
     """
     sessions = _session_ls(project_id)
-    known = {r["external_handle"] for r in conn.execute(
-        "SELECT external_handle FROM attempts WHERE project_id=?"
-        " AND external_handle IS NOT NULL AND attempt_id NOT LIKE ?",
-        (project_id, _FOREIGN_ATTEMPT_PREFIX + "%"))}
-    att_ids = {r["attempt_id"] for r in conn.execute(
-        "SELECT attempt_id FROM attempts WHERE project_id=?",
-        (project_id,))}
-    out = {"scanned": len(sessions), "unaccounted": [], "resolved": [],
-           "over_capacity": []}
-    live = set()
+    rows = conn.execute(
+        "SELECT attempt_id, external_handle, state, fence, task_id,"
+        " task_revision, backend, account_id, role, project_id,"
+        " checkpoint_sha, base_sha FROM attempts WHERE project_id=?",
+        (project_id,)).fetchall()
+    known = {r["external_handle"] for r in rows
+             if r["external_handle"] is not None
+             and r["state"] in _QUIET_ATTEMPT_STATES}
+    by_id = {r["attempt_id"]: r for r in rows}
+    warned = _warned_session_ids(conn, project_id)
+    out = {"scanned": len(sessions), "sessions": sessions,
+           "unaccounted": [], "bound": []}
+    # First pass: candidate launch evidence per quarantined attempt —
+    # live sessions on the attempt's dedicated branch, running the
+    # spawned harness, whose id is absent from the persisted pre-spawn
+    # snapshot (the D-44 novelty rule). A stale or foreign session is
+    # never a candidate; neither is a session on an attempt that never
+    # reached its spawn snapshot. A session matching a 'running'
+    # attempt's fresh snapshot is the in-flight spawn's PENDING
+    # evidence — neither bound nor warned while spawn_worker owns the
+    # decision (F11/F12/F14).
+    candidates = {}
+    pending = set()
+    for sess in sessions:
+        sid = sess.get("id")
+        if not sid or sess.get("isTerminated") or sid in known:
+            continue
+        att = by_id.get(
+            _branch_attempt_id(str(sess.get("branch") or "")))
+        if (att is None or not _in_flight(att)
+                or sess.get("role") == "orchestrator"):
+            continue
+        snap = _spawn_snapshot(conn, att["attempt_id"])
+        if (snap is None or sid in snap["before_ids"]
+                or str(sess.get("branch") or "") != snap["branch"]
+                or sess.get("harness") != snap["harness"]):
+            continue
+        if att["state"] == "running":
+            if (snap["t0"] is None
+                    or now is None
+                    or float(now) - snap["t0"]
+                    <= _SPAWN_RESOLVE_WINDOW_S):
+                pending.add(sid)
+            continue
+        candidates.setdefault(att["attempt_id"], []).append(sid)
+    bound_ids = set()
+    for attempt_id, sids in candidates.items():
+        if len(sids) == 1 and _bind_session_evidence(
+                conn, by_id[attempt_id], sids[0], now):
+            bound_ids.add(sids[0])
+            out["bound"].append(sids[0])
     for sess in sessions:
         sid = sess.get("id")
         if (not sid or sess.get("isTerminated")
-                or sess.get("role") == "orchestrator"):
+                or sid in known or sid in bound_ids or sid in pending):
             continue
-        if sid in known or _is_scopepilot_branch(
-                str(sess.get("branch") or ""), att_ids):
-            continue
-        live.add(sid)
-        shadow = conn.execute(
-            "SELECT state FROM attempts WHERE attempt_id=?",
-            (_shadow_attempt_id(sid),)).fetchone()
-        if shadow is not None:
-            if shadow["state"] == "quarantined":
-                out["unaccounted"].append(sid)
-                with tx(conn):
-                    # Backfill the durable hold for shadows recorded
-                    # before it existed (F13).
-                    _ensure_shadow_intent(
-                        conn, _shadow_attempt_id(sid), sid, now)
-                if not _shadow_slot_held(conn, _shadow_attempt_id(sid)):
-                    out["over_capacity"].append(sid)
-            continue
-        with tx(conn):
-            held = _quarantine_foreign_session(conn, project_id, sid,
-                                               sess, now)
         out["unaccounted"].append(sid)
-        if not held:
-            out["over_capacity"].append(sid)
-    shadows = conn.execute(
-        "SELECT attempt_id, external_handle FROM attempts"
-        " WHERE attempt_id LIKE ? AND project_id=?"
-        " AND state='quarantined'",
-        (_FOREIGN_ATTEMPT_PREFIX + "%", project_id)).fetchall()
-    for sh in shadows:
-        sid = sh["external_handle"]
-        if sid in live:
-            continue
-        with tx(conn):
-            release_slots(conn, sh["attempt_id"])
-            conn.execute(
-                "UPDATE dispatch_intents SET status='abandoned'"
-                " WHERE attempt_id=? AND status='pending'",
-                (sh["attempt_id"],))
-            conn.execute(
-                "UPDATE attempts SET state='stopped', updated_at=?"
-                " WHERE attempt_id=? AND state='quarantined'",
-                (str(now), sh["attempt_id"]))
-            record_event(conn, "ao.unaccounted_session_end",
-                         "coordinator", project_id=project_id,
-                         attempt_id=sh["attempt_id"],
-                         payload=json.dumps({"session_id": sid}),
+        if sid not in warned:
+            warned.add(sid)
+            record_event(conn, "ao.owner_alert", "coordinator",
+                         project_id=project_id,
+                         payload=json.dumps(
+                             {"alert": "unaccounted AO session detected",
+                              "session_id": sid,
+                              "harness": sess.get("harness"),
+                              "branch": sess.get("branch")}),
                          now=now)
-        out["resolved"].append(sid)
     return out
 
 
-def _ensure_shadow_intent(conn, attempt_id, session_id, now):
-    """The durable over-capacity hold for a foreign-session shadow
-    (F13): while its dispatch intent is pending,
-    ``scheduler._restore_pending_quarantines`` — which runs inside every
-    ``reserve`` before account selection — re-binds the next freed slot
-    to the shadow before any new reservation can claim it. The rogue
-    session's charge therefore materializes ahead of new work even when
-    the charged account (or the global worker pool) is at full
-    capacity. The intent is closed when the session ends."""
-    conn.execute(
-        "INSERT OR IGNORE INTO dispatch_intents (intent_id, attempt_id,"
-        " packet_digest, status, created_at) VALUES (?,?,?,'pending',?)",
-        (f"di-{attempt_id}", attempt_id, f"ao-foreign:{session_id}",
-         str(now)))
-
-
-def _shadow_slot_held(conn, attempt_id):
-    """True while the shadow attempt still occupies a slot row."""
-    row = conn.execute(
-        "SELECT (SELECT COUNT(*) FROM account_slots WHERE attempt_id=?)"
-        " + (SELECT COUNT(*) FROM worker_slots WHERE attempt_id=?)",
-        (attempt_id, attempt_id)).fetchone()
-    return row[0] > 0
-
-
-def _quarantine_foreign_session(conn, project_id, session_id, sess,
-                                now):
-    """Record one unaccounted AO session: a quarantined shadow attempt
-    holding exactly one slot (the matched account's, else a global
-    worker slot) plus the single owner alert (F13). Runs inside the
-    caller's transaction. Returns True when a slot was bound now —
-    at full capacity the hold stays unbound but DURABLE: the pending
-    dispatch intent makes the next freed slot go to the shadow before
-    any new reservation, and an ``ao.over_capacity`` event records the
-    state."""
-    harness = str(sess.get("harness") or "")
-    account_id = _match_foreign_account(conn, harness)
-    attempt_id = _shadow_attempt_id(session_id)
-    ts = str(now)
-    # role mirrors which slot class the hold occupies: 'worker' charges
-    # the global worker pool; a non-worker role keeps the hold on the
-    # identified account slot only (the ruling: exactly one slot).
-    role = "worker" if account_id is None else "orchestrator"
-    conn.execute(
-        "INSERT INTO attempts (attempt_id, project_id, task_id,"
-        " task_revision, role, backend, account_id, state,"
-        " external_handle, runner, created_at, updated_at)"
-        " VALUES (?,?,?,0,?, 'ao', ?, 'quarantined', ?, 'ao', ?, ?)",
-        (attempt_id, project_id, "__ao_unaccounted__", role, account_id,
-         session_id, ts, ts))
-    if account_id:
+def _bind_session_evidence(conn, att, session_id, now):
+    """Bind a documented ``ao session ls`` id to a QUARANTINED attempt:
+    record the handle under a state CAS. A 'running' attempt is bound
+    only by spawn_worker's own final listing — the tick never binds
+    in-flight evidence (F11/F12/F14). A quarantined attempt resolves
+    to running ONLY while its fence is still the task's active fence
+    and the bound account is still active — otherwise the session id
+    is recorded as evidence and the quarantine (with its slots) is
+    left for the operator (in-flight quarantine + fence preserved)."""
+    attempt_id = att["attempt_id"]
+    with tx(conn):
         cur = conn.execute(
-            "UPDATE account_slots SET attempt_id=? WHERE account_id=?"
-            " AND ordinal=(SELECT min(ordinal) FROM account_slots"
-            " WHERE account_id=? AND attempt_id IS NULL)",
-            (attempt_id, account_id, account_id))
-        slot_held = "account" if cur.rowcount else None
-    else:
-        cur = conn.execute(
-            "UPDATE worker_slots SET attempt_id=? WHERE ordinal=("
-            " SELECT min(ordinal) FROM worker_slots"
-            " WHERE attempt_id IS NULL)", (attempt_id,))
-        slot_held = "worker" if cur.rowcount else None
-    _ensure_shadow_intent(conn, attempt_id, session_id, now)
-    if slot_held is None:
-        record_event(conn, "ao.over_capacity", "coordinator",
-                     project_id=project_id, attempt_id=attempt_id,
+            "SELECT state, external_handle FROM attempts"
+            " WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if (cur is None or cur["external_handle"] is not None
+                or cur["state"] != "quarantined"):
+            return False
+        other = conn.execute(
+            "SELECT attempt_id FROM attempts WHERE external_handle=?"
+            " AND attempt_id<>?", (session_id, attempt_id)).fetchone()
+        if other is not None:
+            record_event(conn, "ao.session_id_conflict", "coordinator",
+                         project_id=att["project_id"],
+                         attempt_id=attempt_id,
+                         payload=json.dumps(
+                             {"session_id": session_id,
+                              "recorded_on": other["attempt_id"]}),
+                         now=now)
+            return False
+        resolve = (_fence_current(conn, att)
+                   and _account_active(conn, att))
+        conn.execute(
+            "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
+            " state=?, updated_at=? WHERE attempt_id=?"
+            " AND external_handle IS NULL"
+            " AND state='quarantined'",
+            (session_id, now,
+             "running" if resolve else "quarantined",
+             str(now), attempt_id))
+        conn.execute(
+            "UPDATE dispatch_intents SET status='launched'"
+            " WHERE attempt_id=? AND status='pending'", (attempt_id,))
+        if resolve:
+            conn.execute(
+                "UPDATE tasks SET status='in_progress' WHERE task_id=?"
+                " AND task_revision=? AND active_fence=?",
+                (att["task_id"], att["task_revision"], att["fence"]))
+        record_event(conn, "ao.session_bound", "coordinator",
+                     project_id=att["project_id"],
+                     attempt_id=attempt_id,
                      payload=json.dumps(
-                         {"session_id": session_id, "harness": harness,
-                          "account_id": account_id,
-                          "slot_class": "account" if account_id
-                          else "worker"}), now=now)
-    record_event(conn, "ao.unaccounted_session", "coordinator",
-                 project_id=project_id, attempt_id=attempt_id,
-                 payload=json.dumps(
-                     {"session_id": session_id, "harness": harness,
-                      "account_id": account_id,
-                      "slot_held": slot_held,
-                      "over_capacity": slot_held is None}), now=now)
-    record_event(conn, "ao.owner_alert", "coordinator",
-                 project_id=project_id, attempt_id=attempt_id,
-                 payload=json.dumps(
-                     {"alert": "unaccounted AO session detected",
-                      "session_id": session_id}), now=now)
-    return slot_held is not None
+                         {"session_id": session_id,
+                          "via": "ao session ls branch evidence",
+                          "resolved": resolve}), now=now)
+        return True
+
+
+def _fence_current(conn, att):
+    row = conn.execute(
+        "SELECT active_fence FROM tasks WHERE task_id=? AND"
+        " task_revision=?",
+        (att["task_id"], att["task_revision"])).fetchone()
+    return row is not None and row["active_fence"] == att["fence"]
+
+
+def _normalize_credential_ref(ref):
+    """Canonical form for credential_ref comparisons (C2-2): enrolled
+    references are stored verbatim, so two operators can declare the
+    same AO credential with different surrounding whitespace and evade
+    the exclusivity check. AO account ids never carry significant edge
+    whitespace, so stripping is the full canonicalization — interior
+    characters (including case) stay significant because AO itself
+    compares ids verbatim."""
+    return (ref or "").strip()
 
 
 def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                  account_id=None, ao_account=None, now=None):
-    """Map a queued or reserved ScopePilot attempt to `ao spawn` and record
-    the AO session id via the handoff/attach path (the single
-    attach/fence path — fencing itself is never duplicated here).
+    """Launch `ao spawn` for a RESERVED ScopePilot attempt whose fence is
+    current (M9D AC-1) and record the AO session id. A queued attempt is
+    refused — the reservation is what binds the account, claims the
+    slots and mints the fence; a reserved attempt on another backend is
+    handed off by the operator first (``attempt handoff --backend ao``)
+    and its successor reserved before it can be spawned.
 
     Ordering is deliberate (Tier A):
 
-    1. A reserved attempt on another backend is handed off FIRST so the
-       AO-bound successor attempt_id and its fresh fence are what go into
-       --branch/--name/--prompt (the packet).
-    2. The account is resolved; the harness must equal the enrolled
-       harness; the harness's AO auth is verified via ``ao agent ls``
-       and, for --account-capable harnesses, the AO subscription account
-       is verified via ``ao account ls`` (F3). Eligibility and the
-       attempt's provenance-verified base are checked — all BEFORE any
-       slot claim, so a validation failure leaves the attempt untouched.
-    3. The dedicated starting ref is published in the AO project's own
-       repository BEFORE claiming slots (F4/F11 fail-closed).
-    4. A compare-and-set write (state + runner) serializes concurrent
-       callers; the slot claim follows (handoff.attach for queued
-       attempts, an atomic reserved->running claim for reserved ones).
-       A post-claim eligibility recheck runs in its own transaction —
-       an account disabled before or during the claim rolls the claim
-       back instead of launching (F10).
-    5. `ao spawn` runs. A pre-exec failure provably launched nothing →
-       the claim is undone. Every post-exec failure (non-zero exit,
-       timeout, unparseable success output) is AMBIGUOUS — a session may
-       exist — so the attempt is quarantined, keeping its slots until
-       evidence resolves it (F1).
-    6. The real session id replaces the NULL handle under a state CAS —
-       if the attempt was stopped/revoked mid-flight, the live session id
+    1. State and authority: the attempt must be 'reserved', backend
+       'ao', and its fence must equal the task's active_fence — all
+       rechecked inside the claim transaction so a stop/handoff racing
+       the spawn cannot be resurrected.
+    2. The RESERVED account is the only account that may be charged —
+       an explicit --account may confirm it, never rebind. The harness
+       must equal the enrolled harness AND be one of the two harnesses
+       with a documented per-session credential binding
+       (claude-code/codex); every other harness is refused BEFORE any
+       spawn (F1). The AO account passed as ``--account`` is exactly
+       the reserved account's declared AO reference (credential_ref) —
+       a missing or mismatched reference refuses the spawn with no
+       silent default.
+    3. The dedicated starting ref is published in the declared AO
+       project repository (policy.ao_repo_path) BEFORE the claim
+       (F4/F11 fail-closed).
+    4. A compare-and-set write (runner marker) serializes concurrent
+       callers; the atomic reserved->running claim follows, keeping
+       the slots the reservation already holds. A post-claim
+       eligibility + fence recheck runs in its own transaction — an
+       account disabled or a fence bumped before or during the claim
+       rolls the claim back instead of launching (F10).
+    5. Immediately before `ao spawn` runs, the live session ids are
+       snapshotted with the documented read-only ``ao session ls``
+       (D-44). A snapshot failure launches nothing — the claim is
+       undone like a pre-exec failure. `ao spawn` then runs: a
+       pre-exec failure provably launched nothing → the claim is
+       undone and the reservation restored. Every post-exec failure
+       (non-zero exit, timeout) is AMBIGUOUS — a session may exist —
+       so the attempt is quarantined, keeping its slots until
+       evidence resolves it (AC-2).
+    6. AO 0.15.6 documents NO spawn stdout schema — stdout is never
+       parsed. The session id is bound only from the documented
+       ``ao session ls`` row on this attempt's dedicated --branch
+       that is NEW relative to the pre-spawn snapshot
+       (``_spawn_evidence``); zero or multiple new matches — or an
+       unreachable listing — is an ambiguous outcome → quarantine,
+       holding the slots, with ``ao.spawn_ambiguous`` recorded (the
+       detection tick re-binds when the session later surfaces).
+    7. The session id replaces the NULL handle under a state CAS — if
+       the attempt was stopped/revoked mid-flight, the live session id
        is recorded in an event instead of resurrecting the attempt.
     """
     att = conn.execute(
@@ -1121,71 +585,55 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     ).fetchone()
     if att is None:
         raise NotFound(f"attempt {attempt_id}")
-    if att["state"] not in ("queued", "reserved"):
+    if att["state"] != "reserved":
         raise Conflict(
-            f"attempt {attempt_id} must be queued or reserved, "
-            f"got {att['state']}")
-    if att["state"] == "queued" and att["backend"] != "ao":
+            f"attempt {attempt_id} must be reserved, got "
+            f"{att['state']} (AC-1: spawn-worker launches only "
+            "reserved current-fence attempts)")
+    if att["backend"] != "ao":
         raise Conflict(
-            f"attempt {attempt_id} is queued for backend "
-            f"{att['backend']}, not ao")
-
-    # Hand off BEFORE building the packet so the spawned worker carries
-    # the active successor attempt_id and fence (F2).
-    if att["state"] == "reserved" and att["backend"] != "ao":
-        target_id = handoff.handoff(
-            conn, attempt_id=attempt_id, to_backend="ao",
-            reason="ao spawn-worker",
-            checkpoint_sha=att["checkpoint_sha"], now=now)
-        att = conn.execute(
-            "SELECT * FROM attempts WHERE attempt_id=?", (target_id,)
-        ).fetchone()
-    else:
-        target_id = attempt_id
+            f"attempt {attempt_id} is reserved for backend "
+            f"{att['backend']}, not ao; hand it off and reserve the "
+            "successor first")
+    target_id = attempt_id
 
     task = conn.execute(
         "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
         (att["task_id"], att["task_revision"])).fetchone()
     if task is None:
         raise NotFound(f"task {att['task_id']} r{att['task_revision']}")
+    if att["fence"] is None or task["active_fence"] != att["fence"]:
+        raise FenceError(
+            f"attempt {target_id} holds stale fence {att['fence']} "
+            f"(active fence is {task['active_fence']}); refusing to "
+            "spawn a superseded attempt")
 
-    # Account resolution (F10: every source then passes eligibility).
-    if att["state"] == "reserved":
-        if account_id and account_id != att["account_id"]:
-            raise Conflict(
-                f"attempt {target_id} is reserved on account "
-                f"{att['account_id']}; hand it off to rebind")
-        acct = att["account_id"]
-        if acct is None:
-            raise Conflict(
-                f"reserved attempt {target_id} has no bound account")
-    else:
-        acct = account_id or att["account_id"]
-        if acct is None:
-            acct, reason = accounts.select_account(
-                conn, json.loads(task["account_selector"]),
-                project_id=att["project_id"], role=att["role"],
-                backend=att["backend"], now=now or 0)
-            if acct is None:
-                raise Conflict(
-                    f"account required to attach AO attempt ({reason})")
+    # The RESERVED account is bound — an explicit --account may only
+    # confirm it (F10: the bound account then passes eligibility).
+    if account_id and account_id != att["account_id"]:
+        raise Conflict(
+            f"attempt {target_id} is reserved on account "
+            f"{att['account_id']}; hand it off to rebind")
+    acct = att["account_id"]
+    if acct is None:
+        raise Conflict(
+            f"reserved attempt {target_id} has no bound account")
     acct_row = conn.execute(
         "SELECT * FROM accounts WHERE account_id=?", (acct,)).fetchone()
     if acct_row is None:
         raise Conflict(f"account {acct} is not enrolled")
 
-    chosen_harness = harness or acct_row["harness"] or "devin"
-    if acct_row["harness"] and acct_row["harness"] != chosen_harness:
+    chosen_harness = harness or acct_row["harness"]
+    if acct_row["harness"] != chosen_harness:
         raise Conflict(
             f"account {acct} is enrolled for harness "
             f"{acct_row['harness']}, not {chosen_harness}")
 
-    # §6.3: recheck the exact installed harness and auth state before
-    # launch, then bind the enrolled account to the credential AO will
-    # actually use — a declared AO account id verified via `ao account
-    # ls` for account-capable harnesses, an exclusive ao:<harness>
-    # daemon-credential claim for the rest (F3).
-    _verify_harness_authorized(chosen_harness)
+    # AC-1/F1: bind the enrolled account to the credential AO will
+    # actually charge — the declared AO account id from the reserved
+    # account's credential_ref, passed as the documented --account
+    # flag. Unsupported harnesses and absent/mismatched references are
+    # refused here, before any AO call or claim.
     ao_acct = _ao_account(conn, chosen_harness, acct_row, ao_account)
 
     # Eligibility pre-check (the authoritative recheck runs inside the
@@ -1193,7 +641,6 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     _launch_eligibility(conn, att, acct, target_id, now)
 
     ao_project = project_id or att["project_id"]
-    proj = _project(ao_project)
 
     # Provenance (F4): the worker must start from the attempt's recorded
     # checkpoint or the task contract's approved base — never from the
@@ -1210,8 +657,7 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             f"attempt {target_id} base {att['base_sha']} does not match "
             f"the approved task base {task['base_sha']}")
 
-    branch = (f"scopepilot/{target_id}/{starting_sha[:12]}"
-              if starting_sha else f"scopepilot/{target_id}")
+    branch = _worker_branch(target_id, starting_sha)
     name = f"scopepilot-{att['task_id']}-{target_id}"[:100]
 
     packet = {
@@ -1224,8 +670,7 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         "account_id": acct,
         "harness": chosen_harness,
         "ao_account": ao_acct,
-        "credential_binding": _normalize_credential_ref(
-            acct_row["credential_ref"]),
+        "credential_binding": ao_acct,
         "allowed_paths": json.loads(task["allowed_paths"]),
         "mandatory_checks": json.loads(task["mandatory_checks"]),
         "packet_digest": att["packet_digest"],
@@ -1240,28 +685,22 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             f" ({starting_sha}).")
     prompt += "\n" + json.dumps(packet, sort_keys=True)
 
-    # Publish the dedicated starting ref inside the AO project's own
+    # Publish the dedicated starting ref inside the declared AO project
     # repository BEFORE claiming slots (F4/F11): a failure here leaves
     # the attempt untouched — no slot or handle cleanup needed.
-    base_branch = _materialize_base(proj.get("path"), target_id,
-                                    starting_sha)
+    base_branch = _materialize_base(
+        _ao_repo_path(conn, att["project_id"]), target_id, starting_sha)
 
     # Serialize concurrent callers on THIS attempt with an atomic
-    # compare-and-set (F1): a queued attempt is claimed by the first
-    # writer to set runner='ao'; a reserved attempt must still be
-    # reserved. If the attempt moved on (another caller attached, or it
-    # was stopped) the CAS matches zero rows and we never touch the
-    # dispatch intent or runner of a running attempt.
+    # compare-and-set (F1): the first writer to set runner='ao' while
+    # the attempt is still 'reserved' owns the launch. If the attempt
+    # moved on (another caller claimed it, or it was stopped/handed
+    # off) the CAS matches zero rows and we never touch the dispatch
+    # intent or runner of a running attempt.
     with tx(conn):
-        if att["state"] == "reserved":
-            cur = conn.execute(
-                "UPDATE attempts SET runner=? WHERE attempt_id=?"
-                " AND state='reserved'", (_AO_RUNNER, target_id))
-        else:
-            cur = conn.execute(
-                "UPDATE attempts SET runner=? WHERE attempt_id=?"
-                " AND state='queued' AND runner IS NULL",
-                (_AO_RUNNER, target_id))
+        cur = conn.execute(
+            "UPDATE attempts SET runner=? WHERE attempt_id=?"
+            " AND state='reserved'", (_AO_RUNNER, target_id))
         if cur.rowcount == 0:
             raise Conflict(
                 f"attempt {target_id} is no longer available for AO "
@@ -1276,18 +715,13 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             "UPDATE dispatch_intents SET status='pending'"
             " WHERE attempt_id=?", (target_id,))
 
-    # Lock capacity + grants BEFORE `ao spawn` ever runs (F1). The handle
-    # stays NULL until the session id is known, so reconcile covers the
-    # crash window. handoff.attach claims a free slot for 'queued'
-    # attempts; _claim_reserved keeps the slots the reservation already
-    # holds and revalidates inside the same transaction.
+    # Move reserved -> running BEFORE `ao spawn` ever runs (F1). The
+    # handle stays NULL until the session id is known, so reconcile
+    # covers the crash window. _claim_reserved keeps the slots the
+    # reservation already holds and revalidates state, slots and fence
+    # inside the same transaction.
     try:
-        if att["state"] == "reserved":
-            _claim_reserved(conn, target_id, acct, now)
-        else:
-            handoff.attach(conn, attempt_id=target_id,
-                           external_session=None,
-                           account_id=acct, now=now)
+        _claim_reserved(conn, target_id, acct, now)
     except ScopePilotError:
         _restore_claim_marker(conn, att, target_id, now)
         raise
@@ -1306,12 +740,35 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     spawn_argv = ["spawn", "--project", ao_project, "--kind", "worker",
                   "--harness", chosen_harness, "--branch", branch,
                   "--name", name, "--prompt", prompt,
-                  "--base", base_branch]
-    if ao_acct:
-        spawn_argv += ["--account", ao_acct]
+                  "--base", base_branch,
+                  "--account", ao_acct]
+
+    # D-44: snapshot the session ids BEFORE `ao spawn` so the evidence
+    # diff afterwards binds only a session this spawn created — a
+    # preexisting session on the dedicated branch (foreign squatter,
+    # stale residue) is never launch evidence. A snapshot failure means
+    # no baseline and no spawn: provably nothing launched by us, so
+    # the claim is undone like a pre-exec failure.
+    try:
+        before_ids = _session_ids(ao_project)
+    except ScopePilotError as e:
+        _undo_claim(conn, att, target_id,
+                    f"pre-spawn session snapshot failed: {e}", now)
+        raise
+
+    # Persist the baseline BEFORE the spawn runs so the detection tick
+    # can replay the same novelty rule after a coordinator restart:
+    # only ids absent from this snapshot are launch evidence, and a
+    # NULL-handle attempt with no snapshot provably launched nothing.
+    with tx(conn):
+        record_event(conn, "ao.spawn_snapshot", "coordinator",
+                     project_id=att["project_id"], attempt_id=target_id,
+                     payload=json.dumps(
+                         {"branch": branch, "harness": chosen_harness,
+                          "before_ids": sorted(before_ids)}), now=now)
 
     try:
-        out = run_ao(spawn_argv, timeout=120)
+        run_ao(spawn_argv, timeout=120)
     except ScopePilotError as e:
         if getattr(e, "pre_exec", False):
             # The ao process was never started: provably no session.
@@ -1319,21 +776,34 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         else:
             # Post-exec ambiguous (non-zero exit, timeout, other
             # subprocess error): the daemon may have created a session.
-            # Quarantine retains slots until evidence resolves it (F1).
+            # Quarantine retains slots until evidence resolves it.
             _quarantine(conn, att, target_id, str(e), now)
         raise
+
+    # AC-2: rc==0 but AO 0.15.6 has NO documented spawn stdout schema —
+    # stdout is never parsed. The session id comes only from the
+    # documented `ao session ls` row on this attempt's dedicated
+    # branch that is NEW relative to the pre-spawn snapshot; zero or
+    # multiple new matches is an ambiguous response → quarantine,
+    # holding the slots (the detection tick re-binds when the session
+    # later surfaces).
     try:
-        session_id = _parse_session_id(out)
+        session_id = _spawn_evidence(ao_project, branch, chosen_harness,
+                                     before_ids)
     except ScopePilotError as e:
-        # rc==0 but no session id: a session may exist — quarantine,
-        # never release the slots back onto an unknown session (F1).
         _quarantine(conn, att, target_id, str(e), now)
         raise
 
     with tx(conn):
+        # The detection tick never binds 'running' attempts — a CAS
+        # miss here can only mean the attempt genuinely left 'running'
+        # (stop/revoke/handoff raced the spawn): the session this
+        # listing selected is then unowned evidence, not our handle
+        # (F11/F12/F14).
         cur = conn.execute(
             "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
-            " updated_at=? WHERE attempt_id=? AND state='running'",
+            " updated_at=? WHERE attempt_id=? AND state='running'"
+            " AND external_handle IS NULL",
             (session_id, now, str(now), target_id))
         recorded = cur.rowcount == 1
         if recorded:
@@ -1370,19 +840,32 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
             "account_id": acct, "ao_account": ao_acct}
 
 
-def _verify_harness_authorized(harness):
-    """`ao agent ls` must report the harness present and authorized —
-    §6.3 recheck of installed harness/auth state before launch."""
-    agents = _supported_agents()
-    agent = agents.get(harness)
-    if agent is None:
-        raise Conflict(
-            f"harness {harness} is not in ao agent ls")
-    if agent.get("authStatus") != "authorized":
-        raise Conflict(
-            f"ao agent ls authStatus for {harness} is "
-            f"{agent.get('authStatus')}; refusing to launch on an "
-            "unverified credential")
+def _spawn_evidence(ao_project, branch, harness, before_ids):
+    """The documented success evidence for `ao spawn` (D-44): exactly
+    one NEW live session ``ao session ls`` reports on this attempt's
+    dedicated ``--branch`` running the bound harness — new meaning its
+    id was absent from the pre-spawn snapshot ``before_ids``, so a
+    session that predates the spawn is never evidence. Returns the
+    session id, or raises ScopePilotError when zero or multiple new
+    rows match — the caller quarantines, holding the slots."""
+    try:
+        matches = {s["id"] for s in _session_ls(ao_project)
+                   if s.get("branch") == branch
+                   and s.get("harness") == harness
+                   and not s.get("isTerminated")
+                   and s.get("role") != "orchestrator"
+                   and s.get("id")
+                   and s["id"] not in before_ids}
+    except ScopePilotError as e:
+        raise ScopePilotError(
+            "ao spawn exited 0 but the session evidence check "
+            f"(ao session ls) failed: {e}")
+    if len(matches) == 1:
+        return matches.pop()
+    raise ScopePilotError(
+        "ao spawn returned but ao session ls shows "
+        f"{len(matches)} NEW live session(s) on branch {branch} with "
+        f"harness {harness}; outcome ambiguous")
 
 
 def _launch_eligibility(conn, att, account_id, attempt_id, now):
@@ -1404,10 +887,9 @@ def _launch_eligibility(conn, att, account_id, attempt_id, now):
 
 
 def _claim_reserved(conn, attempt_id, account_id, now):
-    """Atomically move a reserved attempt to running. Unlike
-    handoff.attach — which claims a free slot for a 'queued' attempt —
-    this keeps the account and worker slots the reservation already
-    holds, re-validating state, grant and eligibility inside the SAME
+    """Atomically move a reserved attempt to running, keeping the
+    account and worker slots the reservation already holds and
+    re-validating state, fence, grant and eligibility inside the SAME
     transaction so a concurrent caller cannot act on stale state (F1)."""
     with tx(conn):
         att = conn.execute(
@@ -1418,6 +900,7 @@ def _claim_reserved(conn, attempt_id, account_id, now):
         if att["state"] != "reserved":
             raise Conflict(
                 f"attempt {attempt_id} is {att['state']}, not reserved")
+        _assert_current_fence(conn, att)
         _launch_eligibility(conn, att, account_id, attempt_id, now)
         held = conn.execute(
             "SELECT COUNT(*) FROM account_slots WHERE attempt_id=?",
@@ -1442,7 +925,7 @@ def _claim_reserved(conn, attempt_id, account_id, now):
             "UPDATE tasks SET status='in_progress' WHERE task_id=?"
             " AND task_revision=?",
             (att["task_id"], att["task_revision"]))
-        record_event(conn, "attempt.attached", "operator",
+        record_event(conn, "attempt.attached", "coordinator",
                      project_id=att["project_id"], attempt_id=attempt_id,
                      payload=json.dumps({"session": None,
                                          "account_id": account_id,
@@ -1473,15 +956,32 @@ def _post_claim_eligibility(conn, att, target_id, account_id, now):
         if cur is None or cur["state"] != "running":
             raise Conflict(
                 f"attempt {target_id} is no longer running")
+        _assert_current_fence(conn, att)
         _launch_eligibility(conn, att, account_id, target_id, now)
 
 
+def _assert_current_fence(conn, att):
+    """AC-1: the attempt's fence must still be the task's active_fence —
+    a stop/handoff/revoke between the pre-check and the claim bumped it,
+    and spawning a superseded attempt would hand a worker authority it
+    no longer holds."""
+    row = conn.execute(
+        "SELECT active_fence FROM tasks WHERE task_id=? AND"
+        " task_revision=?",
+        (att["task_id"], att["task_revision"])).fetchone()
+    if att["fence"] is None or row is None \
+            or row["active_fence"] != att["fence"]:
+        raise FenceError(
+            f"attempt {att['attempt_id']} holds stale fence "
+            f"{att['fence']} (active fence is "
+            f"{None if row is None else row['active_fence']})")
+
+
 def _undo_claim(conn, att, target_id, reason, now):
-    """Roll back a slot claim when nothing was (or will be) launched:
-    a queued attempt releases its slots and returns to 'queued'; a
-    reserved attempt keeps its reservation slots and returns to
-    'reserved'. Guarded on the attempt still being 'running' — an
-    externally stopped attempt is left alone (nothing launched)."""
+    """Roll back a claim when nothing was (or will be) launched: the
+    attempt keeps its reservation slots and returns to 'reserved'.
+    Guarded on the attempt still being 'running' — an externally stopped
+    attempt is left alone (nothing launched)."""
     with tx(conn):
         cur = conn.execute(
             "SELECT state FROM attempts WHERE attempt_id=?",
@@ -1498,27 +998,15 @@ def _undo_claim(conn, att, target_id, reason, now):
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=?", (target_id,))
-        if att["state"] == "reserved":
-            conn.execute(
-                "UPDATE attempts SET state='reserved',"
-                " external_handle=NULL, runner=?, updated_at=?"
-                " WHERE attempt_id=?",
-                (att["runner"], str(now), target_id))
-            conn.execute(
-                "UPDATE tasks SET status='reserved' WHERE task_id=?"
-                " AND task_revision=?",
-                (att["task_id"], att["task_revision"]))
-        else:
-            release_slots(conn, target_id)
-            conn.execute(
-                "UPDATE attempts SET state='queued', account_id=?,"
-                " external_handle=NULL, runner=NULL, updated_at=?"
-                " WHERE attempt_id=?",
-                (att["account_id"], str(now), target_id))
-            conn.execute(
-                "UPDATE tasks SET status='eligible' WHERE task_id=?"
-                " AND task_revision=?",
-                (att["task_id"], att["task_revision"]))
+        conn.execute(
+            "UPDATE attempts SET state='reserved',"
+            " external_handle=NULL, runner=?, updated_at=?"
+            " WHERE attempt_id=?",
+            (att["runner"], str(now), target_id))
+        conn.execute(
+            "UPDATE tasks SET status='reserved' WHERE task_id=?"
+            " AND task_revision=?",
+            (att["task_id"], att["task_revision"]))
         record_event(conn, "attempt.launch_failed", "coordinator",
                      project_id=att["project_id"], attempt_id=target_id,
                      payload=json.dumps({"error": reason}), now=now)
@@ -1526,92 +1014,335 @@ def _undo_claim(conn, att, target_id, reason, now):
 
 def _quarantine(conn, att, target_id, error, now):
     """Ambiguous spawn outcome: keep slots until evidence resolves the
-    attempt (quarantine invariant). Guarded on 'running' — an attempt
-    that was stopped concurrently is left as the operator set it, with
-    the ambiguous outcome still recorded."""
+    attempt (quarantine invariant) and record ``ao.spawn_ambiguous``
+    (D-44) — post-exec failure, unreachable or inconclusive session
+    evidence are all the same unknown outcome. Guarded on 'running' —
+    an attempt that was stopped concurrently is left as the operator
+    set it, with the ambiguous outcome still recorded."""
     with tx(conn):
         cur = conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=?"
             " WHERE attempt_id=? AND state='running'",
             (str(now), target_id))
-        if cur.rowcount == 0:
-            record_event(
-                conn, "ao.spawn_ambiguous", "coordinator",
-                project_id=att["project_id"], attempt_id=target_id,
-                payload=json.dumps({"error": error}), now=now)
-            return
-        record_event(conn, "attempt.quarantined", "coordinator",
+        if cur.rowcount:
+            record_event(conn, "attempt.quarantined", "coordinator",
+                         project_id=att["project_id"],
+                         attempt_id=target_id,
+                         payload=json.dumps({"error": error}), now=now)
+        record_event(conn, "ao.spawn_ambiguous", "coordinator",
                      project_id=att["project_id"], attempt_id=target_id,
                      payload=json.dumps({"error": error}), now=now)
 
 
+def _kill_unresolved(conn, att, error, now):
+    """A recorded AO session could not be confirmed dead (D-44): a live
+    attempt quarantines retaining its slots; an already-terminal
+    attempt has no slots left to hold, so the failure is event-only."""
+    live = ",".join("?" * len(_QUIET_ATTEMPT_STATES))
+    with tx(conn):
+        cur = conn.execute(
+            f"UPDATE attempts SET state='quarantined', updated_at=?"
+            f" WHERE attempt_id=? AND state IN ({live})",
+            (str(now), att["attempt_id"], *_QUIET_ATTEMPT_STATES))
+        if cur.rowcount:
+            _ensure_quarantined_slots(conn, att)
+            record_event(
+                conn, "attempt.quarantined", "coordinator",
+                project_id=att["project_id"],
+                attempt_id=att["attempt_id"],
+                payload=json.dumps({"error": error}), now=now)
+        record_event(
+            conn, "ao.session_kill_unresolved", "coordinator",
+            project_id=att["project_id"], attempt_id=att["attempt_id"],
+            payload=json.dumps(
+                {"session_id": att["external_handle"],
+                 "error": error}), now=now)
+
+
+def ensure_session_dead(conn, attempt_id, *, now=None):
+    """D-44 kill-then-confirm for a recorded AO session: invoke
+    ``ao session kill <id>`` and then REQUIRE ``ao session ls`` to
+    show the session absent or terminated before returning True.
+
+    On ANY kill failure (D-44 literal — even when a later listing
+    happens to show the session gone), a still-listed live session, or
+    a failed confirmation listing, the attempt is quarantined
+    (retaining its slots) and Conflict is raised — the caller must NOT
+    release capacity a live session may still use. Attempts without a
+    recorded AO handle return True immediately."""
+    att = conn.execute(
+        "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if att is None:
+        raise NotFound(f"attempt {attempt_id}")
+    session_id = att["external_handle"]
+    if att["backend"] != "ao":
+        return True
+    if session_id is None:
+        # F15: a parked (decision/cancel) claimed attempt carries an
+        # unresolved AO spawn even with no handle — handoff's release
+        # must not proceed; route the full unresolved-spawn contract
+        # (unclaimed attempts return early inside).
+        if att["state"] in ("waiting_decision", "cancelling"):
+            return ensure_no_live_session(conn, attempt_id, now=now)
+        return True
+    project_id = att["project_id"]
+    try:
+        run_ao(["session", "kill", session_id, "--project",
+                project_id])
+    except ScopePilotError as e:
+        # D-44 literal: a kill that FAILED is unresolved — the listing
+        # is not consulted as a substitute for a successful kill.
+        _kill_unresolved(
+            conn, att, f"ao session kill failed: {e}", now)
+        raise Conflict(
+            f"attempt {attempt_id}: ao session kill {session_id} "
+            f"failed ({e}); the attempt is quarantined retaining "
+            "its slots")
+    try:
+        rows = _session_ls(project_id)
+    except ScopePilotError as e:
+        _kill_unresolved(conn, att, str(e), now)
+        raise Conflict(
+            f"attempt {attempt_id}: ao session ls could not confirm "
+            f"session {session_id} dead after ao session kill "
+            f"(ls: {e}); the attempt is "
+            "quarantined retaining its slots")
+    live = [s for s in rows
+            if s.get("id") == session_id
+            and not s.get("isTerminated")]
+    if live:
+        _kill_unresolved(
+            conn, att, f"session {session_id} still listed live "
+            "after ao session kill", now)
+        raise Conflict(
+            f"attempt {attempt_id}: AO session {session_id} is still "
+            "live after ao session kill; the attempt is quarantined "
+            "retaining its slots")
+    record_event(
+        conn, "ao.session_dead", "coordinator",
+        project_id=project_id, attempt_id=attempt_id,
+        payload=json.dumps(
+            {"session_id": session_id,
+             "confirmed_via": "ao session ls"}), now=now)
+    return True
+
+
+def ensure_no_live_session(conn, attempt_id, *, now=None):
+    """F7/D-44: a release path (account revoke, decision ask, or an
+    attempt stop on a decision-parked attempt) must not free an AO
+    attempt's slots while a session its spawn may have created can
+    still be live — or still be CREATED. A recorded handle is ensured
+    dead via ``ensure_session_dead``; for a NULL-handle attempt with a
+    persisted spawn snapshot the outcome is still unresolved: every
+    NOVEL live session on the attempt's dedicated branch running the
+    spawned harness — the same evidence rule the detection tick
+    applies — is killed and confirmed absent via ``ao session ls``,
+    and then the attempt is quarantined retaining its slots and the
+    release ABORTED (Conflict): `ao spawn` may still be in flight, or
+    the daemon may surface the session after this scan, so no listing
+    can prove nothing more will appear. A session surfacing later
+    binds as recorded evidence on the quarantined attempt; the
+    operator resolves the hold via a later stop/revoke once evidence
+    exists.
+
+    An attempt spawn_worker never claimed (``runner != 'ao'`` — no
+    snapshot can exist either, since the snapshot is persisted between
+    claim and spawn) provably launched nothing — unknown sessions stay
+    warning-only (AC-4). A 'reserved' or terminal attempt likewise
+    launched nothing or is already resolved."""
+    att = conn.execute(
+        "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if att is None:
+        raise NotFound(f"attempt {attempt_id}")
+    if att["backend"] != "ao" or att["state"] == "reserved":
+        return True
+    if att["external_handle"] is not None:
+        return ensure_session_dead(conn, attempt_id, now=now)
+    if att["state"] in _TERMINAL_ATTEMPT_STATES:
+        return True
+    if att["runner"] != _AO_RUNNER:
+        return True
+    snap = _spawn_snapshot(conn, attempt_id)
+    if snap is not None:
+        project_id = att["project_id"]
+        live = [s for s in _session_ls(project_id)
+                if s.get("id") and not s.get("isTerminated")
+                and s["id"] not in snap["before_ids"]
+                and str(s.get("branch") or "") == snap["branch"]
+                and s.get("harness") == snap["harness"]
+                and s.get("role") != "orchestrator"]
+        for sess in live:
+            sid = sess["id"]
+            try:
+                run_ao(["session", "kill", sid, "--project",
+                        project_id])
+            except ScopePilotError as e:
+                # D-44 literal: a failed kill is unresolved even when a
+                # later listing might show the session gone.
+                _kill_unresolved(
+                    conn, att, f"ao session kill {sid} failed: {e}",
+                    now)
+                raise Conflict(
+                    f"attempt {attempt_id}: ao session kill {sid} "
+                    f"failed ({e}); the attempt is quarantined "
+                    "retaining its slots")
+            try:
+                after = _session_ls(project_id)
+            except ScopePilotError as e:
+                _kill_unresolved(conn, att, str(e), now)
+                raise Conflict(
+                    f"attempt {attempt_id}: ao session ls could not "
+                    f"confirm session {sid} dead after ao session kill "
+                    f"(ls: {e}); the attempt "
+                    "is quarantined retaining its slots")
+            if [s for s in after if s.get("id") == sid
+                    and not s.get("isTerminated")]:
+                _kill_unresolved(
+                    conn, att, f"session {sid} still listed live after "
+                    "ao session kill", now)
+                raise Conflict(
+                    f"attempt {attempt_id}: AO session {sid} is still "
+                    "live after ao session kill; the attempt is "
+                    "quarantined retaining its slots")
+            record_event(
+                conn, "ao.session_dead", "coordinator",
+                project_id=project_id, attempt_id=attempt_id,
+                payload=json.dumps(
+                    {"session_id": sid,
+                     "confirmed_via": "ao session ls",
+                     "unrecorded": True}), now=now)
+    bound = None
+    with tx(conn):
+        cur = conn.execute(
+            "SELECT state, external_handle FROM attempts"
+            " WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if cur is None or cur["state"] in _TERMINAL_ATTEMPT_STATES:
+            return True  # resolved concurrently — nothing left to hold
+        bound = cur["external_handle"]
+        if _fence_current(conn, att):
+            # revoke submission authority while it is still ours —
+            # mirrors scheduler.stop_attempt's in-flight quarantine
+            _bump_task_fence(
+                conn, att["task_id"], att["task_revision"], now)
+        chg = conn.execute(
+            "UPDATE attempts SET state='quarantined', updated_at=?"
+            " WHERE attempt_id=? AND state<>'quarantined'",
+            (str(now), attempt_id))
+        _ensure_quarantined_slots(conn, att)
+        if chg.rowcount:
+            record_event(
+                conn, "attempt.quarantined", "coordinator",
+                project_id=project_id, attempt_id=attempt_id,
+                payload=json.dumps(
+                    {"reason": "release requested while the AO spawn "
+                               "outcome is unresolved"}), now=now)
+    if bound is not None:
+        # A detection-tick bind interleaved between the scan and the
+        # quarantine — the now-recorded session is still live; kill and
+        # confirm it before reporting the release aborted.
+        ensure_session_dead(conn, attempt_id, now=now)
+    raise Conflict(
+        f"attempt {attempt_id}: AO spawn outcome is unresolved — a "
+        "session may still surface; the attempt is quarantined "
+        "retaining its slots and the release is aborted")
+
+
+def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
+    """The recorded-session stop contract (D-44): for an AO attempt
+    with a recorded session id, ``ao session kill`` must run and
+    ``ao session ls`` must confirm the session gone BEFORE the
+    reservation is released — see ensure_session_dead. Kill failure
+    or a still-listed session quarantines, retaining slots, and
+    raises (no release).
+
+    Every other attempt delegates to scheduler.stop_attempt — an AO
+    spawn still in flight (running, no recorded handle) is ambiguous
+    and quarantines there (F1), and non-AO backends keep their own
+    runner-based stop semantics."""
+    att = conn.execute(
+        "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if att is None:
+        raise NotFound(f"attempt {attempt_id}")
+    if att["backend"] != "ao":
+        return stop_attempt(conn, attempt_id, now=now,
+                            final_state=final_state)
+    if att["external_handle"] is None:
+        if att["state"] in ("waiting_decision", "cancelling"):
+            # F7/F15: parked mid-spawn — scheduler.stop_attempt would
+            # release a state it does not know is an unresolved AO
+            # spawn; route through the kill+quarantine contract
+            # (unclaimed attempts return early inside).
+            ensure_no_live_session(conn, attempt_id, now=now)
+        return stop_attempt(conn, attempt_id, now=now,
+                            final_state=final_state)
+    ensure_session_dead(conn, attempt_id, now=now)
+    if att["state"] in _TERMINAL_ATTEMPT_STATES:
+        return  # already terminal; the leaked session was killed above
+    with tx(conn):
+        cur = conn.execute(
+            "SELECT state FROM attempts WHERE attempt_id=?",
+            (attempt_id,)).fetchone()
+        if (cur is None
+                or cur["state"] in _TERMINAL_ATTEMPT_STATES):
+            return  # resolved concurrently; never re-release
+        if _fence_current(conn, att):
+            # revoke submission authority only while this attempt still
+            # holds the fence (mirrors scheduler.stop_attempt)
+            _bump_task_fence(
+                conn, att["task_id"], att["task_revision"], now)
+        _release_and_finish(conn, attempt_id, final_state, now)
+        _recycle_task_if_unclaimed(
+            conn, att["task_id"], att["task_revision"], attempt_id)
+        record_event(
+            conn, "ao.session_stopped", "coordinator",
+            project_id=att["project_id"], attempt_id=attempt_id,
+            payload=json.dumps(
+                {"session_id": att["external_handle"],
+                 "final_state": final_state}), now=now)
+
+
 def _ao_account(conn, chosen_harness, acct_row, ao_account):
     """Bind the recorded ScopePilot account to the account AO will run,
-    or refuse (F3). An AO launch may only charge a credential the
-    enrolled ScopePilot account demonstrably claims.
+    or refuse BEFORE spawn (AC-1/F1). An AO launch may only charge a
+    credential the enrolled ScopePilot account demonstrably claims.
 
-    Harnesses claude-code/codex accept `ao spawn --account`: the ScopePilot
-    account MUST declare its AO account id in credential_ref — the
-    declaration is then VERIFIED against `ao account ls` (exists on this
-    host, belongs to the harness's provider, logged in). An explicit
-    --ao-account may only confirm the enrolled id, never substitute for
-    it: AO membership alone does not prove association with this
-    ScopePilot account.
+    AO 0.15.6 documents ``ao spawn --account`` for Claude Code and Codex
+    subscription accounts ONLY ("Claude Code or Codex account id to
+    start on"); every other harness is refused outright — a
+    self-declared ``ao:<harness>`` claim never demonstrates what the
+    daemon charges.
 
-    Every other harness launches on the daemon's single per-agent
-    credential (--account would be rejected with
-    AGENT_ACCOUNT_UNSUPPORTED) and AO never identifies that credential,
-    so the demonstrable binding is a declared claim: credential_ref must
-    be the canonical ``ao:<harness>`` token.
-
-    In both cases the claim must be EXCLUSIVE (C2-2/C2-3): compared in
-    canonical form, and competing while another account could launch on
-    the credential (enabled, non-revoked, ``ao`` grant) OR still has a
-    live AO attempt — disabling an account does not prove its running
-    session ended. Otherwise two independently limited accounts would
-    charge separate slots while launching on the same actual
-    credential."""
+    For the supported harnesses the ScopePilot account MUST declare its
+    AO account id in credential_ref — the declared AO reference. An
+    explicit --ao-account may only CONFIRM the enrolled id, never
+    substitute for it. The claim must also be EXCLUSIVE (C2-2/C2-3):
+    compared in canonical form, and competing while another account
+    could launch on the credential (enabled, non-revoked, ``ao`` grant)
+    OR still has a live AO attempt — disabling an account does not
+    prove its running session ended. Otherwise two independently
+    limited accounts would charge separate slots while launching on
+    the same actual credential."""
     provider = _AO_ACCOUNT_PROVIDERS.get(chosen_harness)
-    cred = _normalize_credential_ref(acct_row["credential_ref"])
-    ao_account = _normalize_credential_ref(ao_account)
     if provider is None:
-        if ao_account:
-            raise Conflict(
-                f"ao spawn --account is unsupported for harness "
-                f"{chosen_harness}")
-        binding = _daemon_binding_ref(chosen_harness)
-        if cred != binding:
-            raise Conflict(
-                f"account {acct_row['account_id']} cannot be bound to the "
-                f"AO daemon's single {chosen_harness} credential: enroll "
-                f"credential_ref={binding!r} (AO does not identify that "
-                "credential; only a declared exclusive claim is safe)")
-        _assert_exclusive_binding(conn, acct_row, cred)
-        return None
-    enrolled = cred if cred and not cred.startswith(("/", ".", "~")) \
-        else None
-    if enrolled is None:
+        raise Conflict(
+            f"ao spawn --account is documented for Claude Code and "
+            f"Codex subscription accounts only; harness "
+            f"{chosen_harness!r} has no documented per-session "
+            "credential binding — refusing to launch on an "
+            "unverifiable credential")
+    enrolled = _normalize_credential_ref(acct_row["credential_ref"])
+    if not enrolled or enrolled.startswith(("/", ".", "~")):
         raise Conflict(
             f"cannot bind an AO account for harness {chosen_harness}: "
             f"account {acct_row['account_id']} must declare its AO "
             "account id in credential_ref")
-    if ao_account and ao_account != enrolled:
+    if ao_account and _normalize_credential_ref(ao_account) != enrolled:
         raise Conflict(
             f"--ao-account {ao_account} does not match the enrolled AO "
             f"account of {acct_row['account_id']} ({enrolled})")
-    entry = next((a for a in _ao_accounts() if a.get("id") == enrolled),
-                 None)
-    if entry is None:
-        raise Conflict(
-            f"AO account {enrolled} is not enrolled on this host "
-            "(ao account ls)")
-    if entry.get("provider") != provider:
-        raise Conflict(
-            f"AO account {enrolled} is a {entry.get('provider')} "
-            f"account, not {provider} for harness {chosen_harness}")
-    if entry.get("loggedIn") is False:
-        raise Conflict(
-            f"AO account {enrolled} is not logged in on this host")
     _assert_exclusive_binding(conn, acct_row, enrolled)
     return enrolled
 
@@ -1663,6 +1394,26 @@ def _assert_exclusive_binding(conn, acct_row, credential_ref):
                 "to charge a shared credential to two accounts")
 
 
+def _ao_repo_path(conn, project_id):
+    """The AO project's repository path — declared ScopePilot-side in
+    ``projects.policy["ao_repo_path"]`` because the allowed AO runtime
+    command set (spawn / session ls / session kill) exposes no project
+    lookup. ``--base`` requires the attempt's verified ref materialized
+    in the repository AO actually uses, so an undeclared path fails
+    closed before any launch."""
+    row = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    policy = json.loads(row["policy"]) if row and row["policy"] else {}
+    path = policy.get("ao_repo_path")
+    if not path:
+        raise Conflict(
+            f"project {project_id} does not declare policy "
+            "'ao_repo_path' — the AO project's repository path is "
+            "required to publish the attempt's verified base ref")
+    return path
+
+
 def _materialize_base(ao_repo_path, target_id, starting_sha):
     """Publish `refs/heads/scopepilot/<target_id>-base` at starting_sha in
     the AO project's repository so `ao spawn --base` starts the worker's
@@ -1691,47 +1442,3 @@ def _materialize_base(ao_repo_path, target_id, starting_sha):
             f"base ref {base_branch} does not resolve to {starting_sha} "
             f"in {repo}")
     return base_branch
-
-
-def _parse_session_id(stdout):
-    """Extract the AO session id from `ao spawn` output — and ONLY the
-    session id (C2-4): the documented spawn contract is the
-    ``ao spawn --help`` flag list; stdout has no documented schema, so
-    every other field is ignored and output with no anchored contract
-    line is refused rather than guessed.
-
-    AO 0.15.6 has no spawn --json flag. The pinned binary prints
-    (``fmt.Fprintf`` at spawn.go:253, verified in the installed 0.15.6
-    binary) ``spawned session <id> "<name>" (<harness>)`` followed by
-    two optional suffixes — `` (claimed <ref>)`` only when a claimed-PR
-    ref exists (never for us) and `` [prompt <n> B, system <m> B]``
-    whenever prompt/system byte counts are nonzero (always for us) —
-    and the CLI errors before printing when the id is empty. The id is
-    the anchored first token after ``spawned session ``; suffixes are
-    ignored. JSON output shapes naming a session id are tolerated for
-    forward compatibility."""
-    text = (stdout or "").strip()
-    if not text:
-        raise ScopePilotError(
-            "ao spawn produced no output; cannot determine session id")
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        for src in (data, data.get("session")):
-            if isinstance(src, dict):
-                for key in ("sessionId", "session_id", "id"):
-                    if src.get(key):
-                        return str(src[key])
-    # AO 0.15.6 line contract: `spawned session <id> "<name>" (<harness>)`
-    # at the start of a line — anchored so a `spawned session` mention
-    # inside the %q-quoted name or a warning line cannot shadow it.
-    m = re.search(
-        r"(?m)^spawned\s+session\s+([A-Za-z0-9][A-Za-z0-9_.:-]*)", text)
-    if m:
-        return m.group(1)
-    # Anything else is undocumented: refuse (the caller quarantines)
-    # rather than record an arbitrary token as the session handle.
-    raise ScopePilotError(
-        f"could not parse ao session id from spawn output: {text[:200]}")
