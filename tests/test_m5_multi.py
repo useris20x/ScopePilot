@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from scopepilot import gitops, scheduler
+from scopepilot import cli, gitops, scheduler
 from scopepilot.autopilot import (TickReport, _resolve_promotion,
                                   run_forever, tick, tick_all)
 from scopepilot.db import connect, tx
@@ -62,6 +62,14 @@ def _load(tmp_path, text):
 def _tick_all(env, policy=None):
     return tick_all(env.conn, {"fake": env.runner}, now=env.clock.now(),
                     policy=policy or load_policy())
+
+
+def _set_limit(env, project_id, usd):
+    """Set the owner-facing projects.spend_limit_usd (M6 AC-1) via the
+    real `project set-spend-limit` CLI path."""
+    assert cli.main(["--data-dir", env.data_dir, "project",
+                     "set-spend-limit", "--project", project_id,
+                     "--usd", str(usd)]) == 0
 
 
 def make_project_repo(env, pid):
@@ -776,6 +784,11 @@ spend_limit_usd = 0
     make_task(env, "t-over",
               selector={**pool("w1"), "model": "paid-1", "est_usd": 4},
               project_id="p1")
+    # M6 AC-1: the owner-facing DB limit defaults to 0 and would refuse
+    # all paid spend — raise p1's above the peak recorded+projected
+    # total (8+4=12) so the M5 policy cap (10) stays the only binding
+    # gate. p2 keeps the default 0, matching its intended refusal.
+    _set_limit(env, "p1", 20)
 
     res = scheduler.dispatch_pass_all(
         env.conn, {"fake": env.runner}, now=env.clock.now(),
@@ -993,6 +1006,10 @@ spend_limit_usd = 10
     make_task(env, "t-b",
               selector={**pool("workers"), "model": "paid-1",
                         "est_usd": 6}, project_id="p1")
+    # M6 AC-1: the owner-facing DB limit defaults to 0 and would refuse
+    # all paid spend — raise it above the peak recorded+projected total
+    # (6+6=12) so the M5 policy cap (10) stays the only binding gate.
+    _set_limit(env, "p1", 20)
 
     res = scheduler.dispatch_pass_all(
         env.conn, {"fake": env.runner}, now=env.clock.now(),

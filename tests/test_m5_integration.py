@@ -5,7 +5,7 @@ These scenarios use the real database transactions, dispatcher and FakeRunner.
 
 import pytest
 
-from scopepilot import scheduler
+from scopepilot import cli, scheduler
 from scopepilot.db import tx
 from scopepilot.policy import load_policy
 from helpers import attempt_row, make_account, make_project, make_task, pool
@@ -56,6 +56,14 @@ def _live_workers(conn, project_id):
         (project_id,)).fetchone()[0]
 
 
+def _set_limit(env, project_id, usd):
+    """Set the owner-facing projects.spend_limit_usd (M6 AC-1) via the
+    real `project set-spend-limit` CLI path."""
+    assert cli.main(["--data-dir", env.data_dir, "project",
+                     "set-spend-limit", "--project", project_id,
+                     "--usd", str(usd)]) == 0
+
+
 def test_ac6_shared_single_slot_fairness_priority_and_spend(env):
     """AC-6: one shared account slot gives priority-weighted service
     without starving either project, then refuses a project at its
@@ -89,6 +97,13 @@ workers = 1
         capacity=1)
     assert env.conn.execute(
         "SELECT COUNT(*) FROM account_slots").fetchone()[0] == 1
+    # M6 AC-1: the owner-facing DB limit defaults to 0 and would refuse
+    # every paid dispatch — raise each project's above the scenario's
+    # peak recorded+projected total (zz-pri is filled to 100 then +1)
+    # so the M5 policy cap (100) stays the only binding gate and the
+    # fill-up refusal raises no owner question.
+    for pid in ("zz-pri", "aa-pri"):
+        _set_limit(env, pid, 200)
 
     winners = []
     for round_no in range(12):

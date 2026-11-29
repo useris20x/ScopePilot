@@ -5,8 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from scopepilot import autopilot, decisions, notify, scheduler
+from scopepilot import autopilot, contracts, decisions, notify, scheduler
 from scopepilot.db import connect, migrate, tx
+from scopepilot.errors import FenceError
 from scopepilot.policy import load_policy
 from helpers import (attempt_row, exact, free_account_slots, make_account,
                      make_project, make_task, task_row)
@@ -359,3 +360,467 @@ def test_send_rejects_identity_reuse_with_different_payload(db):
             notify.send(db, 'owner_question',
                         {'question_id': 'q', 'project_id': 'p', 'extra': 1},
                         now=2)
+
+
+# ------------------------------------------------------- M6C-F2: revisions
+#
+# The task key is (task_id, task_revision). A decision must fence every
+# live attempt of the task on its own revision, and its task-status
+# effects must never resurrect or disturb a revision it did not hold.
+
+def _task_rev(conn, task_id, rev, status, *, project='p', fence=None,
+              created='0'):
+    conn.execute(
+        "INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,"
+        "milestone_revision,outcome_id,role,backend,account_selector,status,"
+        "active_fence,created_at) VALUES (?,?,?,'1','1','x','worker','fake',"
+        "'x',?,?,?)", (task_id, rev, project, status, fence, created))
+
+
+def _attempt_rev(conn, attempt_id, task_id, rev, state, *, project='p',
+                 fence=None, created='0'):
+    conn.execute(
+        "INSERT INTO attempts (attempt_id,project_id,task_id,task_revision,"
+        "role,backend,state,fence,created_at,updated_at)"
+        " VALUES (?,?,?,?,'worker','fake',?,?,?,?)",
+        (attempt_id, project, task_id, rev, state, fence, created, created))
+
+
+def _rev_status(conn, task_id, project='p'):
+    return dict(conn.execute(
+        "SELECT task_revision,status FROM tasks"
+        " WHERE task_id=? AND project_id=?", (task_id, project)))
+
+
+def _fences(conn, task_id):
+    return dict(conn.execute(
+        "SELECT task_revision,active_fence FROM tasks WHERE task_id=?",
+        (task_id,)))
+
+
+def _assert_all_fences_stale(conn, task_id):
+    """Every attempt's recorded fence lost submission authority: the
+    fence check in submit_candidate must fail on every revision."""
+    fences = _fences(conn, task_id)
+    for att in conn.execute(
+            "SELECT attempt_id,task_revision,fence FROM attempts"
+            " WHERE task_id=?", (task_id,)):
+        assert att["fence"] != fences[att["task_revision"]], att
+
+
+def test_owner_hold_fences_live_attempt_on_every_revision(db):
+    """M6C-F2: a hold fences every live attempt of the task, each on its
+    own revision row — never just the newest. An attempt left unfenced
+    on the current revision keeps submission authority while the owner
+    is still deciding."""
+    _task_rev(db, 't', 1, 'in_progress', fence=20)
+    _task_rev(db, 't', 2, 'in_progress', fence=10)
+    # the current-revision attempt is the older one; a stale-revision
+    # successor was reserved after it
+    _attempt_rev(db, 'cur-live', 't', 2, 'running', fence=10, created='1')
+    _attempt_rev(db, 'old-live', 't', 1, 'running', fence=20, created='2')
+    ask(db, 'design_flaw', affected_tasks=['t'])
+    states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
+    assert states == {'cur-live': 'quarantined', 'old-live': 'quarantined'}
+    _assert_all_fences_stale(db, 't')
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    # the held task can never accept a late submission on any revision
+    with pytest.raises(FenceError):
+        scheduler.submit_candidate(db, attempt_id='cur-live',
+                                   candidate_sha='0' * 40,
+                                   idempotency_key='late', now=2)
+
+
+def test_answer_resumes_only_current_revision(db):
+    """M6C-F2: an owner answer releases the current revision only. A
+    superseded revision stays parked — reviving it to 'eligible' makes
+    a dispatchable zombie whose attempts can never submit."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 't', 2, 'in_progress', fence=202)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_answer_never_revives_superseded_revision(env):
+    """M6C-F2: a revision created while the question is open is a new
+    contract. The owner answer must leave the superseded revision
+    parked — dispatch has no revision filter, so reviving it to
+    'eligible' would reserve a zombie — and must not disturb the new
+    revision's live successor."""
+    scheduler.ensure_worker_slots(env.conn, 4)
+    make_account(env, "acc-a", grants=[GRANT], capacity=3)
+    make_task(env, "t1", selector=exact("acc-a"))
+    att = _running_attempt(env)
+    q = decisions.ask(env.conn, project_id="p1",
+                      decision_class="design_flaw", owner="o",
+                      affected_tasks=["t1"], now=env.clock.now())
+    assert attempt_row(env, att)["state"] == "quarantined"
+    contracts.revise_task(env.conn, "t1", project_id="p1",
+                        now=env.clock.now())
+    contracts.approve_plan(env.conn, "p1", milestone_revision="M1",
+                          now=env.clock.now())
+    out = scheduler.dispatch_pass(env.conn, "p1", {"fake": env.runner},
+                                  now=env.clock.now())
+    succ = out["launched"][0]
+    assert attempt_row(env, succ)["task_revision"] == 2
+    # the quarantined r1 attempt keeps its slot while r2's runs
+    assert free_account_slots(env, "acc-a") == 1
+    decisions.answer(env.conn, q, text="resume", answered_by="owner",
+                     now=env.clock.now())
+    assert _rev_status(env.conn, 't1', 'p1') == \
+        {1: 'waiting', 2: 'in_progress'}
+    assert attempt_row(env, succ)["state"] == "running"
+    # no zombie reservation can be taken on the dead revision afterwards
+    out2 = scheduler.dispatch_pass(env.conn, "p1", {"fake": env.runner},
+                                   now=env.clock.now())
+    assert out2["launched"] == []
+
+
+def test_overlapping_questions_across_revisions(db):
+    """M6C-F2: answering an older question cannot release a revision a
+    newer open question holds; answering the newer one resumes only the
+    live contract, never the superseded one."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='1')
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_default_hold_fences_live_attempts_on_every_revision(db):
+    """M6C-F2: the automatic 'hold' default applies the same
+    revision-exact fencing as a pending owner question."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 't', 2, 'in_progress', fence=202)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    ask(db, 'technical', default_action='hold', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
+    assert states == {'a1': 'quarantined', 'a2': 'quarantined'}
+    _assert_all_fences_stale(db, 't')
+
+
+def test_default_resume_releases_only_current_revision(db):
+    """M6C-F2: an automatic 'resume' never revives a superseded
+    revision to a dispatchable state."""
+    _task_rev(db, 't', 1, 'waiting')
+    _task_rev(db, 't', 2, 'waiting')
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_default_cancel_quarantines_every_live_attempt(db):
+    """Cancel ends the task lineage: every non-terminal revision closes
+    and every live attempt is fenced on its own revision and
+    quarantined, keeping its slots until evidence resolves it."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 't', 2, 'in_progress', fence=202)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    _attempt_rev(db, 'a2', 't', 2, 'waiting_decision', fence=202, created='1')
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed', 2: 'closed'}
+    states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
+    assert states == {'a1': 'quarantined', 'a2': 'quarantined'}
+
+
+def test_revision_scoped_hold_stays_in_project(db):
+    """M6C-F2 + F1: revision-scoped effects never cross the project
+    boundary — the foreign task keeps its revisions and live attempts."""
+    db.execute("INSERT INTO projects (project_id,owner,goal_revision,"
+               "created_at) VALUES ('other','o','1','0')")
+    for rev in (1, 2):
+        _task_rev(db, 't', rev, 'in_progress', fence=rev)
+        _attempt_rev(db, f'a{rev}', 't', rev, 'running', fence=rev,
+                     created=str(rev))
+        _task_rev(db, 'fx', rev, 'in_progress', project='other', fence=rev)
+        _attempt_rev(db, f'f{rev}', 'fx', rev, 'running', project='other',
+                     fence=rev, created=str(rev))
+    ask(db, 'design_flaw', affected_tasks=['t', 'fx'])
+    own = dict(db.execute(
+        "SELECT attempt_id,state FROM attempts WHERE project_id='p'"))
+    foreign = dict(db.execute(
+        "SELECT attempt_id,state FROM attempts WHERE project_id='other'"))
+    assert own == {'a1': 'quarantined', 'a2': 'quarantined'}
+    assert foreign == {'f1': 'running', 'f2': 'running'}
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    assert _rev_status(db, 'fx', 'other') == \
+        {1: 'in_progress', 2: 'in_progress'}
+
+
+def test_concurrent_asks_fence_each_live_attempt_once(db, tmp_path):
+    """Two questions racing on the same multi-revision task serialize on
+    the write lock: each live attempt is fenced exactly once and the
+    second ask re-parks nothing."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 't', 2, 'in_progress', fence=202)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+
+    def other_ask(_):
+        conn = connect(str(tmp_path))
+        try:
+            return decisions.ask(conn, project_id='p',
+                                 decision_class='design_flaw', owner='o',
+                                 affected_tasks=['t'], now=1)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        q1, q2 = pool.map(other_ask, range(2))
+    assert q1 != q2
+    open_qs = {r[0] for r in db.execute(
+        "SELECT question_id FROM decisions WHERE status='open'")}
+    assert open_qs == {q1, q2}
+    states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
+    assert states == {'a1': 'quarantined', 'a2': 'quarantined'}
+    # exactly one fence bump per revision across both racing holds
+    assert db.execute("SELECT count(*) FROM fences").fetchone()[0] == 2
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+
+
+# ------------------------------------------- M6C-F2: held-revision identity
+#
+# status='waiting' does not prove a question held a revision: revisions
+# also wait on the coordinator's own holds (pool exhaustion, default
+# 'hold', a later revision's own question). The held set is therefore
+# recorded with the question itself; an answer may only release a
+# revision that question durably held, and only while no other open
+# question holds it.
+
+def test_answer_never_resumes_revision_created_after_question(db):
+    """M6C-F2 correction: q holds r1; r2 is created afterwards and put
+    in waiting independently. Answering the r1 question must not change
+    r2 — it never held that revision."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'waiting', fence=202, created='5')
+    decisions.answer(db, q, text='ok', answered_by='owner', now=6)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+
+
+def test_held_revisions_recorded_with_the_question(db):
+    """The held set is durable audit data bound to the question row's
+    decision.asked event, not inferred later from task status."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 't', 2, 'in_progress', fence=202)
+    _task_rev(db, 'u', 1, 'deferred')          # terminal: never held
+    q = ask(db, 'design_flaw', affected_tasks=['t', 'u', 'ghost'])
+    row = db.execute(
+        "SELECT payload FROM events WHERE kind='decision.asked'"
+        " AND json_extract(payload,'$.question_id')=?", (q,)).fetchone()
+    held = json.loads(row["payload"])["held_revisions"]
+    assert held == {'t': [1, 2], 'u': [], 'ghost': []}
+
+
+def test_held_binding_survives_restart(tmp_path):
+    """The question → held-revision binding is durable: a coordinator
+    restart between ask and answer cannot turn it into a guess that
+    resumes a same-timestamp successor the question never held."""
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,"
+                 "created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'in_progress', fence=101, created='0')
+    _attempt_rev(conn, 'a1', 't', 1, 'running', fence=101, created='0')
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw',
+                      owner='o', affected_tasks=['t'], now=1)
+    # r2 is created after the question but shares its timestamp: only
+    # the recorded binding can prove the question never held it.
+    _task_rev(conn, 't', 2, 'waiting', fence=202, created='1')
+    conn.close()
+
+    conn2 = connect(str(tmp_path))
+    try:
+        decisions.answer(conn2, q, text='ok', answered_by='owner', now=2)
+        assert _rev_status(conn2, 't') == {1: 'waiting', 2: 'waiting'}
+        # and the held revision itself is still releasable: q3 asks and
+        # holds what is left, its answer resumes it
+        q3 = decisions.ask(conn2, project_id='p',
+                           decision_class='design_flaw', owner='o',
+                           affected_tasks=['t'], now=3)
+        decisions.answer(conn2, q3, text='go', answered_by='owner', now=4)
+        assert _rev_status(conn2, 't') == {1: 'waiting', 2: 'eligible'}
+    finally:
+        conn2.close()
+
+
+def _insert_open_decision(conn, qid, *, task='t', created='1',
+                          deadline=None, default_action=None,
+                          default_authorized=0, cls='design_flaw'):
+    conn.execute(
+        "INSERT INTO decisions (question_id,project_id,decision_class,"
+        "owner,affected_tasks,status,created_at,deadline,default_action,"
+        "default_authorized) VALUES (?,?,?,?,?,'open',?,?,?,?)",
+        (qid, 'p', cls, 'o', json.dumps([task]), created, deadline,
+         default_action, default_authorized))
+
+
+def test_unbound_answer_releases_nothing(db):
+    """M6C-F2 correction: an open decision with no recorded binding —
+    a legacy row, a migrated row, a scheduler-escalated spend question —
+    cannot prove it held any revision, so answering it releases nothing
+    and the task stays held fail-closed. Recovery is a fresh bound
+    question: it adopts the still-waiting revision and its answer
+    releases it."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+    assert [r[0] for r in db.execute(
+        "SELECT question_id FROM decisions WHERE status='open'")] == \
+        ['Q-legacy']
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='go', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_unbound_answer_identical_timestamps_releases_nothing(db):
+    """Identical created_at values carry no binding information: a
+    revision sharing the legacy decision's timestamp could have been
+    created after it, so the answer must not release it."""
+    _task_rev(db, 't', 1, 'waiting', created='1')
+    _insert_open_decision(db, 'Q-legacy', created='1')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_legacy_question_never_resumes_later_revision(db):
+    """A legacy question could not have held a revision created after
+    it, so its answer leaves that revision waiting."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _task_rev(db, 't', 2, 'waiting', created='5')
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner', now=6)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+
+
+def test_open_unbound_question_holds_later_revision(db):
+    """An open unbound question fails closed on every revision of its
+    affected task — including one created after it was asked: a bound
+    question's answer cannot release the revision while it is open, and
+    answering the unbound question itself releases nothing."""
+    _insert_open_decision(db, 'Q-spend', cls='spend_over_limit',
+                          created='1')
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='2')
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='2')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'], )
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='5')
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='5')
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q2, text='x', answered_by='owner', now=6)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    decisions.answer(db, 'Q-spend', text='x', answered_by='owner', now=7)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    # once no unbound question is open, a fresh bound question releases
+    q3 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q3, text='go', answered_by='owner', now=8)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_newer_question_releases_its_revision_while_earlier_open(db):
+    """Overlapping questions release independently per revision: q1
+    held only r1, so it cannot block q2's release of r2 — and q1's own
+    answer afterwards changes nothing it never held."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='1')
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q2, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+    decisions.answer(db, q1, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_second_question_co_holds_already_waiting_revision(db):
+    """A question asked while the revision is already waiting still
+    holds it: answering only the first question must not release the
+    task; the last open hold wins."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_open_unbound_question_still_holds_earlier_revision(db):
+    """An open question with no recorded binding (scheduler spend
+    escalation shape) fails closed on the whole task: answering the
+    bound question cannot release the revision while it is open, and
+    answering the unbound question itself releases nothing — the
+    revision stays held until a fresh bound question releases it."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _insert_open_decision(db, 'Q-spend', cls='spend_over_limit', created='2')
+    # while open the unbound question stays visible to the owner
+    assert {r[0] for r in db.execute(
+        "SELECT question_id FROM decisions WHERE status='open'")} == \
+        {q1, 'Q-spend'}
+    decisions.answer(db, q1, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, 'Q-spend', text='x', answered_by='owner', now=4)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    q3 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q3, text='go', answered_by='owner', now=5)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_deadline_default_resume_is_revision_bounded(db):
+    """Automatic resume through apply_due_defaults follows the same
+    binding rules: resolving an unbound legacy row by its default is an
+    answer in default's clothing — it releases no revision, bound or
+    not, current or superseded."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _task_rev(db, 't', 2, 'waiting', created='5')
+    _insert_open_decision(db, 'Q-dd', cls='technical', created='1',
+                          deadline=2, default_action='resume',
+                          default_authorized=1)
+    assert decisions.apply_due_defaults(db, now=10) == ['Q-dd']
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+
+    # an older revision predating the row does not change that: the
+    # unbound row proves no hold, so it releases nothing either
+    _task_rev(db, 'u', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-dd2', task='u', cls='technical',
+                          created='1', deadline=2, default_action='resume',
+                          default_authorized=1)
+    assert decisions.apply_due_defaults(db, now=10) == ['Q-dd2']
+    assert _rev_status(db, 'u') == {1: 'waiting'}
+
+
+def test_concurrent_answers_converge_on_held_revisions(db, tmp_path):
+    """Two answers on overlapping questions serialize on the write
+    lock; either order ends with the newer held revision eligible and
+    the superseded one parked."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='1')
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+
+    def answer_other(qid):
+        conn = connect(str(tmp_path))
+        try:
+            decisions.answer(conn, qid, text='x', answered_by='owner',
+                             now=2)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(answer_other, [q1, q2]))
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}

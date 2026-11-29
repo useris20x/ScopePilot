@@ -29,7 +29,7 @@ import json
 
 import pytest
 
-from scopepilot import scheduler
+from scopepilot import cli, scheduler
 from scopepilot.policy import SpendRefused, check_spend, load_policy
 from helpers import (attempt_row, make_account, make_task, pool,
                      task_row)
@@ -82,6 +82,14 @@ def _authorized_events(env):
             for r in env.conn.execute(
                 "SELECT attempt_id, payload FROM events"
                 " WHERE kind='dispatch.authorized' ORDER BY event_id")]
+
+
+def _set_limit(env, project_id, usd):
+    """Set the owner-facing projects.spend_limit_usd (M6 AC-1) via the
+    real `project set-spend-limit` CLI path."""
+    assert cli.main(["--data-dir", env.data_dir, "project",
+                     "set-spend-limit", "--project", project_id,
+                     "--usd", str(usd)]) == 0
 
 
 def test_paid_model_without_est_fails_closed(env):
@@ -258,6 +266,11 @@ spend_limit_usd = 10
     scheduler.ensure_worker_slots(env.conn, 3)
     make_task(env, "t-a", selector=pool("workers"), project_id="p1")
     make_task(env, "t-b", selector=pool("workers"), project_id="p1")
+    # M6 AC-1: the owner-facing DB limit defaults to 0 and would refuse
+    # all paid spend — raise it above the scenario's peak
+    # recorded+projected total (6+6=12) so the M5 policy cap (10) stays
+    # the only binding gate and t-b's refusal raises no owner question.
+    _set_limit(env, "p1", 20)
 
     res = _dispatch(env, policy)
     (att,) = res["p1"]["launched"]

@@ -5,7 +5,7 @@ import stat
 import subprocess
 import uuid
 
-from . import accounts, gitops
+from . import accounts, gitops, notify
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
@@ -893,14 +893,13 @@ def _check_dispatch_spend(conn, policy, task):
     _reserve_gated writes at each successful reservation — so
     serialized dispatches accumulate pending spend instead of each
     evaluating against an empty ledger (D-43/F1); unlisted models and
-    totals over the project's spend_limit_usd fail closed."""
+    totals over EITHER spend limit fail closed — the M5 policy cap
+    (check_spend) and the independent owner-facing
+    projects.spend_limit_usd (_owner_spend_limit, M6C-F1)."""
     if policy is None:
         return (None, 0.0)
     model, projected, is_default = _dispatch_cost(policy, task)
-    spent = conn.execute(
-        "SELECT COALESCE(SUM(units),0) FROM usage_records"
-        " WHERE project_id=? AND kind='usd'",
-        (task["project_id"],)).fetchone()[0]
+    spent = _recorded_usd(conn, task["project_id"])
     # M5M/F13: default_model is passed ONLY when the classification
     # came from the unresolved-default path — explicit/routed values
     # equal to the reserved name were already refused in
@@ -910,7 +909,115 @@ def _check_dispatch_spend(conn, policy, task):
         policy, model, projected_usd=projected,
         spent_usd=spent, project_id=task["project_id"],
         default_model=DEFAULT_DISPATCH_MODEL if is_default else None)
+    # M6C-F1: the owner-facing limit is an independent second gate.
+    # It can only tighten the policy cap, never loosen it: a policy
+    # refusal alone stays coordinator-internal, while spend over this
+    # limit is refused AND escalated to the owner (AC-1 — the column
+    # defaults to 0, so any paid spend asks).
+    limit = _owner_spend_limit(conn, task["project_id"])
+    if spent + projected > limit:
+        raise policy_mod.SpendRefused(
+            f"projected spend {spent + projected} exceeds the project's"
+            f" spend_limit_usd {limit}")
     return (model, projected)
+
+
+def _recorded_usd(conn, project_id):
+    """The project's recorded USD spend (ledger kind='usd')."""
+    return conn.execute(
+        "SELECT COALESCE(SUM(units),0) FROM usage_records"
+        " WHERE project_id=? AND kind='usd'", (project_id,)).fetchone()[0]
+
+
+def _owner_spend_limit(conn, project_id):
+    """M6C-F1: the owner-facing USD limit, projects.spend_limit_usd —
+    set via `project set-spend-limit`. Enforced literally: the column
+    default is 0, so unconfigured projects ask for any paid spend and
+    an explicit `--usd 0` is a real zero (AC-1); the gate never treats
+    0 as unset. Independent of the policy cap — it cannot authorize
+    what the policy limit refuses."""
+    row = conn.execute(
+        "SELECT spend_limit_usd FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    return float(row["spend_limit_usd"]) if row else 0.0
+
+
+def _escalate_spend_refusal(conn, policy, task, now):
+    """M6C-F1: a spend refusal whose recorded + projected USD exceeds
+    the owner-facing project limit is a genuine spend_over_limit owner
+    question — durable, and deduplicated by an authority_ref bound to
+    the exceeded evidence, so repeat ticks, passes and serialized
+    concurrent passes record it exactly once and an owner answer
+    cannot turn it into a recurring storm. A changed total or limit
+    is new evidence and raises a new question.
+
+    The escalation threshold is the DB limit, the same comparison
+    decisions.ask applies: a refusal caused ONLY by the policy cap
+    (total within the owner limit) raises no question, which keeps
+    the open question consistent with what an explicit ask would
+    record. Refusals with no approvable amount stay
+    coordinator-handled with no question: an undeclared model, a
+    reserved-name or paid-default classification, or a paid estimate
+    that cannot bound the launch.
+
+    Runs inside the reservation transaction — the decision row, the
+    notification row and the event commit or roll back together with
+    the refusal bookkeeping; the queued notification is delivered by
+    the caller after commit, so no external IO runs under the write
+    lock. Returns the queued notification ids."""
+    if policy is None:
+        return ()
+    try:
+        model, projected, is_default = _dispatch_cost(policy, task)
+    except policy_mod.SpendRefused:
+        return ()
+    entry = policy.models.get(model)
+    if entry is None or (is_default and entry["paid"]):
+        return ()
+    spent = _recorded_usd(conn, task["project_id"])
+    limit = _owner_spend_limit(conn, task["project_id"])
+    total = float(spent + projected)
+    if not total > limit:
+        return ()
+    ref = (f"spend-over-limit:{task['project_id']}:{task['task_id']}:"
+           f"{total!r}:{limit!r}")
+    if conn.execute(
+            "SELECT 1 FROM decisions WHERE authority_ref=?",
+            (ref,)).fetchone() is not None:
+        return ()
+    owner = conn.execute(
+        "SELECT owner FROM projects WHERE project_id=?",
+        (task["project_id"],)).fetchone()["owner"]
+    qid = f"Q-{uuid.uuid4().hex[:8]}"
+    recommendation = (
+        f"dispatch of task {task['task_id']} refused: projected spend"
+        f" {total} exceeds the project's USD limit {limit}"
+        f" (model {model}, recorded spend {spent})")
+    conn.execute(
+        "INSERT INTO decisions (question_id, project_id, decision_class,"
+        " authority_ref, owner, options, recommendation, default_action,"
+        " default_authorized, deadline, affected_tasks, condition,"
+        " status, answer, answered_by, answered_at, created_at, reason)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (qid, task["project_id"], "spend_over_limit", ref, owner,
+         json.dumps(["raise-limit", "hold"]), recommendation, None, 0,
+         None, json.dumps([task["task_id"]]), None, "open", None, None,
+         None, str(now), None))
+    nid = notify.send(conn, "owner_question", {
+        "question_id": qid, "project_id": task["project_id"],
+        "class": "spend_over_limit", "owner": owner,
+        "options": ["raise-limit", "hold"],
+        "recommendation": recommendation, "default_action": None,
+        "affected_tasks": [task["task_id"]], "condition": None,
+        "projected_spend_usd": total, "limit_usd": limit,
+        "spent_usd": spent, "projected_usd": projected,
+        "model": model}, now=now)
+    record_event(conn, "decision.asked", "coordinator",
+                 project_id=task["project_id"],
+                 payload=json.dumps({"question_id": qid,
+                                     "class": "spend_over_limit",
+                                     "authority_ref": ref}), now=now)
+    return (nid,)
 
 
 def _charge_reserved_spend(conn, task, attempt, model, projected, now):
@@ -938,15 +1045,24 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
     inside the caller's BEGIN IMMEDIATE transaction. Two concurrent
     dispatch passes therefore serialize on the write lock: neither a
     cap check nor a task claim can pass twice. Returns (attempt, wait
-    reason, authorized model) — the model classification the spend
-    gate authorized, for the dispatch.round audit record (M5M/F7)."""
+    reason, authorized model, queued notification ids) — the model
+    classification the spend gate authorized, for the dispatch.round
+    audit record (M5M/F7). A spend refusal is converted into the
+    'spend-refused' wait here so the escalation question commits
+    atomically inside this transaction instead of rolling back with
+    the grant (M6C-F1); its notification ids are delivered by the
+    caller after commit."""
     limit = (policy_mod.project_cap(policy, task["project_id"], bucket)
              if policy is not None else None)
     if (limit is not None
             and _live_bucket_count(conn, task["project_id"], bucket)
             >= limit):
-        return None, f"cap-{bucket}", None
-    model, projected = _check_dispatch_spend(conn, policy, task)
+        return None, f"cap-{bucket}", None, ()
+    try:
+        model, projected = _check_dispatch_spend(conn, policy, task)
+    except policy_mod.SpendRefused:
+        return (None, "spend-refused", None,
+                _escalate_spend_refusal(conn, policy, task, now))
     attempt, reason = reserve(conn, task, now=now,
                               runner_name=runner_name, policy=policy)
     if attempt is not None:
@@ -968,7 +1084,7 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
                     "task_id": task["task_id"],
                     "task_revision": task["task_revision"]}),
                 now=now)
-    return attempt, reason, model
+    return attempt, reason, model, ()
 
 
 def _static_gate(conn, pid, task, runners, now):
@@ -1059,8 +1175,10 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                     runner = runners.get(task["backend"])
                     grant = {"pid": pid, "task": task, "runner": runner,
                              "queues": queues, "attempt": None,
-                             "reason": None, "model": None}
-                    attempt, reason, model = _reserve_gated(
+                             "reason": None, "model": None,
+                             "notify_ids": ()}
+                    (attempt, reason, model,
+                     grant["notify_ids"]) = _reserve_gated(
                         conn, policy, task, _cap_bucket(task["role"]),
                         now, runner.name)
                     grant["attempt"], grant["reason"] = attempt, reason
@@ -1080,6 +1198,14 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
         if not grant:
             break
         pid, task = grant["pid"], grant["task"]
+        if grant.get("notify_ids"):
+            # M6C-F1: deliver the escalation questions the refusal
+            # queued inside the just-committed grant transaction —
+            # scoped to only these identities, like decisions.ask, so
+            # an in-tick refusal notifies now while no external IO
+            # ever runs under the write lock.
+            notify.retry(conn, now=now, project_id=pid,
+                         notification_ids=set(grant["notify_ids"]))
         if grant["attempt"] is None:
             blocked.add(task["task_id"])
             reports[pid]["waiting"].append((task["task_id"], grant["reason"]))

@@ -14,8 +14,9 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
         deadline=None, affected_tasks=(), condition=None, authority_ref=None,
         stop_execution=True, now=None, projected_spend_usd=None, reason=None):
     """Record a decision request. Affected tasks' live attempts move to
-    waiting_decision; stop_execution fences and quarantines live attempts,
-    retaining their slots until independent termination evidence exists."""
+    waiting_decision; stop_execution fences and quarantines every live
+    attempt on every revision of the task, retaining their slots until
+    independent termination evidence exists."""
     known = {"implementation", "technical", "product", "owner",
              "design_flaw", "spend_over_limit"}
     if decision_class not in known:
@@ -64,16 +65,26 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
             "default_action": default_action, "affected_tasks": list(affected_tasks),
             "condition": condition, "projected_spend_usd": projected_spend_usd,
         }, now=now)
+        held = {}
         for task_id in affected_tasks:
             _hold_task(conn, task_id, project_id, stop_execution, now)
             conn.execute(
                 "UPDATE tasks SET status='waiting' WHERE task_id=? AND project_id=?"
                 " AND status IN ('proposed','eligible','reserved',"
                 " 'in_progress','verified')", (task_id, project_id))
+            # The question holds every non-terminal revision of the task:
+            # the ones it just parked plus any already 'waiting' (joint
+            # custody — a second question asked on a held task co-holds
+            # it, so answering only the first never releases it early).
+            held[task_id] = [r[0] for r in conn.execute(
+                "SELECT task_revision FROM tasks WHERE task_id=?"
+                " AND project_id=? AND status='waiting'"
+                " ORDER BY task_revision", (task_id, project_id))]
         record_event(conn, "decision.asked", "coordinator",
                      project_id=project_id,
                      payload=json.dumps({"question_id": qid,
-                                         "class": decision_class}),
+                                         "class": decision_class,
+                                         "held_revisions": held}),
                      now=now)
     # Deliver only this question now; the whole queue is the tick's job,
     # so an ask nested near a tick never re-runs a failed command (F6).
@@ -124,7 +135,7 @@ def apply_due_defaults(conn, *, now, project_id=None):
                 continue
             _apply_action(conn, q["project_id"],
                           json.loads(q["affected_tasks"]),
-                          q["default_action"], True, now)
+                          q["default_action"], True, now, question=q)
             record_event(conn, "decision.defaulted", "coordinator",
                          project_id=q["project_id"],
                          payload=json.dumps(
@@ -271,11 +282,11 @@ def pending(conn, project_id):
 
 
 def _apply_action(conn, project_id, affected_tasks, action,
-                  stop_execution, now):
+                  stop_execution, now, question=None):
     """Closed-set default effects (D-70/F2): resume puts held tasks back
-    to eligible, hold leaves them waiting with their live attempts
-    fenced like a pending question does, cancel closes them and
-    quarantines every live attempt on the revision."""
+    to eligible, hold leaves them waiting with every live attempt fenced
+    like a pending question does, cancel closes them and quarantines
+    every live attempt on every revision."""
     if action == "hold":
         for task_id in affected_tasks:
             _hold_task(conn, task_id, project_id, stop_execution, now)
@@ -300,22 +311,26 @@ def _apply_action(conn, project_id, affected_tasks, action,
                          " AND status IN ('proposed','eligible','reserved','in_progress','verified','waiting')",
                          (task_id, project_id))
     else:
-        _resume(conn, {"project_id": project_id,
-                       "affected_tasks": json.dumps(list(affected_tasks))}, now)
+        _resume(conn, question or {"project_id": project_id,
+                                   "affected_tasks": json.dumps(
+                                       list(affected_tasks)),
+                                   "question_id": None}, now)
 
 
 def _hold_task(conn, task_id, project_id, stop_execution, now):
-    """Park one affected task's latest live attempt the same way a
-    pending owner question does: stop_execution fences and quarantines
-    it (slots stay held until independent termination evidence),
-    otherwise it moves to waiting_decision with its fence intact."""
-    att = conn.execute(
+    """Park every live attempt of the affected task the same way a
+    pending owner question does — each fenced on its own revision row,
+    so no attempt on any revision keeps submission authority while the
+    task is held (M6C-F2): stop_execution fences and quarantines them
+    (slots stay held until independent termination evidence), otherwise
+    they move to waiting_decision with their fences intact."""
+    atts = conn.execute(
         "SELECT a.attempt_id, a.task_revision FROM attempts a JOIN tasks t"
         " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
         " WHERE t.task_id=? AND t.project_id=? AND a.project_id=? AND a.state IN"
-        " ('reserved','running') ORDER BY a.created_at DESC LIMIT 1",
-        (task_id, project_id, project_id)).fetchone()
-    if att is not None:
+        " ('reserved','running','waiting_decision')",
+        (task_id, project_id, project_id)).fetchall()
+    for att in atts:
         if stop_execution:
             _bump(conn, task_id, att["task_revision"], now)
         conn.execute(
@@ -324,18 +339,91 @@ def _hold_task(conn, task_id, project_id, stop_execution, now):
              str(now), att["attempt_id"]))
 
 
+def _held_binding(conn, q):
+    """The task_id -> {task_revision} set this decision durably held,
+    recorded in its decision.asked event when it parked the tasks.
+    None means no binding exists — legacy or migrated rows,
+    scheduler-escalated spend questions, synthetic defaults — never
+    that it held nothing."""
+    qid = q["question_id"]
+    if not qid:
+        return None
+    row = conn.execute(
+        "SELECT payload FROM events WHERE kind='decision.asked'"
+        " AND json_extract(payload, '$.question_id')=?"
+        " ORDER BY event_id DESC LIMIT 1", (qid,)).fetchone()
+    if row is None:
+        return None
+    try:
+        held = json.loads(row["payload"]).get("held_revisions")
+    except ValueError:
+        return None
+    if not isinstance(held, dict):
+        return None
+    return {tid: set(revs) for tid, revs in held.items()
+            if isinstance(revs, list)}
+
+
+def _still_held(conn, q, task_id, task_revision):
+    """Another open question still holds this revision of the task. A
+    bound question holds exactly the revisions it recorded; a question
+    with no binding (legacy row, scheduler escalation) fails closed
+    and counts as holding every revision of the task — the hold is
+    never inferred from timestamps (M6C-F2)."""
+    for oq in conn.execute(
+            "SELECT question_id, affected_tasks FROM decisions"
+            " WHERE project_id=? AND status='open'",
+            (q["project_id"],)).fetchall():
+        if oq["question_id"] == q["question_id"]:
+            continue
+        if task_id not in json.loads(oq["affected_tasks"]):
+            continue
+        bound = _held_binding(conn, oq)
+        if bound is None or task_revision in bound.get(task_id, ()):
+            return True
+    return False
+
+
 def _resume(conn, q, now):
-    """Resume through successor attempts: task goes back to eligible; the
-    contract/base is revalidated on the next reserve (§4)."""
+    """Resume only what this decision durably held: the task's current
+    revision goes back to eligible when this question's recorded held
+    set names it and no still-open question holds it; the contract/base
+    is revalidated on the next reserve (§4). A superseded held revision
+    stays parked — dispatch has no revision filter, so reviving it
+    would create a reservable zombie whose attempts can never submit —
+    and a revision the question never held (created or parked after it
+    was asked) is never touched, so an owner answer cannot resume or
+    disturb an unrelated successor (M6C-F2).
+
+    A decision with no recorded binding — a legacy or migrated row, a
+    scheduler-escalated spend question — cannot prove it held anything,
+    so answering it releases nothing and its revisions stay held
+    fail-closed; a fresh bound question is the recovery path. The
+    synthetic no-question resume of an automatic 'resume' default
+    (question_id None) is the decision's own authority, not a released
+    hold: it frees the current revision unless an open question still
+    holds it."""
+    bound = _held_binding(conn, q)
     for task_id in json.loads(q["affected_tasks"]):
-        holds = conn.execute(
-            "SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open'",
-            (q["project_id"],)).fetchall()
-        if any(task_id in json.loads(row[0]) for row in holds):
+        current = conn.execute(
+            "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?"
+            " AND project_id=?",
+            (task_id, q["project_id"])).fetchone()["r"]
+        if current is None:
+            continue
+        if bound is not None:
+            held = current in bound.get(task_id, ())
+        else:
+            # bound=None splits two ways: a real question proves no
+            # hold and releases nothing (fail closed); the synthetic
+            # no-question default carries its own resume authority.
+            held = q["question_id"] is None
+        if not held or _still_held(conn, q, task_id, current):
             continue
         conn.execute(
             "UPDATE tasks SET status='eligible' WHERE task_id=? AND project_id=?"
-            " AND status='waiting'", (task_id, q["project_id"]))
+            " AND task_revision=? AND status='waiting'",
+            (task_id, q["project_id"], current))
 
 
 def _bump(conn, task_id, task_revision, now):
