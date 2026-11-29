@@ -787,7 +787,7 @@ spend_limit_usd = 0
     # M6 AC-1: the owner-facing DB limit defaults to 0 and would refuse
     # all paid spend — raise p1's above the peak recorded+projected
     # total (8+4=12) so the M5 policy cap (10) stays the only binding
-    # gate. p2 keeps the default 0, matching its intended refusal.
+    # gate.
     _set_limit(env, "p1", 20)
 
     res = scheduler.dispatch_pass_all(
@@ -800,9 +800,15 @@ spend_limit_usd = 0
     make_task(env, "t-cheap",
               selector={**pool("w1"), "model": "paid-1", "est_usd": 1},
               project_id="p1")
+    # t-p2 carries a positive est_usd so the policy gate reaches the
+    # cap check (a paid model with no estimate fails closed first,
+    # policy.py:393), and p2's owner limit is raised above that
+    # estimate so the M6 owner gate stays nonbinding — the p2 policy
+    # cap of 0 is then the ONLY gate that can refuse it.
     make_task(env, "t-p2",
-              selector={**pool("w2"), "model": "paid-1"},
+              selector={**pool("w2"), "model": "paid-1", "est_usd": 1},
               project_id="p2")
+    _set_limit(env, "p2", 20)
     res2 = scheduler.dispatch_pass_all(
         env.conn, {"fake": env.runner}, now=env.clock.now(),
         policy=policy)
@@ -810,7 +816,7 @@ spend_limit_usd = 0
     assert attempt_row(env, res2["p1"]["launched"][0])["task_id"] == \
         "t-cheap"
     assert ("t-over", "spend-refused") in res2["p1"]["waiting"]
-    # p2's own limit of 0 refuses the same paid model
+    # p2's own policy limit of 0 refuses the same paid model
     assert ("t-p2", "spend-refused") in res2["p2"]["waiting"]
 
 

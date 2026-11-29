@@ -7,7 +7,7 @@ import shutil
 import sys
 
 from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import milestone, promotion, readiness, scheduler, verifier
+from . import milestone, policy, promotion, readiness, scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -172,6 +172,7 @@ def main(argv=None):
     c = ssub.add_parser("start")
     c.add_argument("--project", required=True)
     c.add_argument("--worker-slots", type=int, default=2)
+    c.add_argument("--policy", help="policy TOML (default: packaged)")
     c = ssub.add_parser("status")
     c.add_argument("--project", required=True)
 
@@ -438,7 +439,8 @@ def _dispatch(args, conn, clock):
         scheduler.ensure_worker_slots(conn, args.worker_slots)
         scheduler.reconcile(conn, _all_runners(args), now=now)
         return scheduler.dispatch_pass(
-            conn, args.project, _all_runners(args), now=now)
+            conn, args.project, _all_runners(args), now=now,
+            policy=policy.load_policy(args.policy))
 
     if args.cmd == "run" and args.sub == "status":
         out = scheduler.status(conn, args.project)
