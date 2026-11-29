@@ -5,10 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from scopepilot import decisions, notify, scheduler
+from scopepilot import autopilot, decisions, notify, scheduler
 from scopepilot.db import connect, migrate, tx
+from scopepilot.policy import load_policy
 from helpers import (attempt_row, exact, free_account_slots, make_account,
-                     make_task, task_row)
+                     make_project, make_task, task_row)
 
 GRANT = ("p1", "worker", "fake")
 
@@ -60,7 +61,7 @@ def test_command_failure_and_retry(db, tmp_path):
     row = db.execute("SELECT * FROM notifications").fetchone()
     assert row['status'] == 'pending' and row['last_error'] and row['attempts'] == 1
     output.touch()
-    decisions.apply_due_defaults(db, now=2)
+    notify.retry(db, now=2)
     assert json.loads(output.read_text())['question_id'] == q
     assert db.execute("SELECT status FROM notifications").fetchone()[0] == 'delivered'
 
@@ -119,14 +120,27 @@ def test_partial_outbox_repair_and_concurrent_retry(db, tmp_path):
 
 
 @pytest.mark.parametrize('timeout', ['nan', 'inf', 0])
-def test_invalid_timeout_and_single_retry_per_tick(db, timeout):
-    db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps({'notification_command': [sys.executable, '-c', 'pass'], 'notification_timeout_s': timeout}),))
-    ask(db, 'design_flaw')
-    decisions.apply_due_defaults(db, now=1, project_id='p')
-    assert db.execute('SELECT attempts FROM notifications').fetchone()[0] == 2
-    decisions.apply_due_defaults(db, now=1, project_id='p')
-    row = db.execute('SELECT attempts,last_error FROM notifications').fetchone()
-    assert row[0] == 3 and 'finite and positive' in row[1]
+def test_invalid_timeout_and_single_retry_per_tick(env, timeout):
+    """F6: a real tick retries a failed notification at most once — even
+    though reconcile and deadline defaults nest inside it — and the next
+    tick retries again even with the same now."""
+    make_project(env, 'p1')
+    env.conn.execute("UPDATE projects SET policy=? WHERE project_id='p1'",
+                     (json.dumps({'notification_command': [sys.executable, '-c', 'pass'],
+                                  'notification_timeout_s': timeout}),))
+    with tx(env.conn):
+        notify.send(env.conn, 'owner_question',
+                    {'question_id': 'q', 'project_id': 'p1'}, now=1)
+    now = env.clock.now()
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    row = env.conn.execute(
+        'SELECT attempts,last_error,status FROM notifications').fetchone()
+    assert (row['attempts'], row['status']) == (1, 'pending')
+    assert 'finite and positive' in row['last_error']
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    assert env.conn.execute('SELECT attempts FROM notifications').fetchone()[0] == 2
 
 
 def test_command_timeout_is_recorded_and_retried(db):
@@ -135,7 +149,7 @@ def test_command_timeout_is_recorded_and_retried(db):
     ask(db, 'design_flaw')
     row = db.execute('SELECT status,attempts,last_error FROM notifications').fetchone()
     assert row[0] == 'pending' and row[1] == 1 and 'timed out' in row[2]
-    decisions.apply_due_defaults(db, now=2, project_id='p')
+    notify.retry(db, now=2, project_id='p')
     assert db.execute('SELECT attempts FROM notifications').fetchone()[0] == 2
 
 
@@ -249,3 +263,99 @@ def test_retry_scoped_to_project(db):
             notify.send(db, 'owner_question', {'question_id': project, 'project_id': project}, now=1)
     notify.retry(db, now=1, project_id='p')
     assert dict(db.execute("SELECT notification_id,status FROM notifications")) == {'owner_question:p': 'delivered', 'owner_question:other': 'pending'}
+
+
+def _failing_command(env, tmp_path):
+    """A notification command that records each invocation then fails."""
+    calls = tmp_path / 'calls'
+    script = tmp_path / 'fail.py'
+    script.write_text(
+        "import pathlib,sys\n"
+        "pathlib.Path(sys.argv[1]).open('a').write('x\\n')\n"
+        "sys.exit(1)\n")
+    env.conn.execute(
+        "UPDATE projects SET policy=? WHERE project_id='p1'",
+        (json.dumps({'notification_command':
+                     [sys.executable, str(script), str(calls)]}),))
+    return calls
+
+
+def _queue_question(env):
+    with tx(env.conn):
+        notify.send(env.conn, 'owner_question',
+                    {'question_id': 'q1', 'project_id': 'p1'}, now=1)
+
+
+def test_tick_runs_failed_command_once_per_tick(env, tmp_path):
+    """F6: count real command invocations across two same-now ticks —
+    reconcile and apply_due_defaults nest inside the tick and must not
+    multiply the single top-level retry."""
+    make_project(env, 'p1')
+    calls = _failing_command(env, tmp_path)
+    _queue_question(env)
+    now = env.clock.now()
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    assert calls.read_text() == 'x\n'
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    assert calls.read_text() == 'x\nx\n'
+    row = env.conn.execute(
+        'SELECT attempts,status FROM notifications').fetchone()
+    assert (row['attempts'], row['status']) == (2, 'pending')
+
+
+def test_tick_all_runs_failed_command_once_per_tick(env, tmp_path):
+    """F6: tick_all's global retry plus each nested project reconcile and
+    the global defaults pass still run the command once per tick."""
+    make_project(env, 'p1')
+    calls = _failing_command(env, tmp_path)
+    _queue_question(env)
+    now = env.clock.now()
+    autopilot.tick_all(env.conn, {'fake': env.runner}, now=now,
+                       policy=load_policy())
+    assert calls.read_text() == 'x\n'
+    autopilot.tick_all(env.conn, {'fake': env.runner}, now=now,
+                       policy=load_policy())
+    assert calls.read_text() == 'x\nx\n'
+    assert env.conn.execute(
+        'SELECT attempts FROM notifications').fetchone()[0] == 2
+
+
+def test_report_emission_does_not_rerun_failed_command(env, tmp_path):
+    """F6+F8: a report emitted inside the tick delivers only its own
+    notification — the already-failed owner question is attempted once by
+    the tick's top-level retry, not again by the report's send."""
+    make_project(env, 'p1')
+    calls = _failing_command(env, tmp_path)
+    _queue_question(env)
+    env.conn.execute(
+        "INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,"
+        "milestone_revision,outcome_id,role,backend,account_selector,status,"
+        "created_at) VALUES ('t',1,'p1','1','M1-r1','x','worker','fake','x',"
+        "'waiting','0')")
+    now = env.clock.now()
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    # owner question (top-level retry) + report notification (scoped
+    # delivery): exactly one run each, never a third for the question.
+    assert calls.read_text() == 'x\nx\n'
+    autopilot.tick(env.conn, 'p1', {'fake': env.runner}, now=now,
+                   policy=load_policy())
+    assert calls.read_text() == 'x\nx\nx\nx\n'
+    rows = dict(env.conn.execute(
+        'SELECT notification_id,attempts FROM notifications'))
+    assert sorted(rows) == ['owner_question:q1',
+                            [k for k in rows if k.startswith('report:')][0]]
+    assert all(v == 2 for v in rows.values())
+
+
+def test_send_rejects_identity_reuse_with_different_payload(db):
+    with tx(db):
+        notify.send(db, 'owner_question',
+                    {'question_id': 'q', 'project_id': 'p'}, now=1)
+    with pytest.raises(ValueError):
+        with tx(db):
+            notify.send(db, 'owner_question',
+                        {'question_id': 'q', 'project_id': 'p', 'extra': 1},
+                        now=2)

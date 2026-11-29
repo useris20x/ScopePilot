@@ -428,6 +428,8 @@ def _dispatch(args, conn, clock):
                              answered_by=args.by, now=now)
             return {"question_id": args.id, "status": "answered"}
         if args.sub == "tick":
+            from . import notify
+            notify.retry(conn, now=now)
             return {"defaulted": decisions.apply_due_defaults(conn, now=now)}
 
     if args.cmd == "run" and args.sub == "start":

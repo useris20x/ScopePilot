@@ -7,7 +7,7 @@ import tempfile
 from urllib.parse import quote
 
 from . import notify
-from .db import record_event
+from .db import record_event, tx
 
 
 def list_reports(conn, *, project_id=None, since=None):
@@ -24,8 +24,45 @@ def list_reports(conn, *, project_id=None, since=None):
 
 
 def accepted(conn, project_id, milestone_revision, *, now):
-    key = 'accepted:' + milestone_revision
-    return _write(conn, project_id, milestone_revision, key, now=now)
+    return _emit(conn, project_id, milestone_revision,
+                 'accepted:' + milestone_revision, now=now)
+
+
+def _emit(conn, project_id, milestone_revision, key, *, now, state=None):
+    """Write one report as a single durable change (F8/A2): the report
+    file, the queued notification, the owner.report event and — for a
+    transition — the owner.report_state event commit in one db.tx. A
+    crash either leaves no record (the next pass regenerates the report
+    under the same key) or the complete record (the key dedupe then
+    suppresses re-emission), so recovery can neither lose the transition
+    nor wedge on a reused notification identity.
+    When called inside a caller's transaction the caller owns the
+    boundary; after our own commit we deliver only the freshly queued
+    identity, never the whole queue (F6)."""
+    if conn.in_transaction:
+        payload, _ = _emit_locked(conn, project_id, milestone_revision,
+                                  key, now=now, state=state)
+        return payload
+    with tx(conn):
+        payload, row_id = _emit_locked(conn, project_id,
+                                       milestone_revision, key, now=now,
+                                       state=state)
+    if row_id is not None:
+        notify.retry(conn, now=now, project_id=project_id,
+                     notification_ids={row_id})
+    return payload
+
+
+def _emit_locked(conn, project_id, milestone_revision, key, *, now,
+                 state=None):
+    payload, row_id = _write(conn, project_id, milestone_revision, key,
+                             now=now, state=state)
+    if state is not None:
+        record_event(conn, 'owner.report_state', 'coordinator',
+                     project_id=project_id,
+                     payload=json.dumps({'milestone_revision': milestone_revision,
+                                         'state': state}), now=now)
+    return payload, row_id
 
 
 def tick(conn, project_id, *, now):
@@ -40,7 +77,8 @@ def tick(conn, project_id, *, now):
 def transitions(conn, project_id, *, now):
     """Record changes to each milestone's blocked and overdue state."""
     for row in conn.execute("SELECT DISTINCT milestone_revision FROM promotions WHERE project_id=? AND status='applied'", (project_id,)):
-        accepted(conn, project_id, row['milestone_revision'], now=now)
+        _emit(conn, project_id, row['milestone_revision'],
+              'accepted:' + row['milestone_revision'], now=now)
     tasks = conn.execute("SELECT task_id,milestone_revision,status FROM tasks WHERE project_id=? AND role='worker'", (project_id,)).fetchall()
     overdue = set()
     for row in conn.execute("SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open' AND deadline IS NOT NULL AND CAST(deadline AS REAL)<=?", (project_id, float(now))):
@@ -69,10 +107,9 @@ def transitions(conn, project_id, *, now):
         previous = history[-1]['state'] if history else {'blocked': [], 'overdue': []}
         if state == previous:
             continue
-        _write(conn, project_id, milestone_revision,
-               f'transition:{milestone_revision}:{len(history)}', now=now, state=state)
-        record_event(conn, 'owner.report_state', 'coordinator', project_id=project_id,
-                     payload=json.dumps({'milestone_revision': milestone_revision, 'state': state}), now=now)
+        _emit(conn, project_id, milestone_revision,
+              f'transition:{milestone_revision}:{len(history)}',
+              now=now, state=state)
 
 
 def _write(conn, project_id, milestone_revision, key, *, now, state=None):
@@ -88,7 +125,7 @@ def _write(conn, project_id, milestone_revision, key, *, now, state=None):
 def _write_locked(conn, project_id, milestone_revision, key, *, now, state=None):
     previous = list_reports(conn, project_id=project_id)
     if any(r['key'] == key for r in previous):
-        return None
+        return None, None
     project = conn.execute('SELECT outcome FROM projects WHERE project_id=?', (project_id,)).fetchone()
     if project is None:
         raise ValueError('project not found')
@@ -97,7 +134,7 @@ def _write_locked(conn, project_id, milestone_revision, key, *, now, state=None)
     subjects = {milestone_revision} | {f'{r["task_id"]}-r{r["task_revision"]}' for r in tasks}
     verdicts = [r for r in conn.execute('SELECT gate,subject_revision,verdict,candidate_sha FROM verdicts WHERE project_id=? ORDER BY created_at,verdict_id', (project_id,)) if r['subject_revision'] in subjects]
     seen = {qid for report in previous for qid in report.get('decision_ids', [])}
-    decisions = [r for r in conn.execute("SELECT question_id,answer,reason FROM decisions WHERE project_id=? AND answered_by='coordinator' ORDER BY answered_at,question_id", (project_id,)) if r['question_id'] not in seen]
+    decisions = [r for r in conn.execute("SELECT question_id,answer,reason,answered_by FROM decisions WHERE project_id=? AND answered_by IN ('coordinator','deadline-default') ORDER BY answered_at,question_id", (project_id,)) if r['question_id'] not in seen]
     questions = conn.execute("SELECT question_id,decision_class FROM decisions WHERE project_id=? AND status='open' AND decision_class IN ('design_flaw','spend_over_limit') ORDER BY question_id", (project_id,)).fetchall()
     shas = {r['candidate_sha'] for r in verdicts if r['candidate_sha']}
     checks = []
@@ -110,7 +147,7 @@ def _write_locked(conn, project_id, milestone_revision, key, *, now, state=None)
             lines([f'{r["task_id"]}-r{r["task_revision"]}: {r["status"]}' for r in tasks]) +
             '\n\n## Checks\n' + lines([f'{r["check_id"]}@{r["check_version"]}: exit {r["exit_status"]}' for r in checks]) +
             '\n\n## Review rounds\n' + lines([f'{r["gate"]} {r["subject_revision"]}: {r["verdict"]}' for r in verdicts]) +
-            '\n\n## Automatic decisions since last report\n' + lines([f'{r["question_id"]}: {r["answer"]} ({r["reason"] or ""})' for r in decisions]) +
+            '\n\n## Automatic decisions since last report\n' + lines([f'{r["question_id"]}: {r["answer"]} ({r["reason"] or r["answered_by"]})' for r in decisions]) +
             '\n\n## Open owner questions\n' + lines([f'{r["question_id"]}: {r["decision_class"]}' for r in questions]) + '\n')
     if state is not None:
         text += '\n## Blocked and overdue\n' + lines([f'{name}: {", ".join(ids) or "None"}' for name, ids in state.items()]) + '\n'
@@ -146,7 +183,7 @@ def _write_locked(conn, project_id, milestone_revision, key, *, now, state=None)
     payload = {'notification_id': notification_id, 'project_id': project_id,
                'milestone_revision': milestone_revision, 'key': key, 'text': text,
                'path': path, 'decision_ids': [r['question_id'] for r in decisions]}
-    notify.send(conn, 'report', payload, now=now)
+    row_id = notify.send(conn, 'report', payload, now=now)
     record_event(conn, 'owner.report', 'coordinator', project_id=project_id,
                  payload=json.dumps(payload), now=now)
-    return payload
+    return payload, row_id

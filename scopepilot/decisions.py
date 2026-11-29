@@ -58,7 +58,7 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
                          payload=json.dumps({"question_id": qid, "default": default_action,
                                              "reason": decision_reason}), now=now)
             return qid
-        notify.send(conn, "owner_question", {
+        nid = notify.send(conn, "owner_question", {
             "question_id": qid, "project_id": project_id, "class": decision_class,
             "owner": owner, "options": options or [], "recommendation": recommendation,
             "default_action": default_action, "affected_tasks": list(affected_tasks),
@@ -75,7 +75,10 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
                      payload=json.dumps({"question_id": qid,
                                          "class": decision_class}),
                      now=now)
-    notify.retry(conn, now=now, project_id=project_id)
+    # Deliver only this question now; the whole queue is the tick's job,
+    # so an ask nested near a tick never re-runs a failed command (F6).
+    notify.retry(conn, now=now, project_id=project_id,
+                 notification_ids={nid})
     return qid
 
 
@@ -98,8 +101,10 @@ def answer(conn, question_id, *, text, answered_by, now=None):
 
 def apply_due_defaults(conn, *, now, project_id=None):
     """Deadline-based defaults: apply only when still authorized; verify
-    scope/authority still permits before applying (§4)."""
-    notify.retry(conn, now=now, project_id=project_id)
+    scope/authority still permits before applying (§4). Notification
+    delivery is deliberately NOT flushed here: this helper nests inside
+    reconcile and the tick, and the tick's single top-level retry keeps
+    each failed notification to one attempt per tick (D-70/F6)."""
     applied = []
     decision_scope = " AND project_id=?" if project_id is not None else ""
     decision_params = (now, project_id) if project_id is not None else (now,)

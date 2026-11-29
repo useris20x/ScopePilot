@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from scopepilot import cli
 from scopepilot.db import connect, migrate, tx
 
@@ -129,3 +131,92 @@ def test_decision_ask_accepts_projected_spend(tmp_path, capsys):
     qid = json.loads(capsys.readouterr().out)['question_id']
     conn = connect(str(tmp_path))
     assert conn.execute('SELECT status FROM decisions WHERE question_id=?', (qid,)).fetchone()[0] == 'open'
+
+
+def _project_with_waiting_task(tmp_path):
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',1,'p','g','M1-r1','o','worker','fake','{}','waiting','1')")
+    return conn
+
+
+@pytest.mark.parametrize('fail_kind', ['owner.report', 'owner.report_state'])
+def test_transition_report_write_is_atomic_and_recovers(tmp_path, monkeypatch, fail_kind):
+    """F8/A2: report event, transition state and notification commit in
+    one tx. A fault at either event write rolls back the whole emission —
+    nothing partial survives to wedge recovery or reuse an identity —
+    and a state change between the crash and the next pass is still
+    reported, exactly once."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    real = reports.record_event
+
+    def flaky(c, kind, actor, **kw):
+        if kind == fail_kind:
+            raise RuntimeError('crash during report write')
+        return real(c, kind, actor, **kw)
+
+    monkeypatch.setattr(reports, 'record_event', flaky)
+    with pytest.raises(RuntimeError):
+        reports.transitions(conn, 'p', now=2)
+    assert conn.execute('SELECT count(*) FROM notifications').fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM events WHERE kind LIKE 'owner.report%'").fetchone()[0] == 0
+    monkeypatch.undo()
+
+    # The world moved on before the retry: the recovered report reflects
+    # the current transition and the transition is not lost to a stale key.
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t2',1,'p','g','M1-r1','o','worker','fake','{}','waiting','1')")
+    reports.transitions(conn, 'p', now=3)
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 1
+    report = listed[0]
+    assert report['key'] == 'transition:M1-r1:0'
+    assert 't' in report['text'] and 't2' in report['text']
+    assert open(report['path']).read() == report['text']
+    assert conn.execute('SELECT status FROM notifications').fetchone()[0] == 'delivered'
+    assert len((tmp_path / 'outbox' / 'owner.jsonl').read_text().splitlines()) == 1
+    reports.transitions(conn, 'p', now=4)
+    assert len(reports.list_reports(conn, project_id='p')) == 1
+
+
+def test_report_notification_insert_failure_rolls_back(tmp_path, monkeypatch):
+    """A2: a fault inside notify.send also discards file-visible state
+    transitions — no owner.report_state event without its report."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+
+    def boom(*a, **kw):
+        raise RuntimeError('crash inside send')
+
+    monkeypatch.setattr(reports.notify, 'send', boom)
+    with pytest.raises(RuntimeError):
+        reports.transitions(conn, 'p', now=2)
+    monkeypatch.undo()
+    assert conn.execute('SELECT count(*) FROM notifications').fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM events WHERE kind LIKE 'owner.report%'").fetchone()[0] == 0
+    reports.transitions(conn, 'p', now=3)
+    assert len(reports.list_reports(conn, project_id='p')) == 1
+
+
+def test_report_includes_deadline_default_decisions(tmp_path):
+    """F9: automatic deadline-default decisions appear in the report's
+    decision list since the last report."""
+    from scopepilot import decisions, reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,outcome,created_at) VALUES('p','o','g','d','1')")
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',1,'p','g','M1-r1','o','worker','fake','{}','in_progress','1')")
+    cur = conn.execute("INSERT INTO fences(created_at) VALUES('1')")
+    conn.execute("UPDATE tasks SET active_fence=? WHERE task_id='t'", (cur.lastrowid,))
+    conn.execute("INSERT INTO attempts(attempt_id,project_id,task_id,task_revision,role,backend,state,fence,deadline_at,created_at,updated_at) VALUES('a','p','t',1,'worker','fake','running',?,10,'5','5')", (cur.lastrowid,))
+    applied = decisions.apply_due_defaults(conn, now=11)
+    assert len(applied) == 1
+    row = conn.execute('SELECT answer,answered_by FROM decisions WHERE question_id=?', (applied[0],)).fetchone()
+    assert (row['answer'], row['answered_by']) == ('extend', 'deadline-default')
+    reports.accepted(conn, 'p', 'M1-r1', now=12)
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 1
+    assert applied[0] in listed[0]['text']
+    assert 'extend (deadline-default)' in listed[0]['text']
+    assert applied[0] in listed[0]['decision_ids']
