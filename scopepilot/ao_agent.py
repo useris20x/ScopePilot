@@ -219,6 +219,21 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
                 child.kill()
                 child.communicate()
                 raise
+            except OSError as e:
+                # The gate is OPEN — the child may already be running
+                # `ao`: an I/O error here is never pre-exec. Kill and
+                # reap what we can, but the outcome stays ambiguous —
+                # the daemon may already have created a session.
+                try:
+                    child.kill()
+                    child.wait()
+                except OSError:
+                    pass
+                err = ScopePilotError(
+                    f"ao command failed after the gated spawn process "
+                    f"was released: {' '.join(cmd)}: {e}")
+                err.ambiguous = True
+                raise err
             proc = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         err = ScopePilotError(
@@ -1451,11 +1466,78 @@ def _process_gone(pid, start):
     return actual != expected
 
 
+def _proc_boot_time():
+    """Epoch seconds of the last system boot (/proc/stat ``btime``),
+    or None when procfs cannot prove it."""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _claimed_before_boot(claimed_at):
+    """Affirmative evidence that every process a spawn-lock claim could
+    have launched is dead: the claim predates the current boot, so
+    nothing alive at claim time survived the shutdown. Used ONLY when
+    the lock row carries no process identity — never as a substitute
+    for a recorded pid/start check."""
+    try:
+        claimed = float(claimed_at)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(claimed):
+        return False
+    boot = _proc_boot_time()
+    return boot is not None and claimed < boot
+
+
 def _check_resolve_lock(lock, attempt_id, now):
+    """D-71 evidence gate for ``ao resolve``: refuse unless it is
+    proven that no ``ao spawn`` for this lock can still be running.
+    Lock AGE alone is never evidence.
+
+    - owner identity recorded: the coordinator process must be
+      confirmed gone via /proc pid+start-time; a recorded spawn child
+      must be confirmed gone the same way (pid reuse is detected —
+      a different start time proves the recorded process exited).
+    - owner recorded, spawn identity NULL (the claim->register_child
+      crash window): a confirmed-dead owner PROVES no ``ao`` process
+      exists. The gated child only execs after the owner writes the
+      gate byte, and that write happens only after the lock row
+      records the child identity — a NULL spawn_pid means the byte
+      was never written, so the child exited on pipe EOF without
+      exec'ing.
+    - owner identity NULL (a lock migrated from before process
+      tracking): the only affirmative evidence is a claim timestamp
+      predating the last system boot — every process alive at claim
+      time died with the shutdown. Otherwise the spawn cannot be
+      proven finished and resolution refuses (fail closed): nothing
+      is inferred from absence."""
     if lock is None:
         return
-    if not (_process_gone(lock["owner_pid"], lock["owner_start"])
-            and _process_gone(lock["spawn_pid"], lock["spawn_start"])):
+    if lock["owner_pid"] is not None:
+        owner_gone = _process_gone(lock["owner_pid"], lock["owner_start"])
+    else:
+        owner_gone = _claimed_before_boot(lock["claimed_at"])
+    if lock["spawn_pid"] is not None:
+        spawn_gone = _process_gone(lock["spawn_pid"], lock["spawn_start"])
+    else:
+        # NULL spawn_pid means register_child never committed, so the
+        # gate byte was never written — the gated child died with the
+        # owner. For a migrated lock there is no gate either: the
+        # pre-boot claim lost every process to the shutdown.
+        spawn_gone = owner_gone
+    if not (owner_gone and spawn_gone):
+        if lock["owner_pid"] is None:
+            raise Conflict(
+                f"attempt {attempt_id}: spawn lock carries no process "
+                "identity (claimed before process tracking landed) and "
+                "its claim does not predate the last system boot — the "
+                "spawn cannot be proven finished; refusing resolution")
         raise Conflict(
             f"attempt {attempt_id}: spawn may still be in flight or process "
             "identity is unknown; confirm both processes have exited")
@@ -1479,14 +1561,17 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
     the same transaction. Any verification failure is a Conflict —
     nothing is written.
 
-    ``--none``: the fresh listing must show ZERO novel sessions for
-    the attempt's branch (non-orchestrator, same branch whatever the
-    harness, id absent from before_ids); a missing snapshot fails
-    closed — the listing must show zero live sessions on the derived
-    branch AT ALL. Then in ONE transaction the lock row is
+    ``--none``: the fresh listing must show ZERO live sessions on the
+    attempt's branch that are not proven to be its own — every role,
+    every harness, baseline ids included (M9F AC-1; terminated rows
+    excepted — they provably consume nothing and can never be bound).
+    With a persisted snapshot the attempt's branch comes from it;
+    a missing snapshot fails closed by deriving the branch from the
+    attempt's recorded base/checkpoint — and refusing when neither
+    exists. Then in ONE transaction the lock row is
     deleted, the attempt moves to 'stopped' and its slots release —
-    the only path that frees a quarantined-NULL attempt's slots. A
-    novel match is a Conflict naming the ids."""
+    the only path that frees a quarantined-NULL attempt's slots. An
+    unproven live match is a Conflict naming the ids."""
     att = conn.execute(
         "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
     ).fetchone()
@@ -1618,7 +1703,19 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
     """`ao resolve --none`: the operator asserts the spawn produced no
     session — verified against a FRESH listing, then the attempt stops
     and its slots release in one transaction (the only release path a
-    quarantined-NULL attempt has)."""
+    quarantined-NULL attempt has).
+
+    M9F AC-1: --none refuses while ANY session on the attempt's branch
+    is not proven to be the attempt's own — whatever its harness or
+    its role, and whether or not its id is in the pre-spawn snapshot.
+    Snapshot membership proves only that the row predates this spawn,
+    never that it belongs to this attempt; an orchestrator-role row
+    proves nothing either (a NULL-handle attempt has no own session, so
+    EVERY live same-branch row is unproven). The single exception is a
+    TERMINATED row: it provably charges no credential, it can never be
+    bound (--session refuses terminated sessions) and it cannot be
+    killed — counting it would make the attempt unresolvable while
+    adding no safety."""
     unknown = [row["id"] for row in sessions
                if not row.get("branch", "").strip()
                or not row.get("harness", "").strip()]
@@ -1626,22 +1723,12 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
         raise Conflict(f"attempt {attempt_id}: unknown session rows {unknown}; refusing --none")
     snap = _spawn_snapshot(conn, attempt_id)
     if snap is not None and snap["branch"]:
-        novel = sorted(
-            s["id"] for s in sessions
-            if s.get("id") and not s.get("isTerminated")
-            and s.get("role") != "orchestrator"
-            and s.get("branch") == snap["branch"]
-            and s["id"] not in snap["before_ids"])
-        if novel:
-            raise Conflict(
-                f"attempt {attempt_id}: `ao session ls` shows novel "
-                f"live session(s) {novel} on branch {snap['branch']} — "
-                "bind one with --session or kill it; refusing --none")
+        branch = snap["branch"]
     else:
         # Missing snapshot (the claim->snapshot crash window, F16):
-        # the novelty rule cannot be replayed, so fail closed — refuse
-        # unless the listing shows ZERO live sessions on the attempt's
-        # branch at all, whatever their harness.
+        # derive the branch from the attempt's recorded provenance —
+        # with no baseline every live same-branch row already counts
+        # as unproven, so the check below stays identical.
         starting = att["checkpoint_sha"] or att["base_sha"]
         if not starting:
             raise Conflict(
@@ -1649,16 +1736,16 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
                 "and no base/checkpoint SHA — the attempt's branch "
                 "cannot be derived; refusing --none (fail closed)")
         branch = _worker_branch(attempt_id, starting)
-        live = sorted(
-            s["id"] for s in sessions
-            if s.get("id") and not s.get("isTerminated")
-            and s.get("branch") == branch)
-        if live:
-            raise Conflict(
-                f"attempt {attempt_id}: no persisted ao.spawn_snapshot "
-                f"and `ao session ls` still lists live session(s) "
-                f"{live} on branch {branch} — refusing --none "
-                "(fail closed)")
+    unproven = sorted(
+        s["id"] for s in sessions
+        if s.get("id") and not s.get("isTerminated")
+        and str(s.get("branch") or "") == branch)
+    if unproven:
+        raise Conflict(
+            f"attempt {attempt_id}: `ao session ls` lists live "
+            f"session(s) {unproven} on branch {branch} that are not "
+            "proven to be this attempt's own — bind one with --session "
+            "or kill it first; refusing --none")
     with tx(conn):
         cur = conn.execute(
             "SELECT state, external_handle FROM attempts"

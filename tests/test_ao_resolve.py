@@ -13,9 +13,11 @@ lock-held or quarantined-NULL AO attempt. ``--session ID`` verifies
 the id against a FRESH ``ao session ls`` plus the persisted
 ``ao.spawn_snapshot`` before_ids, then binds under CAS — 'running'
 while fence+account are current, else 'quarantined' with the handle
-recorded. ``--none`` requires ZERO novel sessions in the listing,
-then in one transaction drops the lock, stops the attempt and
-releases its slots (the F18/A5 deadlock fix).
+recorded. ``--none`` requires ZERO live sessions on the attempt's
+branch not proven to be the attempt's own (M9F AC-1 — baseline ids
+and orchestrator roles prove nothing; terminated rows are the
+documented exception), then in one transaction drops the lock,
+stops the attempt and releases its slots (the F18/A5 deadlock fix).
 
 Decision 5: a stop of a resolve-bound attempt routes through the
 existing ``ensure_session_dead`` kill+confirm contract; a kill that
@@ -26,8 +28,11 @@ The fake_ao/AO_BIN harness is reused via ``import test_ao_agent``
 """
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -383,9 +388,9 @@ def test_resolve_eligibility_refusals(env, fake_ao, tmp_path):
 
 def test_resolve_none_releases_slots(env, fake_ao, tmp_path):
     """D-58 (4)/F18-A5: `ao resolve --none` on a quarantined-NULL
-    attempt whose fresh listing shows ZERO novel sessions stops the
-    attempt and releases its slots in one transaction — the only
-    release path this shape has."""
+    attempt whose fresh listing shows ZERO live sessions on its
+    branch stops the attempt and releases its slots in one
+    transaction — the only release path this shape has."""
     att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
     tao.set_live_sessions(fake_ao, [])
     out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
@@ -446,20 +451,40 @@ def test_resolve_none_novel_session_conflict_names_ids(
     assert tao.free_slots(env, "a1") == 0
 
 
-def test_resolve_none_ignores_foreign_and_baseline_sessions(
+def test_resolve_none_blocks_unproven_same_branch_sessions(
         env, fake_ao, tmp_path):
-    """D-58 (4): sessions on OTHER branches, orchestrator rows and
-    sessions already in before_ids do not block --none — only novel
-    sessions on the attempt's own branch do."""
+    """M9F AC-1/D-58 (4): --none refuses while ANY live session on the
+    attempt's branch is not proven to be the attempt's own. A session
+    in the pre-spawn baseline only proves it predates this spawn — NOT
+    that it belongs to this attempt — and an orchestrator-role row
+    proves nothing either: both block. Only sessions on OTHER branches
+    and TERMINATED rows (a dead session provably charges no credential
+    and can never be bound or killed, so counting it would deadlock
+    resolution) are ignored."""
     att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
     env.conn.execute("DELETE FROM events WHERE kind='ao.spawn_snapshot'"
                      " AND attempt_id=?", (att_id,))
     tao._record_snapshot(env, att_id, branch, before=["sess-old"])
     tao.set_live_sessions(fake_ao, [
         tao.live_session("sess-old", branch=branch),  # baseline
-        tao.live_session("sess-foreign", branch="ao/foreign/root"),
+        tao.live_session("sess-foreign", branch="ao/foreign/root")])
+    with pytest.raises(Conflict, match="sess-old"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+    assert tao.free_slots(env, "a1") == 0
+    # an orchestrator-role row on the same branch blocks too
+    tao.set_live_sessions(fake_ao, [
         tao.live_session("sess-orch", branch=branch,
                          role="orchestrator")])
+    with pytest.raises(Conflict, match="sess-orch"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+    # foreign-branch sessions and terminated rows do not block
+    tao.set_live_sessions(fake_ao, [
+        tao.live_session("sess-foreign", branch="ao/foreign/root"),
+        tao.live_session("sess-dead", branch=branch, terminated=True)])
     out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
                                    now=env.clock.now())
     assert out["state"] == "stopped"
@@ -468,10 +493,10 @@ def test_resolve_none_ignores_foreign_and_baseline_sessions(
 
 def test_resolve_none_missing_snapshot_fails_closed(
         env, fake_ao, tmp_path):
-    """D-58 (4)/F16: no persisted snapshot — the novelty rule cannot
-    be replayed, so --none refuses while ANY live session sits on the
-    attempt's derived branch+harness, and resolves only on a clean
-    listing."""
+    """D-58 (4)/F16: no persisted snapshot — the branch is derived
+    from the attempt's recorded base/checkpoint and --none refuses
+    while ANY live session sits on it (every row is unproven without
+    a baseline), resolving only on a clean listing."""
     att_id, branch = _quarantined_attempt(
         env, fake_ao, tmp_path, snapshot=False)
     tao.set_live_sessions(fake_ao, [
@@ -827,11 +852,15 @@ def test_stale_lock_alert_is_change_only_and_preserves_capacity(env, fake_ao, tm
 
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
+    """D-71: a lock carrying NO process identity whose claim does not
+    predate the last boot is genuinely unproven — nothing is inferred
+    from absence; both resolve forms refuse."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
-    env.conn.execute("UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL WHERE attempt_id=?", (att_id,))
+    env.conn.execute("UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL, claimed_at=? WHERE attempt_id=?",
+                     (str(time.time()), att_id))
     env.clock.advance(181)
     with pytest.raises(Conflict, match="identity"):
         ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(), **({"none": True} if mode == "none" else {"session_id": "s"}))
@@ -839,6 +868,11 @@ def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
 
 
 def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
+    """Migration keeps a v6 lock's UNKNOWN identity — it is never
+    silently treated as absent: a claim that does not predate the
+    last boot refuses resolution, while a claim that provably
+    predates it is evidence that every process it could have
+    launched died with the shutdown."""
     conn = db.connect(str(tmp_path / "old"))
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
     for version in range(1, 7):
@@ -846,12 +880,18 @@ def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
             if stmt.strip():
                 conn.execute(stmt)
         conn.execute("INSERT INTO schema_migrations VALUES (?, '')", (version,))
-    conn.execute("INSERT INTO ao_spawn_lock VALUES ('p', 'a', '1')")
+    conn.execute("INSERT INTO ao_spawn_lock VALUES ('p', 'a', ?)",
+                 (str(time.time()),))
     assert db.migrate(conn) == [7]
     lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
     assert lock["owner_pid"] is None and lock["spawn_stale"] == 0
     with pytest.raises(Conflict, match="identity"):
         ao_agent._check_resolve_lock(lock, "a", 1000)
+    # a claim that predates the current boot is affirmative evidence:
+    # every process alive then exited with the shutdown
+    conn.execute("UPDATE ao_spawn_lock SET claimed_at='1'")
+    lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
+    ao_agent._check_resolve_lock(lock, "a", 1000)
     assert db.migrate(conn) == []
     conn.close()
 
@@ -898,4 +938,192 @@ def test_resolve_none_refuses_novel_same_branch_different_harness(
     tao.set_live_sessions(fake_ao, [row])
     with pytest.raises(Conflict, match="sess-other-harness"):
         ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_post_gate_io_error_quarantines(env, fake_ao, tmp_path,
+                                        monkeypatch):
+    """D-71/F2: an OSError from communicate() AFTER the gate released
+    the child is AMBIGUOUS, never pre-exec — the gated process may
+    already be running `ao`, so the claim quarantines holding its
+    slots instead of being undone. A pre-exec classification would
+    restore 'reserved' and free the spawn lock while the child
+    could still create a session."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    real_popen = subprocess.Popen
+
+    class PostGateBoom(real_popen):
+        def communicate(self, *a, **kw):
+            # only the gated spawn child ([python, -c, gate, fd, ao...])
+            if self.args[1:2] == ["-c"]:
+                raise OSError("injected post-gate I/O failure")
+            return super().communicate(*a, **kw)
+
+    monkeypatch.setattr(ao_agent.subprocess, "Popen", PostGateBoom)
+    with pytest.raises(ScopePilotError) as excinfo:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert getattr(excinfo.value, "ambiguous", False)
+    assert not getattr(excinfo.value, "pre_exec", False)
+    att = tao.attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert tao.free_slots(env, "a1") == 0
+
+
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_claim_child_window_resolves_after_owner_exit(
+        env, fake_ao, tmp_path, mode):
+    """F3/D-71: a coordinator that crashed between the lock claim and
+    register_child leaves a lock with owner identity but NULL spawn
+    identity. Once the owner is confirmed gone the gated child PROVABLY
+    never exec'd `ao` — its only gate byte died with the owner — so
+    resolution is evidence-based, not a permanent deadlock."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)  # owner recorded, spawn NULL
+    # crash in the claim->register window: the owner process is gone
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_start='0' WHERE attempt_id=?",
+        (att_id,))
+    branch = _branch(att_id, head)
+    tao._record_snapshot(env, att_id, branch)
+    if mode == "session":
+        tao.set_live_sessions(fake_ao, [
+            tao.live_session("sess-late", branch=branch)])
+        out = ao_agent.resolve_attempt(
+            env.conn, att_id, session_id="sess-late",
+            now=env.clock.now())
+        assert out["state"] == "running"
+        assert tao.attempt(env, att_id)["external_handle"] == "sess-late"
+    else:
+        tao.set_live_sessions(fake_ao, [])
+        out = ao_agent.resolve_attempt(
+            env.conn, att_id, none=True, now=env.clock.now())
+        assert out["state"] == "stopped"
+        assert tao.free_slots(env, "a1") == 1
+    assert _lock_row(env.conn, att_id) is None
+
+
+def test_claim_child_window_blocks_while_owner_lives(
+        env, fake_ao, tmp_path):
+    """F3/D-71: the same NULL-spawn-identity lock still refuses while
+    the recorded owner process is alive — a live coordinator may yet
+    register the child and release the gate."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)  # owner = this process, alive
+    tao._record_snapshot(env, att_id, _branch(att_id, head))
+    tao.set_live_sessions(fake_ao, [])
+    with pytest.raises(Conflict, match="in flight"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert _lock_row(env.conn, att_id) is not None
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_migrated_lock_predating_boot_resolves(env, fake_ao, tmp_path):
+    """F3/D-71: a lock migrated without any process identity resolves
+    when its claim predates the last system boot — every process alive
+    at claim time provably died with the shutdown (evidence, not an
+    assumption of absence)."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at='1'"
+        " WHERE attempt_id=?", (att_id,))
+    tao._record_snapshot(env, att_id, _branch(att_id, head))
+    tao.set_live_sessions(fake_ao, [])
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    assert _lock_row(env.conn, att_id) is None
+    assert tao.free_slots(env, "a1") == 1
+
+
+def test_paused_spawned_process_holds_slots_past_window(
+        env, fake_ao, tmp_path):
+    """D-71/AC-2: a REAL spawned AO process paused past the 180 s window
+    still blocks `ao resolve` — the recorded spawn_pid+start identity
+    proves it alive, and age never releases. The owner identity is
+    stamped dead so ONLY the spawned process can block: this fails if
+    spawn-process identity protection is removed. SIGCONT lets the
+    spawn finish and bind, still holding the slots."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tao.set_spawn_mode(fake_ao, "sleep", sleep_seconds=5)
+    outcome = []
+
+    def spawn():
+        conn = db.connect(env.data_dir)
+        try:
+            outcome.append(ao_agent.spawn_worker(
+                conn, att_id, now=env.clock.now()))
+        except Exception as exc:
+            outcome.append(exc)
+        finally:
+            conn.close()
+
+    worker = threading.Thread(target=spawn)
+    worker.start()
+    pid = None
+    try:
+        # wait for the gated child's identity to be recorded, then for
+        # it to have exec'd the real fake-ao binary
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            row = env.conn.execute(
+                "SELECT spawn_pid FROM ao_spawn_lock WHERE attempt_id=?",
+                (att_id,)).fetchone()
+            if row is not None and row["spawn_pid"]:
+                pid = row["spawn_pid"]
+                break
+            time.sleep(0.01)
+        assert pid, "the spawn child identity was never recorded"
+        deadline = time.monotonic() + 15
+        execd = False
+        while time.monotonic() < deadline:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    execd = b"fake-ao" in f.read()
+            except OSError:
+                execd = False
+            if execd:
+                break
+            time.sleep(0.01)
+        assert execd, "the spawn child never exec'd the fake ao"
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            env.clock.advance(181)
+            # stamp the recorded owner dead (start-time mismatch), so
+            # only the still-alive spawned process can block resolution
+            env.conn.execute(
+                "UPDATE ao_spawn_lock SET owner_start='0'"
+                " WHERE attempt_id=?", (att_id,))
+            with pytest.raises(Conflict, match="in flight"):
+                ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                         now=env.clock.now())
+            assert _lock_row(env.conn, att_id) is not None
+            assert tao.free_slots(env, "a1") == 0
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        worker.join(30)
+    finally:
+        if worker.is_alive():
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            worker.join(15)
+    assert not worker.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], dict), outcome
+    assert tao.attempt(env, att_id)["external_handle"] == "sess-abc123"
     assert tao.free_slots(env, "a1") == 0
