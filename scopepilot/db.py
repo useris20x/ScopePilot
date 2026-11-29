@@ -361,9 +361,21 @@ SCHEMA_V9 = """
 ALTER TABLE ao_spawn_lock ADD COLUMN created_at TEXT;
 """
 
+SCHEMA_V10 = """
+-- D-98: observed_boot_id is the kernel boot identity ScopePilot wrote
+-- the FIRST time it observed a lock row carrying no boot_id (migrated
+-- or legacy rows, and rows claimed while procfs was unreadable).
+-- Unlike boot_id — recorded at lock creation, before spawn — it only
+-- bounds the observation: the lock becomes releasable solely after a
+-- LATER boot_id change. An unreadable current boot_id records nothing
+-- and the lock stays held. No wall-clock or /proc/stat btime reboot
+-- inference remains (created_at stays for migrated rows, unread).
+ALTER TABLE ao_spawn_lock ADD COLUMN observed_boot_id TEXT;
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
               5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
-              9: SCHEMA_V9}
+              9: SCHEMA_V9, 10: SCHEMA_V10}
 
 
 def _kernel_boot_id():
@@ -414,14 +426,17 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
                 (version, now),
             )
             ran.append(version)
-        # D-89: rows predating boot tracking get the boot identity of
-        # the boot ScopePilot first observed them under — a changed id
-        # later is the independent reboot evidence for legacy recovery.
+        # D-98: rows predating boot tracking (or claimed while procfs
+        # was unreadable) get the boot ScopePilot first observed them
+        # under recorded as observed_boot_id — only a LATER changed id
+        # is reboot evidence for their recovery. boot_id stays the
+        # creation-time record and is never back-filled here.
         boot = _kernel_boot_id()
         if boot:
             try:
                 conn.execute(
-                    "UPDATE ao_spawn_lock SET boot_id=? WHERE boot_id IS NULL",
+                    "UPDATE ao_spawn_lock SET observed_boot_id=?"
+                    " WHERE boot_id IS NULL AND observed_boot_id IS NULL",
                     (boot,))
             except sqlite3.OperationalError:
                 pass  # table/column absent on older schemas

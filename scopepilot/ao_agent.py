@@ -41,14 +41,17 @@ deleted only inside the transaction that resolves the post-spawn
 listing (bind CAS or ``_quarantine``) or inside ``_undo_claim`` — a
 coordinator crash leaves it, and the attempt stays unresolvable until
 operator ``scopepilot ao resolve``. Resolution is evidence-gated
-(D-71/D-89/D-97): a recorded coordinator or child identity proven
+(D-71/D-89/D-97/D-98): a recorded coordinator or child identity proven
 ALIVE keeps the lock before anything else is consulted; then every
 recorded process identity must be confirmed dead through a procfs
 view proven to cover its recorded pid namespace, or a host reboot
-since the lock was created must be established — a changed recorded
-kernel ``boot_id``, or for rows carrying the coordinator-recorded
-``created_at`` a kernel btime strictly after it + 300 s (the
-caller-supplied ``claimed_at`` never qualifies). Age, wall clock,
+must be established — the ONLY reboot evidence is a
+ScopePilot-recorded kernel ``boot_id`` (written at lock creation, or
+``observed_boot_id`` written the first time ScopePilot observes a
+lock without one) compared with a readable, different current
+``/proc/sys/kernel/random/boot_id``. No wall clock or /proc/stat
+btime ever participates: an unreadable current id, an equal recorded
+id and a missing record all hold the lock. Age, wall clock,
 missing sessions and operator assertions never release a
 lock; a retained unknown-identity lock is reported by ``ao status``
 as ``legacy_unknown`` with its only remedy. While an attempt holds the lock
@@ -1124,16 +1127,16 @@ def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
         owner_pid_ns = _pid_ns_link("self")
         if owner_start is None or owner_pid_ns is None:
             raise Conflict("cannot establish spawn coordinator identity")
+        # boot_id is the kernel boot the lock is created under (D-98),
+        # recorded BEFORE the spawn runs — a later different boot_id is
+        # the only reboot evidence that can ever release the row.
         conn.execute(
             "INSERT OR IGNORE INTO ao_spawn_lock"
             " (project_id, attempt_id, claimed_at, owner_pid, owner_start,"
-            " owner_pid_ns, boot_id, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            # created_at is the coordinator's own clock at the insert
-            # (D-97) — never the caller-supplied `now` that claimed_at
-            # records; only it may anchor the btime reboot inference.
+            " owner_pid_ns, boot_id)"
+            " VALUES (?,?,?,?,?,?,?)",
             (lock_project, attempt_id, str(now), owner_pid, owner_start,
-             owner_pid_ns, _kernel_boot_id(), str(time.time())))
+             owner_pid_ns, _kernel_boot_id()))
         conn.execute(
             "UPDATE attempts SET account_id=?, external_handle=NULL,"
             " state='running', heartbeat_at=?, updated_at=?"
@@ -1530,8 +1533,14 @@ def _proc_mount_options():
     opts = None
     for line in lines:
         fields = line.split()
-        if (len(fields) < 6 or fields[4] != "/proc"
-                or fields[3] != "/"):
+        if len(fields) < 6 or fields[4] != "/proc":
+            continue
+        # the newest mountpoint over /proc must itself qualify — a
+        # later non-procfs overmount or subtree bind makes the whole
+        # view unproven rather than inheriting the covered mount's
+        # options
+        opts = None
+        if fields[3] != "/":
             continue
         try:
             sep = fields.index("-")
@@ -1543,53 +1552,52 @@ def _proc_mount_options():
     return opts
 
 
-def _proc_view_binds_self():
-    """True when the procfs mounted at ``/proc`` numbers THIS process
-    under ``os.getpid()`` — proof the mount serves the resolver's own
-    pid namespace. A procfs created for a different or ancestor
-    namespace lists this task under a different number (or not at
-    all), so ``/proc/<getpid()>`` is then another task's directory or
-    absent. ``/proc/self`` resolving is NOT this proof: it reflects
-    the reader's namespace, not the mount's."""
+def _self_nspid():
+    """The ``NSpid`` list of ``/proc/self/status``, read THROUGH the
+    ``/proc`` mount being trusted: this task's pid in each pid
+    namespace from that mount's namespace down to the task's own —
+    exactly one entry only when the mount serves the task's own
+    namespace. An ancestor procfs lists one number per ancestor level
+    (multiple entries) even when this task coincidentally keeps the
+    same numeric pid there; a mount this task is not a member of
+    cannot serve the read at all. None when the mount cannot return a
+    readable, parseable status for this task."""
     try:
-        return os.path.samefile("/proc/self", f"/proc/{os.getpid()}")
-    except OSError:
-        return False
-
-
-def _proc_view_pid_ns():
-    """The resolver's pid namespace AS REPORTED THROUGH the ``/proc``
-    mount being trusted — ``/proc/<getpid()>/ns/pid``'s inode, never
-    ``self`` (which resolves in the reader's namespace regardless of
-    the mount). A procfs mounted for a different or ancestor namespace
-    numbers this task under a foreign pid (or not at all), so this
-    read returns a foreign task's namespace inode, an unreadable one,
-    or None — never the recorded inode. A coincidental numeric pid is
-    further excluded by _proc_view_binds_self. None when the mount
-    cannot identify it."""
-    return _pid_ns_link(os.getpid())
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    return [int(v) for v in line.split()[1:]]
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _procfs_view_covers(recorded_ns):
-    """D-89/D-97/F6: prove the resolver's ``/proc`` serves the pid
-    namespace the lock recorded — only then is a missing
-    ``/proc/<pid>`` authoritative death evidence. Coverage needs ALL
-    of: the resolver's own pid namespace is the recorded one; the
-    namespace inode the trusted mount reports for the resolver equals
-    the recorded writer's inode (the D-97 namespace-inode comparison,
-    read through the view being trusted); the mount binds this task
-    under os.getpid(); and the mount is a whole-procfs root mount
-    without a restrictive hidepid. A different pid namespace, a
-    foreign/ancestor procfs, a subtree bind, a restricted mount, an
+    """D-98/F6: prove the resolver's ``/proc`` mount is a whole-procfs
+    view of the pid namespace the lock recorded — only then is a
+    missing ``/proc/<pid>`` authoritative death evidence. Coverage
+    needs ALL of:
+
+    - ``/proc/self/status`` ``NSpid`` has exactly ONE entry and it
+      equals ``os.getpid()`` — the mount's namespace is this task's
+      own (an ancestor or foreign procfs gives multiple, foreign or
+      no numbers, including under a coincident numeric pid);
+    - ``/proc/self/ns/pid``'s inode equals the lock writer's recorded
+      inode — this task's own namespace IS the recorded one;
+    - the mount at ``/proc`` is a whole-procfs root mount without a
+      restrictive hidepid — a subtree bind or restricted mount can
+      hide a live pid.
+
+    A different pid namespace, a foreign/ancestor procfs (coincident
+    numeric pids included), a subtree bind, a restricted mount, an
     unidentifiable view and a missing recorded namespace are all
     unproven → not covered."""
     if not recorded_ns:
         return False
+    nspid = _self_nspid()
+    if nspid is None or len(nspid) != 1 or nspid[0] != os.getpid():
+        return False
     if _resolver_pid_ns() != recorded_ns:
-        return False
-    if _proc_view_pid_ns() != recorded_ns:
-        return False
-    if not _proc_view_binds_self():
         return False
     opts = _proc_mount_options()
     if opts is None:
@@ -1600,64 +1608,25 @@ def _procfs_view_covers(recorded_ns):
     return True
 
 
-def _host_boot_time():
-    """Kernel boot time (epoch seconds) from ``/proc/stat``'s btime —
-    the kernel-stamped instant the current boot began."""
-    try:
-        with open("/proc/stat", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("btime "):
-                    return float(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
-
-
-# Skew margin for comparing the coordinator-recorded lock creation
-# time against the kernel boot time (D-89/D-97).
-_REBOOT_MARGIN_S = 300.0
-
 # The only operator remedy for a retained unknown-identity lock (D-89).
 _LEGACY_OPERATOR_ACTION = (
     "reboot the host, or wait for the session to finish")
 
 
 def _reboot_since_lock(lock):
-    """D-89/D-97: independently established evidence that the host
-    rebooted after this lock was created — the only event that makes
-    every process that could still launch or run the spawn provably
-    dead.
-
-    - A ScopePilot-recorded ``boot_id`` (at claim, or the boot a
-      pre-tracking row was first observed under) that differs from the
-      current kernel boot_id proves the recorded boot ended — no wall
-      clock is involved. An EQUAL recorded id definitively means no
-      reboot since the observation: a backdated claim time cannot
-      fake it.
-    - With no comparable recorded id, the kernel btime must be
-      strictly after ``created_at`` plus the skew margin — the
-      creation time ScopePilot's own coordinator wrote at claim
-      (D-97). The caller-supplied ``claimed_at`` NEVER qualifies: it
-      can be backdated or skewed past the margin, so a row without a
-      trusted timestamp (every migrated legacy row) stays held.
-
-    Unreadable kernel evidence, a missing/unparseable ``created_at``
-    and any unproven comparison all fail closed."""
-    recorded = dict(lock).get("boot_id")
+    """D-98: the ONLY reboot evidence is a ScopePilot-recorded kernel
+    boot identity compared with the CURRENT
+    ``/proc/sys/kernel/random/boot_id`` — ``boot_id`` (recorded at lock
+    creation, before spawn) takes precedence over ``observed_boot_id``
+    (recorded the first time ScopePilot observed a lock without one).
+    A different current id proves the recorded boot ended and every
+    process from it is dead; an EQUAL id means no reboot since the
+    record. An unreadable current id or no recorded id at all fails
+    closed — no wall clock and no /proc/stat btime is ever consulted."""
+    recorded = (dict(lock).get("boot_id")
+                or dict(lock).get("observed_boot_id"))
     current = _kernel_boot_id()
-    if recorded and current:
-        return recorded != current
-    # recorded but current unreadable, or nothing recorded: fall back
-    # to kernel btime vs the coordinator-recorded creation time
-    # (D-97's ruled fallback — never the caller-supplied claimed_at).
-    try:
-        created = float(dict(lock).get("created_at"))
-    except (TypeError, ValueError):
-        return False
-    if not math.isfinite(created):
-        return False
-    btime = _host_boot_time()
-    return btime is not None and btime > created + _REBOOT_MARGIN_S
+    return bool(recorded and current and recorded != current)
 
 
 def _process_alive(pid, start, pid_ns=None):
@@ -1718,20 +1687,42 @@ def _process_gone(pid, start, pid_ns=None):
     return ns is not None and ns != pid_ns
 
 
+def _observe_lock_boot(conn, lock):
+    """D-98: a lock carrying no ScopePilot-recorded boot identity gets
+    the CURRENT kernel ``boot_id`` written as ``observed_boot_id`` the
+    first time ScopePilot observes it — it may release only after a
+    LATER boot change. An unreadable current boot_id records nothing
+    and the lock stays held. Returns the row as now recorded (the row
+    may be gone if it resolved concurrently)."""
+    if lock is None or lock["boot_id"] or lock["observed_boot_id"]:
+        return lock
+    boot = _kernel_boot_id()
+    if not boot:
+        return lock
+    conn.execute(
+        "UPDATE ao_spawn_lock SET observed_boot_id=? WHERE attempt_id=?"
+        " AND boot_id IS NULL AND observed_boot_id IS NULL",
+        (boot, lock["attempt_id"]))
+    return conn.execute(
+        "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
+        (lock["attempt_id"],)).fetchone()
+
+
 def _check_resolve_lock(lock, attempt_id, now):
-    """D-71/D-89/D-97 evidence gate for ``ao resolve``: refuse unless
-    it is proven that no ``ao spawn`` for this lock can still be
-    running. Lock AGE alone is never evidence.
+    """D-71/D-89/D-97/D-98 evidence gate for ``ao resolve``: refuse
+    unless it is proven that no ``ao spawn`` for this lock can still
+    be running. Lock AGE alone is never evidence.
 
     - KNOWN-LIVE identity comes FIRST (D-97/F7): a recorded
       coordinator or spawn child whose pid+start+namespace identity
       is proven alive inside a covering procfs view retains the lock
       before any reboot inference is consulted — reboot evidence can
       never override a process demonstrably running.
-    - a host reboot established since the lock was created (a changed
-      ScopePilot-recorded boot_id, or the kernel btime strictly after
-      the coordinator-recorded created_at + 300 s — never the
-      caller-supplied claimed_at) proves every recorded process dead.
+    - a host reboot established by a changed ScopePilot-recorded boot
+      identity (D-98: ``boot_id`` at creation or ``observed_boot_id``
+      at first sight, vs a readable different current kernel boot_id —
+      never a wall clock, btime, or the caller-supplied claimed_at)
+      proves every recorded process dead.
     - owner identity recorded: the coordinator process must be
       confirmed gone via /proc pid+start-time inside a procfs view
       proven to cover the recorded pid namespace; a recorded spawn
@@ -1748,7 +1739,9 @@ def _check_resolve_lock(lock, attempt_id, now):
     - owner identity NULL (a lock migrated from before process
       tracking): neither a gate nor a process identity is established;
       resolution needs the reboot evidence above — never an operator
-      assertion, a timestamp, or a missing process."""
+      assertion, a timestamp, or a missing process. Such a lock stays
+      held as ``legacy_unknown`` until a ScopePilot-recorded boot
+      identity differs from the current one."""
     if lock is None:
         return
     owner_alive = (lock["owner_pid"] is not None
@@ -1796,15 +1789,19 @@ def _check_resolve_lock(lock, attempt_id, now):
 
 
 def _legacy_locks(conn, project_id):
-    """D-89: unknown-identity spawn locks retained because no reboot
-    since their creation is established — surfaced in ``ao status`` so
-    the operator sees the only recovery action."""
+    """D-89/D-98: unknown-identity spawn locks retained because no
+    reboot since their record is established — surfaced in ``ao
+    status`` so the operator sees the only recovery action. Reading
+    them IS the first observation D-98 defines, so each row without a
+    recorded boot identity gets observed_boot_id stamped here."""
     out = []
     for lock in conn.execute(
             "SELECT l.* FROM ao_spawn_lock l JOIN attempts a"
             " ON a.attempt_id=l.attempt_id WHERE a.project_id=?",
             (project_id,)):
-        if lock["owner_pid"] is not None or _reboot_since_lock(lock):
+        lock = _observe_lock_boot(conn, lock)
+        if (lock is None or lock["owner_pid"] is not None
+                or _reboot_since_lock(lock)):
             continue
         out.append({"attempt_id": lock["attempt_id"],
                     "project_id": lock["project_id"],
@@ -1866,6 +1863,7 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
             "spawn lock — `ao resolve` applies only to a quarantined "
             "AO attempt or one holding the per-AO-project spawn lock")
     _mark_stale_spawn_locks(conn, att["project_id"], now)
+    lock = _observe_lock_boot(conn, lock)
     _check_resolve_lock(lock, attempt_id, now)
     snap = _spawn_snapshot(conn, attempt_id)
     ao_project = ((snap or {}).get("ao_project")
