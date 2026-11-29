@@ -859,6 +859,17 @@ def _dispatch_cost(policy, task):
             model = routed.get("model")
         if projected is None:
             projected = routed.get("est_usd")
+    # M6C-SPEND/F3 (D-92): the selector stores unchecked JSON — a
+    # non-string model or a malformed/negative estimate must refuse
+    # here (the same classification check_spend applies), not crash
+    # the escalation path's arithmetic and abort the whole pass.
+    if model is not None and not isinstance(model, str):
+        raise policy_mod.SpendRefused(
+            f"dispatch model {model!r}: invalid model (fail closed)")
+    if (projected is not None
+            and (not policy_mod._num(projected) or projected < 0)):
+        raise policy_mod.SpendRefused(
+            f"est_usd: invalid spend amount {projected!r}")
     is_default = model is None
     if is_default:
         model = DEFAULT_DISPATCH_MODEL
@@ -880,8 +891,10 @@ def _check_dispatch_spend(conn, policy, task):
     any slot is claimed or a launch reaches the provider. Returns the
     (model, projected_usd) the dispatch was authorized with.
 
-    The gate runs for EVERY dispatch under a loaded policy (M5M/F1):
-    there is no model-less early return. A task that resolves no
+    The gate runs for EVERY dispatch (M5M/F1 + M6C-SPEND/F1): the
+    caller's policy is always resolved (dispatch_pass_all loads the
+    packaged default when it is omitted), so there is no model-less
+    or policy-less early return. A task that resolves no
     concrete model is authorized under the DEFAULT_DISPATCH_MODEL
     classification, which must be DECLARED in [models]: undeclared
     it fails closed, and declared paid it is refused unconditionally
@@ -896,8 +909,6 @@ def _check_dispatch_spend(conn, policy, task):
     totals over EITHER spend limit fail closed — the M5 policy cap
     (check_spend) and the independent owner-facing
     projects.spend_limit_usd (_owner_spend_limit, M6C-F1)."""
-    if policy is None:
-        return (None, 0.0)
     model, projected, is_default = _dispatch_cost(policy, task)
     spent = _recorded_usd(conn, task["project_id"])
     # M5M/F13: default_model is passed ONLY when the classification
@@ -965,8 +976,6 @@ def _escalate_spend_refusal(conn, policy, task, now):
     the refusal bookkeeping; the queued notification is delivered by
     the caller after commit, so no external IO runs under the write
     lock. Returns the queued notification ids."""
-    if policy is None:
-        return ()
     try:
         model, projected, is_default = _dispatch_cost(policy, task)
     except policy_mod.SpendRefused:
@@ -1012,11 +1021,25 @@ def _escalate_spend_refusal(conn, policy, task, now):
         "projected_spend_usd": total, "limit_usd": limit,
         "spent_usd": spent, "projected_usd": projected,
         "model": model}, now=now)
+    # M6C-SPEND/F2 (D-92): bind the question to the task revisions it
+    # actually holds — the same held-revisions record decisions.ask
+    # writes. A spend refusal parks nothing (the task stays eligible
+    # so a raised limit can dispatch it next pass), so the set is
+    # normally empty; it must never be left UNBOUND, which would make
+    # decisions._still_held read this question as holding every
+    # revision and strand a task another overlapping question
+    # legitimately released.
+    held = {task["task_id"]: [r[0] for r in conn.execute(
+        "SELECT task_revision FROM tasks WHERE task_id=?"
+        " AND project_id=? AND status='waiting'"
+        " ORDER BY task_revision",
+        (task["task_id"], task["project_id"]))]}
     record_event(conn, "decision.asked", "coordinator",
                  project_id=task["project_id"],
                  payload=json.dumps({"question_id": qid,
                                      "class": "spend_over_limit",
-                                     "authority_ref": ref}), now=now)
+                                     "authority_ref": ref,
+                                     "held_revisions": held}), now=now)
     return (nid,)
 
 
@@ -1136,6 +1159,13 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
             "SELECT project_id FROM projects ORDER BY project_id")]
     reports = {pid: {"launched": [], "waiting": []}
                for pid in project_ids}
+    if policy is None:
+        # M6C-SPEND/F1 (D-92): an omitted policy is NOT a spend-gate
+        # bypass — it resolves to the packaged default policy, the
+        # same default `run start` loads and autopilot.tick applies,
+        # so every supported dispatch entry enforces the M5 model
+        # classification/caps and the owner-facing project limit.
+        policy = policy_mod.load_policy()
     authorized = {}                 # pid -> {attempt_id: authorized model}
     seen_wait = set()               # (project_id, task_id) — static gates
     capped = set()                  # (project_id, cap bucket)

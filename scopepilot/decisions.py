@@ -99,15 +99,32 @@ def answer(conn, question_id, *, text, answered_by, now=None):
         if q["status"] != "open":
             # a late answer is a new decision against the current revision
             raise Conflict(f"{question_id} already {q['status']}")
-        conn.execute(
-            "UPDATE decisions SET status='answered', answer=?,"
-            " answered_by=?, answered_at=? WHERE question_id=?",
-            (text, answered_by, now, question_id))
+        if q["answered_at"] is not None:
+            # answered once already; the row is still open only because
+            # its retained fail-closed hold was never discharged
+            raise Conflict(f"{question_id} already answered")
         _resume(conn, q, now)
+        retained = {}
+        if _held_binding(conn, q) is None:
+            # an unbound row — legacy, migrated, or recorded before
+            # held-revision bindings existed — can never prove what it
+            # held, so the answer releases nothing and every still-
+            # waiting revision stays held, visibly, until an explicit
+            # bound release discharges it (M6C-REVISIONS/F1)
+            retained = _waiting_revisions(
+                conn, q["project_id"], json.loads(q["affected_tasks"]))
+        conn.execute(
+            "UPDATE decisions SET status=?, answer=?,"
+            " answered_by=?, answered_at=? WHERE question_id=?",
+            ("open" if retained else "answered",
+             text, answered_by, now, question_id))
+        payload = {"question_id": question_id}
+        if retained:
+            payload["retained_holds"] = retained
         record_event(conn, "decision.answered", answered_by,
                      project_id=q["project_id"],
-                     payload=json.dumps({"question_id": question_id}),
-                     now=now)
+                     payload=json.dumps(payload), now=now)
+        _settle_retained(conn, q["project_id"])
 
 
 def apply_due_defaults(conn, *, now, project_id=None):
@@ -120,27 +137,43 @@ def apply_due_defaults(conn, *, now, project_id=None):
     decision_scope = " AND project_id=?" if project_id is not None else ""
     decision_params = (now, project_id) if project_id is not None else (now,)
     rows = conn.execute(
-        "SELECT * FROM decisions WHERE status='open' AND decision_class NOT IN ('design_flaw','spend_over_limit') AND deadline IS NOT NULL"
+        "SELECT * FROM decisions WHERE status='open' AND answered_at IS NULL AND decision_class NOT IN ('design_flaw','spend_over_limit') AND deadline IS NOT NULL"
         " AND deadline <= ?" + decision_scope, decision_params).fetchall()
     for q in rows:
         with tx(conn):
             if not q["default_authorized"] or not q["default_action"]:
                 continue                      # stays open, work holds
             updated = conn.execute(
-                "UPDATE decisions SET status='defaulted',"
-                " answer=?, answered_by='deadline-default', answered_at=?"
-                " WHERE question_id=? AND project_id=? AND status='open'",
+                "UPDATE decisions SET answer=?,"
+                " answered_by='deadline-default', answered_at=?"
+                " WHERE question_id=? AND project_id=?"
+                " AND status='open' AND answered_at IS NULL",
                 (q["default_action"], now, q["question_id"], q["project_id"]))
             if updated.rowcount != 1:
                 continue
             _apply_action(conn, q["project_id"],
                           json.loads(q["affected_tasks"]),
                           q["default_action"], True, now, question=q)
+            retained = {}
+            if _held_binding(conn, q) is None:
+                # same fail-closed rule as an owner answer: an unbound
+                # row whose default could not discharge its holds stays
+                # open — answered, visible and still holding — rather
+                # than vanishing into 'defaulted' (M6C-REVISIONS/F1)
+                retained = _waiting_revisions(
+                    conn, q["project_id"],
+                    json.loads(q["affected_tasks"]))
+            if not retained:
+                conn.execute(
+                    "UPDATE decisions SET status='defaulted'"
+                    " WHERE question_id=?", (q["question_id"],))
+            payload = {"question_id": q["question_id"],
+                       "default": q["default_action"]}
+            if retained:
+                payload["retained_holds"] = retained
             record_event(conn, "decision.defaulted", "coordinator",
                          project_id=q["project_id"],
-                         payload=json.dumps(
-                             {"question_id": q["question_id"],
-                              "default": q["default_action"]}), now=now)
+                         payload=json.dumps(payload), now=now)
             applied.append(q["question_id"])
 
     attempt_scope = " AND t.project_id=?" if project_id is not None else ""
@@ -232,6 +265,7 @@ def apply_due_defaults(conn, *, now, project_id=None):
                     "UPDATE tasks SET status='closed' WHERE task_id=?"
                     " AND task_revision=?",
                     (task_id, attempt["task_revision"]))
+                _settle_retained(conn, attempt["project_id"])
                 applied.append(qid)
     return applied
 
@@ -315,6 +349,7 @@ def _apply_action(conn, project_id, affected_tasks, action,
                                    "affected_tasks": json.dumps(
                                        list(affected_tasks)),
                                    "question_id": None}, now)
+    _settle_retained(conn, project_id)
 
 
 def _hold_task(conn, task_id, project_id, stop_execution, now):
@@ -364,22 +399,112 @@ def _held_binding(conn, q):
             if isinstance(revs, list)}
 
 
-def _still_held(conn, q, task_id, task_revision):
+def _waiting_revisions(conn, project_id, task_ids):
+    """The still-waiting revisions of the given tasks — the provable
+    scope of a hold that carries no recorded binding."""
+    held = {}
+    for task_id in task_ids:
+        revs = [r[0] for r in conn.execute(
+            "SELECT task_revision FROM tasks WHERE task_id=?"
+            " AND project_id=? AND status='waiting'"
+            " ORDER BY task_revision", (task_id, project_id))]
+        if revs:
+            held[task_id] = revs
+    return held
+
+
+def _retained_holds(conn, q):
+    """The task_id -> {task_revision} latch of an answered row kept
+    open by an undischarged fail-closed hold, recorded in its
+    decision.answered/decision.defaulted event when the resolution
+    could not prove what it held. None means the latch is missing —
+    the row then keeps holding every waiting revision of its affected
+    tasks, never less."""
+    qid = q["question_id"]
+    if not qid:
+        return None
+    row = conn.execute(
+        "SELECT payload FROM events WHERE kind IN"
+        " ('decision.answered','decision.defaulted')"
+        " AND json_extract(payload, '$.question_id')=?"
+        " ORDER BY event_id DESC LIMIT 1", (qid,)).fetchone()
+    if row is None:
+        return None
+    try:
+        retained = json.loads(row["payload"]).get("retained_holds")
+    except ValueError:
+        return None
+    if not isinstance(retained, dict):
+        return None
+    return {tid: set(revs) for tid, revs in retained.items()
+            if isinstance(revs, list)}
+
+
+def _settle_retained(conn, project_id):
+    """Discharge answered rows kept open by a retained hold once every
+    latched revision has left 'waiting' — released through an explicit
+    bound question or closed. Until then the row stays open: visible
+    in the owner questions and still holding fail-closed
+    (M6C-REVISIONS/F1)."""
+    rows = conn.execute(
+        "SELECT question_id, affected_tasks FROM decisions"
+        " WHERE project_id=? AND status='open'"
+        " AND answered_at IS NOT NULL", (project_id,)).fetchall()
+    for row in rows:
+        retained = _retained_holds(conn, row)
+        remaining = False
+        for task_id in json.loads(row["affected_tasks"]):
+            scope = (None if retained is None
+                     else retained.get(task_id, ()))
+            waiting = conn.execute(
+                "SELECT task_revision FROM tasks WHERE task_id=?"
+                " AND project_id=? AND status='waiting'",
+                (task_id, project_id)).fetchall()
+            if any(scope is None or r[0] in scope for r in waiting):
+                remaining = True
+                break
+        if not remaining:
+            conn.execute(
+                "UPDATE decisions SET status=CASE"
+                " WHEN answered_by='deadline-default' THEN 'defaulted'"
+                " ELSE 'answered' END"
+                " WHERE question_id=? AND status='open'"
+                " AND answered_at IS NOT NULL", (row["question_id"],))
+
+
+def _still_held(conn, q, bound, task_id, task_revision):
     """Another open question still holds this revision of the task. A
-    bound question holds exactly the revisions it recorded; a question
-    with no binding (legacy row, scheduler escalation) fails closed
-    and counts as holding every revision of the task — the hold is
-    never inferred from timestamps (M6C-F2)."""
+    live open question is applicable: a bound one holds exactly the
+    revisions it recorded; an unbound one fails closed and counts as
+    holding every revision — the hold is never inferred from
+    timestamps (M6C-F2).
+
+    An answered row still open for an undischarged retained hold is
+    resolved by an explicit bound release — otherwise a retained
+    legacy hold could never be lifted at all — but it keeps blocking
+    every release that itself carries no binding, like the synthetic
+    automatic resume (M6C-REVISIONS/F1)."""
     for oq in conn.execute(
-            "SELECT question_id, affected_tasks FROM decisions"
+            "SELECT question_id, affected_tasks, answered_at"
+            " FROM decisions"
             " WHERE project_id=? AND status='open'",
             (q["project_id"],)).fetchall():
         if oq["question_id"] == q["question_id"]:
             continue
         if task_id not in json.loads(oq["affected_tasks"]):
             continue
-        bound = _held_binding(conn, oq)
-        if bound is None or task_revision in bound.get(task_id, ()):
+        if oq["answered_at"] is not None:
+            # retained hold: an explicit bound release discharges it;
+            # anything boundless stays blocked on the latched set
+            if bound is not None:
+                continue
+            retained = _retained_holds(conn, oq)
+            if (retained is None
+                    or task_revision in retained.get(task_id, ())):
+                return True
+            continue
+        other = _held_binding(conn, oq)
+        if other is None or task_revision in other.get(task_id, ()):
             return True
     return False
 
@@ -401,8 +526,9 @@ def _resume(conn, q, now):
     fail-closed; a fresh bound question is the recovery path. The
     synthetic no-question resume of an automatic 'resume' default
     (question_id None) is the decision's own authority, not a released
-    hold: it frees the current revision unless an open question still
-    holds it."""
+    hold: it frees the current revision unless an open question —
+    including one retained after an unbound answer — still holds it
+    (M6C-REVISIONS/F1)."""
     bound = _held_binding(conn, q)
     for task_id in json.loads(q["affected_tasks"]):
         current = conn.execute(
@@ -418,7 +544,7 @@ def _resume(conn, q, now):
             # hold and releases nothing (fail closed); the synthetic
             # no-question default carries its own resume authority.
             held = q["question_id"] is None
-        if not held or _still_held(conn, q, task_id, current):
+        if not held or _still_held(conn, q, bound, task_id, current):
             continue
         conn.execute(
             "UPDATE tasks SET status='eligible' WHERE task_id=? AND project_id=?"

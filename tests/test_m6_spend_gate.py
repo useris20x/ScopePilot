@@ -525,3 +525,121 @@ def test_concurrent_passes_raise_one_question(env):
     assert len(_questions(env)) == 1
     assert len(_notifications(env)) == 1
     assert len(_outbox(env)) == 1
+
+
+def test_dispatch_without_policy_enforces_both_limits(env):
+    """M6C-SPEND/F1 (D-92): a policy=None dispatch — the public
+    no-policy entry — must not bypass the spend gates. It enforces the
+    packaged default policy (the same default `run start` and the
+    autopilot document) plus the owner-facing DB limit: a declared
+    paid model over the default zero limits is refused and escalates;
+    a model-less task still launches under the declared free
+    'backend-default' classification."""
+    make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
+                 capacity=3)
+    scheduler.ensure_worker_slots(env.conn, 3)
+    make_task(env, "t-free", selector=pool("workers"), project_id="p1")
+    make_task(env, "t-paid",
+              selector={**pool("workers"),
+                        "model": "swe-2-high-lightning",
+                        "est_usd": 6}, project_id="p1")
+
+    res = scheduler.dispatch_pass(
+        env.conn, "p1", {"fake": env.runner}, now=env.clock.now())
+    assert len(res["launched"]) == 1
+    assert res["waiting"] == [("t-paid", "spend-refused")]
+    assert task_row(env, "t-paid")["status"] == "eligible"
+    (q,) = _questions(env)
+    payload = json.loads(_notifications(env)[0]["payload"])
+    assert payload["question_id"] == q["question_id"]
+    assert payload["class"] == "spend_over_limit"
+    assert payload["limit_usd"] == 0
+    assert payload["projected_spend_usd"] == 6
+
+
+def test_invalid_estimate_refused_without_aborting_pass(env):
+    """M6C-SPEND/F3 (D-92): a malformed selector est_usd fails closed
+    as 'spend-refused' — it cannot escape the dispatch pass as an
+    exception, block an unrelated project's dispatch, or raise an
+    owner question (there is no approvable amount)."""
+    policy = _load(env, NO_ROUTE)
+    make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
+                 capacity=1)
+    make_account(env, "a2", pools=("w2",), grants=WGRANT("p2"),
+                 capacity=1)
+    make_task(env, "t-bad",
+              selector={**pool("workers"), "model": "paid-1",
+                        "est_usd": "six"}, project_id="p1")
+    make_task(env, "t-bool",
+              selector={**pool("workers"), "model": "paid-1",
+                        "est_usd": True}, project_id="p1")
+    make_task(env, "t-good", selector=pool("w2"), project_id="p2")
+
+    res = _dispatch(env, policy)
+    assert sorted(res["p1"]["waiting"]) == [
+        ("t-bad", "spend-refused"), ("t-bool", "spend-refused")]
+    assert task_row(env, "t-bad")["status"] == "eligible"
+    assert task_row(env, "t-bool")["status"] == "eligible"
+    assert len(res["p2"]["launched"]) == 1
+    assert _all_spend_decisions(env) == []
+    assert _notifications(env) == []
+
+
+def test_overlapping_questions_answer_design_first_releases(env):
+    """M6C-SPEND/F2 (D-92): a scheduler spend question is bound to the
+    revisions it actually holds — none, since the refusal leaves the
+    task eligible — so an overlapping bound owner question answered
+    first releases its own held revisions normally, and the later
+    spend answer strands nothing."""
+    policy = _load(env, BASE)
+    make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
+                 capacity=2)
+    make_task(env, "t-paid", selector=pool("workers"), project_id="p1")
+    _set_limit(env, "p1", 5)
+
+    res = _dispatch(env, policy)
+    assert res["p1"]["waiting"] == [("t-paid", "spend-refused")]
+    (q_spend,) = _questions(env)
+    # a second owner question parks the same task (joint custody)
+    q_design = decisions.ask(
+        env.conn, project_id="p1", decision_class="design_flaw",
+        owner="owner", affected_tasks=("t-paid",), now=env.clock.now())
+    assert task_row(env, "t-paid")["status"] == "waiting"
+
+    # answering the design question first must release the revision it
+    # held — the unbound spend question must not read as holding it
+    decisions.answer(env.conn, q_design, text="fixed",
+                     answered_by="owner", now=env.clock.now())
+    assert task_row(env, "t-paid")["status"] == "eligible"
+    decisions.answer(env.conn, q_spend["question_id"], text="ok",
+                     answered_by="owner", now=env.clock.now())
+    assert task_row(env, "t-paid")["status"] == "eligible"
+
+
+def test_overlapping_questions_answer_spend_first_no_release(env):
+    """M6C-SPEND/F2 (D-92): the mirrored order — answering the spend
+    question first releases nothing it never held (the task stays
+    parked under the still-open design question), and the design
+    answer then releases it. No order strands or prematurely frees a
+    revision."""
+    policy = _load(env, BASE)
+    make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
+                 capacity=2)
+    make_task(env, "t-paid", selector=pool("workers"), project_id="p1")
+    _set_limit(env, "p1", 5)
+
+    res = _dispatch(env, policy)
+    assert res["p1"]["waiting"] == [("t-paid", "spend-refused")]
+    (q_spend,) = _questions(env)
+    q_design = decisions.ask(
+        env.conn, project_id="p1", decision_class="design_flaw",
+        owner="owner", affected_tasks=("t-paid",), now=env.clock.now())
+    assert task_row(env, "t-paid")["status"] == "waiting"
+
+    decisions.answer(env.conn, q_spend["question_id"], text="ok",
+                     answered_by="owner", now=env.clock.now())
+    # the design hold survives — the spend answer cannot free it early
+    assert task_row(env, "t-paid")["status"] == "waiting"
+    decisions.answer(env.conn, q_design, text="fixed",
+                     answered_by="owner", now=env.clock.now())
+    assert task_row(env, "t-paid")["status"] == "eligible"

@@ -824,3 +824,197 @@ def test_concurrent_answers_converge_on_held_revisions(db, tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(answer_other, [q1, q2]))
     assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+# ------------------------------------- M6C-REVISIONS/F1: retained holds
+#
+# A decision row with no recorded held-revision binding — a legacy or
+# migrated row, or one written before bindings existed — can never prove
+# what it held. Answering it releases nothing, but the answer alone must
+# not erase the hold: the row keeps its fail-closed grip, stays listed
+# in the owner questions, and a later automatic resume stays blocked
+# until a question with an explicit binding releases the revision.
+
+def test_answered_unbound_hold_stays_visible_and_blocks_auto_resume(db):
+    """M6C-REVISIONS/F1: answering an unbound legacy question records
+    the answer yet retains the fail-closed hold — the task stays
+    waiting, the question stays visible to the owner, and a later
+    automatic 'resume' cannot release the revision. A bound question's
+    answer is the recovery path: it releases the revision and resolves
+    the retained hold."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=2)
+    # the answer is recorded but the unprovable hold is retained and
+    # stays visible in the owner-question list
+    assert 'Q-legacy' in {r['question_id'] for r in
+                          decisions.pending(db, 'p')}
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # an automatic resume carries no binding: the retained hold blocks
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # a bound owner question is the recovery path: answering it
+    # releases the bound revision and discharges the retained hold
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='go', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'answered'
+    assert 'Q-legacy' not in {r['question_id'] for r in
+                              decisions.pending(db, 'p')}
+
+
+def test_retained_hold_never_binds_by_equal_timestamp(db):
+    """Identical created_at values carry no binding information: both
+    revisions stay held after the legacy answer, and an automatic
+    resume cannot release the current one."""
+    _task_rev(db, 't', 1, 'waiting', created='1')
+    _task_rev(db, 't', 2, 'waiting', created='1')
+    _insert_open_decision(db, 'Q-legacy', created='1')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+
+
+def test_retained_hold_overlapping_questions(db):
+    """Overlapping holds: a live unbound question blocks a bound
+    release while it is unanswered; once answered its retained hold
+    still stops an automatic resume but discharges on the next
+    explicit bound release, which also resolves the legacy row."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='0')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _insert_open_decision(db, 'Q-legacy', created='2')
+    decisions.answer(db, q1, text='x', answered_by='owner', now=3)
+    # the live unbound question still holds every revision
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, 'Q-legacy', text='x', answered_by='owner',
+                     now=4)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q2, text='go', answered_by='owner', now=5)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'answered'
+    # the release never restores the fenced attempt's submission
+    # authority or lifts its quarantine
+    assert db.execute("SELECT state FROM attempts WHERE attempt_id='a1'"
+                      ).fetchone()[0] == 'quarantined'
+    _assert_all_fences_stale(db, 't')
+
+
+def test_retained_hold_survives_restart(tmp_path):
+    """The retained hold is durable: a coordinator restart between the
+    legacy answer and a later automatic resume cannot drop it."""
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,"
+                 "created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'waiting', created='0')
+    _insert_open_decision(conn, 'Q-legacy')
+    decisions.answer(conn, 'Q-legacy', text='ok', answered_by='owner',
+                     now=2)
+    conn.close()
+
+    conn2 = connect(str(tmp_path))
+    try:
+        assert 'Q-legacy' in {r['question_id'] for r in
+                              decisions.pending(conn2, 'p')}
+        decisions.ask(conn2, project_id='p', decision_class='technical',
+                      owner='o', default_action='resume',
+                      affected_tasks=['t'], now=3)
+        assert _rev_status(conn2, 't') == {1: 'waiting'}
+    finally:
+        conn2.close()
+
+
+def test_retained_hold_stays_in_project(db):
+    """A retained hold never crosses the project boundary: the foreign
+    project's revision of the same task keeps running, and its own
+    waiting revision still auto-resumes — the retained row in 'p'
+    neither blocks nor leaks."""
+    db.execute("INSERT INTO projects (project_id,owner,goal_revision,"
+               "created_at) VALUES ('other','o','1','0')")
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _task_rev(db, 't', 2, 'in_progress', project='other', fence=7,
+              created='0')
+    _task_rev(db, 'u', 1, 'waiting', project='other', created='0')
+    _attempt_rev(db, 'f1', 't', 2, 'running', project='other', fence=7)
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=2)
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    decisions.ask(db, project_id='other', decision_class='technical',
+                  owner='o', default_action='resume',
+                  affected_tasks=['u'], now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert _rev_status(db, 't', 'other') == {2: 'in_progress'}
+    assert _rev_status(db, 'u', 'other') == {1: 'eligible'}
+    assert db.execute("SELECT state FROM attempts WHERE attempt_id='f1'"
+                      ).fetchone()[0] == 'running'
+
+
+def test_deadline_defaulted_unbound_row_retains_hold(db):
+    """An authorized 'resume' default firing on an unbound legacy row
+    is an answer in default's clothing: it releases nothing, the row
+    keeps its fail-closed hold visible instead of vanishing into
+    'defaulted', and the defaults pass never reprocesses it."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-dd', cls='technical', created='1',
+                          deadline=2, default_action='resume',
+                          default_authorized=1)
+    assert decisions.apply_due_defaults(db, now=10) == ['Q-dd']
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert 'Q-dd' in {r['question_id'] for r in
+                      decisions.pending(db, 'p')}
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert decisions.apply_due_defaults(db, now=11) == []
+    # a bound release discharges the retained default with its
+    # 'defaulted' provenance intact
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='go', answered_by='owner', now=12)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-dd'"
+    ).fetchone()[0] == 'defaulted'
+
+
+def test_concurrent_answer_and_auto_resume_keep_retained_hold(
+        db, tmp_path):
+    """A racing automatic resume may commit before or after the legacy
+    answer; either way the retained hold wins and the revision is never
+    released without an explicit binding."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+
+    def auto_resume(_):
+        conn = connect(str(tmp_path))
+        try:
+            decisions.ask(conn, project_id='p',
+                          decision_class='technical', owner='o',
+                          default_action='resume',
+                          affected_tasks=['t'], now=2)
+        finally:
+            conn.close()
+
+    def legacy_answer(_):
+        conn = connect(str(tmp_path))
+        try:
+            decisions.answer(conn, 'Q-legacy', text='ok',
+                             answered_by='owner', now=2)
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda f: f(0), [auto_resume, legacy_answer]))
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert 'Q-legacy' in {r['question_id'] for r in
+                          decisions.pending(db, 'p')}
