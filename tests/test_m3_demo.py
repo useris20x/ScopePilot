@@ -349,10 +349,12 @@ def test_ac4_kill9_with_orphaned_reserved_attempt_and_pending_promotion(
     _approved_task(env, "t1", base_sha=base)
 
     # crash window: reserve committed, runner.start succeeded, the
-    # running/dispatch-intent update did not
+    # running/dispatch-intent update did not. The daemon subprocess ticks
+    # at real time, so seed the reservation at real time — a FakeClock
+    # deadline is already past the D-46 overdue check's 2x cap.
     task = task_row(env, "t1")
     with tx(env.conn):
-        att, _ = scheduler.reserve(env.conn, task, now=env.clock.now())
+        att, _ = scheduler.reserve(env.conn, task, now=time.time())
     att_id = att["attempt_id"]
     runner.start({"attempt_id": att_id,
                   "packet_digest": att["packet_digest"]})

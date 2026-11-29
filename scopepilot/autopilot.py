@@ -5,6 +5,11 @@ reconciliation (attempts + promotions), output collection with failure
 classification/failover, submission, objective verification, critic
 queueing, verdict consumption, staging integration, dispatch pass.
 run_forever() wraps it in a pid-locked, SIGTERM-aware loop.
+
+M5 (AC-4/AC-5): tick_all() runs the same pass over every active project
+in one tick, closing with a single weighted-fair-share dispatch round
+across all projects (scheduler.dispatch_pass_all), so shared account
+and worker slots follow policy.toml per-project priority and caps.
 """
 
 import argparse
@@ -17,7 +22,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 
-from . import accounts, contracts, decisions, gates, outputs
+from . import accounts, contracts, decisions, gates, gitops, outputs
 from . import policy as policy_mod
 from . import promotion, scheduler
 from .clock import Clock
@@ -92,6 +97,26 @@ def _tier(risk, policy):
 def _data_dir(conn):
     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
     return os.path.dirname(db_path) if db_path else "."
+
+
+def _canonical_repo(data_dir, project_id, *, legacy=True):
+    """The project's canonical repo: per-project repos/<pid>.git. With
+    legacy=True (single-project tick) the legacy single-project
+    fallback data_dir/../canon.git is also tried so an existing
+    deployment keeps promotion reconciliation, submission verification
+    and staging integration (AC-4/F5). The all-project pass passes
+    legacy=False — under AC-5's shared dispatch round every project
+    must declare its own canonical repo; resolving a sibling's pending
+    promotions or submissions against the shared legacy checkout would
+    act on the wrong repository (D-43/F9)."""
+    cand = os.path.join(data_dir, "repos", f"{project_id}.git")
+    if os.path.isdir(cand):
+        return cand
+    if legacy:
+        cand = os.path.join(data_dir, "..", "canon.git")
+        if os.path.isdir(cand):
+            return cand
+    return None
 
 
 def _failover_selector(task, policy):
@@ -340,6 +365,66 @@ def _queue_critics(conn, project_id, policy, now):
     return queued
 
 
+def _project_ids(conn):
+    return [r[0] for r in conn.execute(
+        "SELECT project_id FROM projects ORDER BY project_id")]
+
+
+def _ensure_worker_slots(conn):
+    if conn.execute("SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
+        scheduler.ensure_worker_slots(conn)
+
+
+def _resolve_promotion(conn, intent_id, status, project_id, now):
+    """Atomically transition one promotion intent pending -> status
+    (D-43/F10): a CAS on the expected old state, so a stale resolution
+    computed from a pre-resolution snapshot can never overwrite a newer
+    terminal result a concurrent pass already wrote. Runs inside the
+    caller's transaction; returns False when the intent was already
+    resolved."""
+    cur = conn.execute(
+        "UPDATE promotions SET status=?, resolved_at=?"
+        " WHERE intent_id=? AND status='pending'",
+        (status, str(now), intent_id))
+    if cur.rowcount == 0:
+        return False
+    if status == "applied":
+        conn.execute(
+            "UPDATE tasks SET status='delivered' WHERE project_id=?"
+            " AND status='staged'", (project_id,))
+    record_event(conn, "promotion.reconciled", "coordinator",
+                 project_id=project_id,
+                 payload=json.dumps({"intent_id": intent_id,
+                                     "result": status}), now=now)
+    return True
+
+
+def _reconcile_promotions(conn, canon, project_id, now):
+    """promotion.reconcile_promotions scoped to one project's pending
+    intents: the shared implementation scans every pending promotion, so
+    running it against a single project's canon would falsely resolve
+    another project's pending promotion as 'held'. The per-intent
+    resolution is identical."""
+    report = {"applied": [], "unapplied": [], "held": []}
+    for p in conn.execute(
+            "SELECT * FROM promotions WHERE status='pending'"
+            " AND project_id=?", (project_id,)).fetchall():
+        marker = gitops.rev_parse_or_none(canon, p["marker_ref"])
+        head = promotion._head(canon, p["target_ref"])
+        if marker and head == p["new_sha"]:
+            status = "applied"
+        elif head == p["expected_old"] and not marker:
+            status = "unapplied"
+        else:
+            status = "held"
+        with tx(conn):
+            transitioned = _resolve_promotion(
+                conn, p["intent_id"], status, p["project_id"], now)
+        if transitioned:
+            report[status].append(p["intent_id"])
+    return report
+
+
 def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
          workdirs_dir=None):
     """One coordinator pass over the project. Idempotent: with no new
@@ -348,27 +433,48 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
         policy = policy_mod.load_policy()
     data_dir = _data_dir(conn)
     if canonical_repo is None:
-        for cand in (os.path.join(data_dir, "repos", f"{project_id}.git"),
-                     os.path.join(data_dir, "..", "canon.git")):
-            if os.path.isdir(cand):
-                canonical_repo = cand
-                break
+        canonical_repo = _canonical_repo(data_dir, project_id)
     canon_ok = bool(canonical_repo) and os.path.isdir(canonical_repo)
     if workdirs_dir is None:
         workdirs_dir = os.path.join(data_dir, "workdirs")
-    if conn.execute("SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
-        scheduler.ensure_worker_slots(conn)
+    _ensure_worker_slots(conn)
 
     report = TickReport()
 
-    # 1. deadline defaults
-    report.defaults_applied = decisions.apply_due_defaults(conn, now=now)
-
-    # 2. reconcile-on-restart: orphaned attempts, then pending promotions
-    report.reconciled = scheduler.reconcile(conn, runners, now=now)
+    # 1. reconcile-on-restart FIRST: resolve launch ambiguity on runner
+    # evidence before deadline enforcement runs — an overdue default
+    # must never fire on an attempt whose launch evidence has not been
+    # read (the reattach path re-issues the authorized deadline).
+    report.reconciled = scheduler.reconcile(conn, runners, now=now,
+                                            project_id=project_id)
     report.promotions_reconciled = (
-        promotion.reconcile_promotions(conn, canon=canonical_repo, now=now)
+        _reconcile_promotions(conn, canonical_repo, project_id, now)
         if canon_ok else dict(_EMPTY_PROMO))
+
+    # 2. deadline defaults — scoped to this project (D-46/F9): a
+    # single-project tick must never decide another project's overdue
+    # attempts. An overdue reattach is caught here: reconcile keeps the
+    # authorized deadline bound and this check — with its bounded 2x
+    # extension cap — runs before the resumed attempt is used (F8).
+    report.defaults_applied = decisions.apply_due_defaults(
+        conn, now=now, project_id=project_id)
+
+    _project_steps(conn, project_id, runners, report, now=now,
+                   policy=policy, canonical_repo=canonical_repo,
+                   canon_ok=canon_ok, workdirs_dir=workdirs_dir)
+
+    # 9. dispatch pass
+    report.dispatched = scheduler.dispatch_pass(conn, project_id, runners,
+                                                now=now, policy=policy)
+    return report
+
+
+def _project_steps(conn, project_id, runners, report, *, now, policy,
+                   canonical_repo, canon_ok, workdirs_dir):
+    """Steps 3-8 of one tick for a single project, mutating report:
+    output collection with failure classification/failover, submission,
+    objective verification, critic queueing, verdict consumption and
+    staging integration."""
 
     # 3. collect finished attempt output
     pending_workers, pending_critics = [], []
@@ -592,10 +698,76 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
                 "task_revision": task["task_revision"],
                 "staging_sha": merged})
 
-    # 9. dispatch pass
-    report.dispatched = scheduler.dispatch_pass(conn, project_id, runners,
-                                                now=now)
-    return report
+
+def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
+    """AC-4: one coordinator pass over every active project. Returns
+    {project_id: TickReport}.
+
+    Deadline defaults run once (global) and are attributed to the owning
+    project; reconcile, promotion reconciliation and steps 3-8 run per
+    project; the tick closes with a single weighted-fair-share dispatch
+    round across all projects (AC-5), so no project can consume the
+    shared slots ahead of the fair-share order.
+    """
+    if policy is None:
+        policy = policy_mod.load_policy()
+    data_dir = _data_dir(conn)
+    if workdirs_dir is None:
+        workdirs_dir = os.path.join(data_dir, "workdirs")
+    _ensure_worker_slots(conn)
+    project_ids = _project_ids(conn)
+    reports = {pid: TickReport() for pid in project_ids}
+
+    canons = {}
+    for pid in project_ids:
+        report = reports[pid]
+        # 1. reconcile-on-restart FIRST, scoped to this project: resolve
+        # launch ambiguity on runner evidence before the deadline
+        # defaults below — an overdue default must never fire on an
+        # attempt whose launch evidence has not been read.
+        report.reconciled = scheduler.reconcile(
+            conn, runners, now=now, project_id=pid)
+        # D-43/F9: every project needs its own canonical repo — no
+        # fallback to the shared legacy checkout under the shared
+        # dispatch round. A project without one is skipped (its
+        # canon-dependent steps stay dormant) with an event.
+        canonical_repo = _canonical_repo(data_dir, pid, legacy=False)
+        canon_ok = canonical_repo is not None
+        canons[pid] = (canonical_repo, canon_ok)
+        if not canon_ok:
+            record_event(
+                conn, "canonical.missing", "coordinator",
+                project_id=pid,
+                payload=json.dumps({"expected": os.path.join(
+                    data_dir, "repos", f"{pid}.git")}), now=now)
+        report.promotions_reconciled = (
+            _reconcile_promotions(conn, canonical_repo, pid, now)
+            if canon_ok else dict(_EMPTY_PROMO))
+
+    # 2. deadline defaults (global): attribute each applied decision to
+    # its owning project's report
+    for qid in decisions.apply_due_defaults(conn, now=now):
+        row = conn.execute(
+            "SELECT project_id FROM decisions WHERE question_id=?",
+            (qid,)).fetchone()
+        if row is not None and row["project_id"] in reports:
+            reports[row["project_id"]].defaults_applied.append(qid)
+
+    for pid in project_ids:
+        report = reports[pid]
+        canonical_repo, canon_ok = canons[pid]
+        # 3-8. collect, submit, verify, critics, verdicts, integration
+        _project_steps(conn, pid, runners, report, now=now,
+                       policy=policy, canonical_repo=canonical_repo,
+                       canon_ok=canon_ok, workdirs_dir=workdirs_dir)
+
+    # 9. one shared weighted-fair-share dispatch round (AC-5)
+    for pid, res in scheduler.dispatch_pass_all(
+            conn, runners, now=now, policy=policy).items():
+        if pid not in reports:
+            reports[pid] = TickReport()
+        reports[pid].dispatched = res
+    return reports
 
 
 def _emit_alerts(conn, project_id, now):
@@ -604,11 +776,13 @@ def _emit_alerts(conn, project_id, now):
         fn(conn, project_id, now=now)
 
 
-def run_forever(data_dir, project_id, *, interval_s=2.0, once=False,
+def run_forever(data_dir, project_id=None, *, interval_s=2.0, once=False,
                 policy=None, runners=None, clock=None, max_ticks=None,
                 conn=None):
     """Daemon loop: tick every interval_s until SIGTERM/SIGINT or
-    max_ticks. An exclusive pid lock in data_dir refuses a second daemon;
+    max_ticks. project_id=None covers every active project each tick
+    (AC-4 tick_all; each reports entry is then a {project_id: TickReport}
+    dict). An exclusive pid lock in data_dir refuses a second daemon;
     a signal during a tick lets it finish before exiting."""
     own_conn = False
     if conn is None and hasattr(data_dir, "execute"):
@@ -651,9 +825,15 @@ def run_forever(data_dir, project_id, *, interval_s=2.0, once=False,
     reports = []
     try:
         while True:
-            reports.append(tick(conn, project_id, runners,
-                                now=clock.now(), policy=policy))
-            _emit_alerts(conn, project_id, clock.now())
+            if project_id is None:
+                reports.append(tick_all(conn, runners, now=clock.now(),
+                                        policy=policy))
+                for pid in _project_ids(conn):
+                    _emit_alerts(conn, pid, clock.now())
+            else:
+                reports.append(tick(conn, project_id, runners,
+                                    now=clock.now(), policy=policy))
+                _emit_alerts(conn, project_id, clock.now())
             if (once or stop["flag"]
                     or (max_ticks and len(reports) >= max_ticks)):
                 break
@@ -676,7 +856,8 @@ def run_forever(data_dir, project_id, *, interval_s=2.0, once=False,
 def main(argv=None):
     p = argparse.ArgumentParser(prog="scopepilot.autopilot")
     p.add_argument("--data-dir", default=".scopepilot")
-    p.add_argument("--project", required=True)
+    p.add_argument("--project",
+                   help="project to tick; omitted covers all projects")
     p.add_argument("--once", action="store_true")
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--policy")

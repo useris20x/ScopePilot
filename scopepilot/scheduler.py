@@ -6,8 +6,9 @@ import subprocess
 import uuid
 
 from . import accounts, gitops
+from . import policy as policy_mod
 from .db import record_event, tx
-from .errors import Conflict, FenceError, NotFound
+from .errors import Conflict, FenceError, NotFound, ScopePilotError
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -103,7 +104,7 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
     project = conn.execute(
         "SELECT outcome, journey, sot_path FROM projects"
         " WHERE project_id=?", (task["project_id"],)).fetchone()
-    return {
+    packet = {
         "attempt_id": attempt_id,
         "project_id": task["project_id"],
         "task_id": task["task_id"],
@@ -124,6 +125,12 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
         "deadline_at": deadline_at,
         "fence": fence, "account_id": account_id,
     }
+    # the selector's declared model is digest-bound too — the model the
+    # spend gate authorized is the model the runner receives
+    model = json.loads(task["account_selector"]).get("model")
+    if model is not None:
+        packet["model"] = model
+    return packet
 
 
 def _task_spec(conn, task, project):
@@ -214,10 +221,14 @@ def _fence_current(conn, att):
 
 
 def reserve(conn, task, *, min_assurance="none", now=None,
-            runner_name=None):
+            runner_name=None, policy=None):
     """Atomically: select account, claim account + worker slots, allocate
     fence, insert attempt and dispatch intent. Runs inside the caller's
-    transaction; a slot-claim failure must abort the whole reserve."""
+    transaction; a slot-claim failure must abort the whole reserve.
+    When policy is given, the model authorized for this dispatch is
+    resolved once here and pinned into the durable selector (D-43/F7):
+    the packet digest binds it and launch reads the stored value — the
+    model is never re-resolved downstream."""
     _restore_pending_quarantines(conn)
     selector = json.loads(task["account_selector"])
     account_id, reason = accounts.select_account(
@@ -225,6 +236,40 @@ def reserve(conn, task, *, min_assurance="none", now=None,
         backend=task["backend"], min_assurance=min_assurance, now=now or 0)
     if account_id is None:
         return None, reason
+    # The eligible-task claim is conditional and runs inside the same
+    # transaction as the slot claims (F4/M5): a concurrent dispatch pass
+    # that snapshotted this task while it was still eligible loses the
+    # race here instead of inserting a duplicate attempt and silently
+    # superseding the winner's fence.
+    cur = conn.execute(
+        "UPDATE tasks SET status='reserved'"
+        " WHERE task_id=? AND task_revision=? AND status='eligible'",
+        (task["task_id"], task["task_revision"]))
+    if cur.rowcount == 0:
+        raise Conflict("task-not-eligible")
+    # D-43/F7: resolve the authorized model once — selector's explicit
+    # model, else the role's routed policy model — and pin it into the
+    # durable selector. The dispatch packet built below binds it into
+    # the digest, and _launch_packet/_digest_intact re-derive it from
+    # this stored value: the model the spend gate authorized is exactly
+    # what the runner receives, and nothing re-resolves it later.
+    if selector.get("model") is None:
+        routed_model = None
+        if policy is not None:
+            try:
+                routed_model = policy_mod.route(
+                    policy, task["role"]).get("model")
+            except ScopePilotError:
+                routed_model = None
+        if routed_model is not None:
+            selector = {**selector, "model": routed_model}
+            conn.execute(
+                "UPDATE tasks SET account_selector=? WHERE task_id=?"
+                " AND task_revision=?",
+                (json.dumps(selector), task["task_id"],
+                 task["task_revision"]))
+            task = {k: task[k] for k in task.keys()}
+            task["account_selector"] = json.dumps(selector)
     attempt_id = new_attempt_id()
     ts = str(now)
     conn.execute(
@@ -274,13 +319,14 @@ def reserve(conn, task, *, min_assurance="none", now=None,
         " created_at) VALUES (?, ?, ?, ?)",
         (f"di-{attempt_id}", attempt_id, digest, ts))
     conn.execute(
-        "UPDATE tasks SET status='reserved', active_fence=?"
+        "UPDATE tasks SET active_fence=?"
         " WHERE task_id=? AND task_revision=?",
         (fence, task["task_id"], task["task_revision"]))
     record_event(conn, "attempt.reserved", "coordinator",
                  project_id=task["project_id"], attempt_id=attempt_id,
                  payload=json.dumps({"account_id": account_id, "fence": fence,
-                                     "deadline_at": deadline_at}),
+                                     "deadline_at": deadline_at,
+                                     "model": selector.get("model")}),
                  now=now)
     return conn.execute(
         "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
@@ -624,8 +670,8 @@ def _data_dir(conn):
 
 def project_usage_seconds(conn, project_id, now):
     recorded = conn.execute(
-        "SELECT COALESCE(SUM(units),0) FROM usage_records WHERE project_id=?",
-        (project_id,)).fetchone()[0]
+        "SELECT COALESCE(SUM(units),0) FROM usage_records WHERE project_id=?"
+        " AND kind='wallclock_seconds'", (project_id,)).fetchone()[0]
     accrued = 0.0
     for a in conn.execute(
             "SELECT created_at FROM attempts WHERE project_id=? AND state IN"
@@ -638,40 +684,344 @@ def project_usage_seconds(conn, project_id, now):
     return recorded + accrued
 
 
-def dispatch_pass(conn, project_id, runners: dict, *, now=None):
-    launched, waiting = [], []
-    policy = json.loads(conn.execute(
-        "SELECT policy FROM projects WHERE project_id=?",
-        (project_id,)).fetchone()["policy"])
-    cap = policy.get("project_seconds_limit")
-    tasks = conn.execute(
-        "SELECT * FROM tasks WHERE project_id=? AND status='eligible'"
-        " ORDER BY task_id", (project_id,)).fetchall()
-    for task in tasks:
-        if cap and project_usage_seconds(conn, project_id, now or 0) >= cap:
-            waiting.append((task["task_id"], "project-budget"))
-            continue
-        runner = runners.get(task["backend"])
-        if runner is None:
-            waiting.append((task["task_id"], "no-runner"))
-            continue
-        unstaged = [d for d in json.loads(task["dependencies"])
-                    if not _dep_staged(conn, task["project_id"], d)]
-        if unstaged:
-            waiting.append((task["task_id"], f"dependency-unstaged:{unstaged}"))
-            continue
+def dispatch_pass(conn, project_id, runners: dict, *, now=None,
+                  policy=None):
+    """Dispatch eligible tasks of one project. With a single project the
+    weighted fair share degenerates to plain task order, preserving the
+    pre-M5 behavior. Returns {"launched": [...], "waiting": [...]}."""
+    return dispatch_pass_all(
+        conn, runners, now=now, policy=policy,
+        project_ids=[project_id]).get(
+            project_id, {"launched": [], "waiting": []})
+
+
+# Per-project cap buckets (policy.toml [projects.<id>].caps): task roles
+# map onto them — worker -> workers, critic -> critics, every other role
+# (pm/architect/lead) -> leads.
+_CAP_BUCKETS = {"worker": "workers", "critic": "critics"}
+_BUCKET_ROLES = {"workers": ("worker",), "critics": ("critic",),
+                 "leads": ("pm", "architect", "lead")}
+
+
+def _cap_bucket(role):
+    return _CAP_BUCKETS.get(role, "leads")
+
+
+def _live_bucket_count(conn, project_id, bucket):
+    """Live attempts of a project in one cap bucket: queued/reserved/
+    running/ambiguous attempts all count toward the cap."""
+    roles = _BUCKET_ROLES[bucket]
+    marks = ", ".join("?" for _ in roles)
+    return conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE project_id=? AND role IN"
+        f" ({marks}) AND state IN ('queued','reserved','running',"
+        " 'waiting_decision','cancelling','quarantined')",
+        (project_id, *roles)).fetchone()[0]
+
+
+def _ensure_fair_table(conn):
+    """Durable weighted-fair-share service ledger (D-43/F3+F8): the
+    (project_id, pool, seconds) rows count ONLY grants made while the
+    pool was contended by >=2 candidate projects, so a project's
+    uncontended history on other pools never inflates its key.
+    Schema-owned files are off-limits for this milestone, so the table
+    is created lazily inside the dispatch transaction — idempotent and
+    transactional like every other multi-row write."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS fair_share_service ("
+        " project_id TEXT NOT NULL, pool TEXT NOT NULL,"
+        " seconds REAL NOT NULL DEFAULT 0,"
+        " PRIMARY KEY (project_id, pool))")
+
+
+def _task_pools(task):
+    """The shared resource pools a task's reservation draws from: the
+    global worker-slot pool for worker roles and the account pool its
+    selector binds to (an exact selector contends for that account's
+    slots; a pool selector contends for the named pool)."""
+    pools = set()
+    if task["role"] == "worker":
+        pools.add("worker")
+    selector = json.loads(task["account_selector"])
+    if selector.get("mode") == "pool":
+        pools.add(f"acct-pool:{selector.get('name')}")
+    else:
+        pools.add(f"acct:{selector.get('id') or selector.get('account')}")
+    return pools
+
+
+def _contended_pools(queues):
+    """Pools demanded by candidates of >=2 distinct projects this
+    round — only these accrue fair-share service (D-43/F8): grants on
+    an uncontended pool (including a project's private account) leave
+    no service history, so incumbents are never penalized for work
+    that never contended."""
+    demand = {}
+    for pid, queue in queues.items():
+        for task in queue:
+            for pool in _task_pools(task):
+                demand.setdefault(pool, set()).add(pid)
+    return {pool for pool, pids in demand.items() if len(pids) >= 2}
+
+
+def _fair_service(conn, project_id, pool):
+    row = conn.execute(
+        "SELECT seconds FROM fair_share_service WHERE project_id=?"
+        " AND pool=?", (project_id, pool)).fetchone()
+    return row["seconds"] if row is not None else 0.0
+
+
+def _charge_fair_service(conn, project_id, pools):
+    """Charge one service quantum on each contended pool the grant
+    drew from (D-43/F3): runs inside the same transaction as the
+    reservation, so the ordering a concurrent pass re-reads after
+    serializing on the write lock already reflects this grant."""
+    for pool in pools:
+        conn.execute(
+            "INSERT INTO fair_share_service (project_id, pool, seconds)"
+            " VALUES (?,?,1.0) ON CONFLICT (project_id, pool)"
+            " DO UPDATE SET seconds = seconds + 1.0", (project_id, pool))
+
+
+def _fair_key(conn, policy, project_id, task, contended):
+    """Weighted-fair-share ordering key: the highest service already
+    consumed on any of this task's contended pools, divided by the
+    project's priority weight, then weight and project id for a
+    deterministic tiebreak (higher priority wins an untouched pool).
+    The smallest key wins the next reservation, so grants converge to
+    the weighted share and no project starves while slots remain."""
+    weight = policy_mod.project_priority(policy, project_id) \
+        if policy is not None else 1.0
+    service = max((_fair_service(conn, project_id, pool)
+                   for pool in _task_pools(task) & contended),
+                  default=0.0)
+    return (service / weight, -weight, project_id)
+
+
+def _dispatch_cost(policy, task):
+    """Resolve the (model, projected_usd) a dispatch is authorized
+    with: the task selector's explicit values first, else the role's
+    routed policy model/estimate (policy.toml §5). One resolution path
+    feeds the spend gate, the reservation pin and the packet, so the
+    dispatched model is never re-resolved downstream (D-43/F7)."""
+    selector = json.loads(task["account_selector"])
+    model = selector.get("model")
+    projected = selector.get("est_usd")
+    if (model is None or projected is None) and policy is not None:
+        try:
+            routed = policy_mod.route(policy, task["role"])
+        except ScopePilotError:
+            routed = {}
+        if model is None:
+            model = routed.get("model")
+        if projected is None:
+            projected = routed.get("est_usd")
+    return model, (projected or 0.0)
+
+
+def _check_dispatch_spend(conn, policy, task):
+    """AC-5 spend gate, run inside the reservation transaction before
+    any slot is claimed or a launch reaches the provider. Returns the
+    (model, projected_usd) the dispatch was authorized with.
+
+    The gate counts recorded 'usd' usage — including the projected
+    charge _reserve_gated writes at each successful reservation — so
+    serialized dispatches accumulate pending spend instead of each
+    evaluating against an empty ledger (D-43/F1). A task that resolves
+    no model runs the account's own default, which readiness confines
+    to zero-USD subscription models, so there is no spend to bound;
+    unlisted models and totals over the project's spend_limit_usd
+    fail closed."""
+    if policy is None:
+        return (None, 0.0)
+    model, projected = _dispatch_cost(policy, task)
+    if model is None:
+        return (None, 0.0)
+    spent = conn.execute(
+        "SELECT COALESCE(SUM(units),0) FROM usage_records"
+        " WHERE project_id=? AND kind='usd'",
+        (task["project_id"],)).fetchone()[0]
+    policy_mod.check_spend(
+        policy, model, projected_usd=projected,
+        spent_usd=spent, project_id=task["project_id"])
+    return (model, projected)
+
+
+def _charge_reserved_spend(conn, task, attempt, model, projected, now):
+    """Record the authorized projected spend at reservation (D-43/F1):
+    a durable 'usd' usage row makes the pending charge visible to the
+    next serialized spend gate, so N launches cannot each pass the
+    limit unchecked. Conservative fail-closed accounting — an
+    abandoned launch keeps its charge; actual-cost reconciliation is
+    out of scope. attempt_id stays NULL so record_attempt_usage's
+    wallclock record (unique on attempt_id) is unaffected."""
+    if not model or projected <= 0:
+        return
+    conn.execute(
+        "INSERT INTO usage_records (record_id, account_id, attempt_id,"
+        " project_id, kind, units, recorded_at)"
+        " VALUES (?,?,NULL,?,?,?,?)",
+        (f"usd-{attempt['attempt_id']}", attempt["account_id"],
+         task["project_id"], "usd", projected, float(now or 0)))
+
+
+def _reserve_gated(conn, policy, task, bucket, now, runner_name):
+    """One atomic dispatch claim (AC-5): the per-project role-cap
+    check, the spend gate and reserve() itself — the conditional
+    eligible-task claim plus the account/worker slot claims — all run
+    inside the caller's BEGIN IMMEDIATE transaction. Two concurrent
+    dispatch passes therefore serialize on the write lock: neither a
+    cap check nor a task claim can pass twice."""
+    limit = (policy_mod.project_cap(policy, task["project_id"], bucket)
+             if policy is not None else None)
+    if (limit is not None
+            and _live_bucket_count(conn, task["project_id"], bucket)
+            >= limit):
+        return None, f"cap-{bucket}"
+    model, projected = _check_dispatch_spend(conn, policy, task)
+    attempt, reason = reserve(conn, task, now=now,
+                              runner_name=runner_name, policy=policy)
+    if attempt is not None:
+        _charge_reserved_spend(conn, task, attempt, model, projected, now)
+    return attempt, reason
+
+
+def _static_gate(conn, pid, task, runners, now):
+    """The per-task static dispatch gates (same as the pre-M5
+    single-project pass): project seconds budget, a runner for the
+    task's backend, and staged dependencies. Returns the wait reason
+    or None when the task is a dispatch candidate."""
+    prow = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?", (pid,)).fetchone()
+    budget_cap = (json.loads(prow["policy"])
+                  if prow and prow["policy"] else {}).get(
+                      "project_seconds_limit")
+    if (budget_cap
+            and project_usage_seconds(conn, pid, now or 0) >= budget_cap):
+        return "project-budget"
+    if runners.get(task["backend"]) is None:
+        return "no-runner"
+    unstaged = [d for d in json.loads(task["dependencies"])
+                if not _dep_staged(conn, pid, d)]
+    if unstaged:
+        return f"dependency-unstaged:{unstaged}"
+    return None
+
+
+def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
+                      project_ids=None):
+    """One weighted-fair-share dispatch round across active projects
+    (M5 AC-4/AC-5).
+
+    Each grant iteration runs inside one BEGIN IMMEDIATE transaction
+    (D-43/F3): the live candidate queues, the contended-pool demand,
+    the weighted-fair key ordering, the cap/spend gates and reserve()
+    all observe one write-locked snapshot, and the service charge of
+    each grant commits with it — a concurrent pass serializes on the
+    lock and re-reads the fresh ordering rather than reserving on a
+    stale service snapshot. Static gate waits are re-evaluated per
+    iteration but reported once per task. Returns {project_id:
+    {"launched": [...], "waiting": [...]}} and records a per-project
+    dispatch event for every project that produced launches or waits.
+    """
+    if project_ids is None:
+        project_ids = [r[0] for r in conn.execute(
+            "SELECT project_id FROM projects ORDER BY project_id")]
+    reports = {pid: {"launched": [], "waiting": []}
+               for pid in project_ids}
+    seen_wait = set()               # (project_id, task_id) — static gates
+    capped = set()                  # (project_id, cap bucket)
+    blocked = set()                 # task_ids already tried this pass
+    while True:
+        grant = {}
         try:
             with tx(conn):
-                attempt, reason = reserve(conn, task, now=now,
-                                          runner_name=runner.name)
+                _ensure_fair_table(conn)
+                queues = {}
+                for pid in project_ids:
+                    queue = []
+                    for task in conn.execute(
+                            "SELECT * FROM tasks WHERE project_id=?"
+                            " AND status='eligible' ORDER BY task_id",
+                            (pid,)).fetchall():
+                        if ((pid, _cap_bucket(task["role"])) in capped
+                                or task["task_id"] in blocked):
+                            continue
+                        reason = _static_gate(conn, pid, task, runners, now)
+                        if reason is None:
+                            queue.append(task)
+                        elif (pid, task["task_id"]) not in seen_wait:
+                            seen_wait.add((pid, task["task_id"]))
+                            reports[pid]["waiting"].append(
+                                (task["task_id"], reason))
+                    queues[pid] = queue
+                contended = _contended_pools(queues)
+                choice = None
+                for pid in project_ids:
+                    for task in queues[pid]:
+                        key = _fair_key(conn, policy, pid, task, contended)
+                        if choice is None or key < choice[0]:
+                            choice = (key, pid, task)
+                if choice is not None:
+                    _, pid, task = choice
+                    runner = runners.get(task["backend"])
+                    grant = {"pid": pid, "task": task, "runner": runner,
+                             "queues": queues, "attempt": None,
+                             "reason": None}
+                    attempt, reason = _reserve_gated(
+                        conn, policy, task, _cap_bucket(task["role"]),
+                        now, runner.name)
+                    grant["attempt"], grant["reason"] = attempt, reason
+                    if attempt is not None:
+                        _charge_fair_service(
+                            conn, pid, _task_pools(task) & contended)
+        except policy_mod.SpendRefused:
+            grant["attempt"], grant["reason"] = None, "spend-refused"
         except Conflict as e:
-            attempt, reason = None, str(e)
-        if attempt is None:
-            waiting.append((task["task_id"], reason))
+            grant["attempt"], grant["reason"] = None, str(e)
+        if not grant:
+            break
+        pid, task = grant["pid"], grant["task"]
+        if grant["attempt"] is None:
+            blocked.add(task["task_id"])
+            reports[pid]["waiting"].append((task["task_id"], grant["reason"]))
+            bucket = _cap_bucket(task["role"])
+            if grant["reason"] == f"cap-{bucket}":
+                # cap observed inside the reservation transaction:
+                # park every remaining task in this bucket for the
+                # rest of the pass — the cap can never be overrun
+                capped.add((pid, bucket))
+                for t in grant["queues"][pid]:
+                    if (t["task_id"] != task["task_id"]
+                            and _cap_bucket(t["role"]) == bucket):
+                        blocked.add(t["task_id"])
+                        reports[pid]["waiting"].append(
+                            (t["task_id"], grant["reason"]))
             continue
-        if launch(conn, runner, attempt, now=now):
-            launched.append(attempt["attempt_id"])
-    return {"launched": launched, "waiting": waiting}
+        # At most one reservation/launch attempt per task per pass
+        # (D-46): a failed launch recycles the task to 'eligible', and
+        # re-selecting it here would spin this tick into a retry loop.
+        blocked.add(task["task_id"])
+        if launch(conn, grant["runner"], grant["attempt"], now=now):
+            reports[pid]["launched"].append(
+                grant["attempt"]["attempt_id"])
+        else:
+            reports[pid]["waiting"].append(
+                (task["task_id"], "launch-failed"))
+
+    for pid in project_ids:
+        rep = reports[pid]
+        if rep["launched"] or rep["waiting"]:
+            record_event(
+                conn, "dispatch.round", "coordinator", project_id=pid,
+                payload=json.dumps({
+                    "launched": rep["launched"],
+                    "waiting": rep["waiting"],
+                    "priority": (
+                        policy_mod.project_priority(policy, pid)
+                        if policy is not None else 1.0)}),
+                now=now)
+    return reports
 
 
 def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
@@ -760,22 +1110,31 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
                 conn, att["task_id"], att["task_revision"], attempt_id)
 
 
-def reconcile(conn, runners: dict, *, now=None):
+def reconcile(conn, runners: dict, *, now=None, project_id=None):
     """After a restart: resolve reserved/running/quarantined attempts
     whose launch or heartbeat evidence is ambiguous. Each row is
     re-read inside its own transaction so a concurrent
     reserve/stop/handoff cannot be undone by a stale snapshot, and a
     stopped attempt with a still-pending dispatch intent is resolved
-    under ambiguity (INTEG-F3). Returns a small report."""
+    under ambiguity (INTEG-F3). With project_id only that project's
+    attempts are resolved (M5 multi-project ticks). A reattach keeps
+    the authorized deadline bound — never silently re-issued (D-46/F8);
+    the overdue check with its bounded extension cap runs in the same
+    tick's deadline-defaults step, before the resumed attempt is used.
+    Returns a small report."""
     report = {"reattached": [], "released": [], "quarantined": [],
               "mirror_errors": []}
-    rows = conn.execute(
-        "SELECT attempt_id, runner FROM attempts WHERE state IN"
-        " ('reserved','quarantined')"
-        " OR (state='running' AND external_handle IS NULL)"
-        " OR (state='stopped' AND external_handle IS NULL AND attempt_id"
-        "     IN (SELECT attempt_id FROM dispatch_intents WHERE"
-        "         status='pending'))").fetchall()
+    q = ("SELECT attempt_id, runner FROM attempts WHERE (state IN"
+         " ('reserved','quarantined')"
+         " OR (state='running' AND external_handle IS NULL)"
+         " OR (state='stopped' AND external_handle IS NULL AND attempt_id"
+         "     IN (SELECT attempt_id FROM dispatch_intents WHERE"
+         "         status='pending')))")
+    args = ()
+    if project_id:
+        q += " AND project_id=?"
+        args = (project_id,)
+    rows = conn.execute(q, args).fetchall()
     for row in rows:
         runner = runners.get(row["runner"] or "fake")
         probe = "unknown"
@@ -849,9 +1208,17 @@ def reconcile(conn, runners: dict, *, now=None):
                     report["released"].append(att["attempt_id"])
             elif probe == "launched":
                 handle = handle_for(att["attempt_id"]) if handle_for else None
+                # Reattach is the coordinator's launch acknowledgment.
+                # The authorized deadline stays bound — it is never
+                # silently re-issued (D-46/F8): an attempt whose
+                # deadline lapsed during the outage is reattached with
+                # its original deadline_at, and the overdue check with
+                # its bounded extension cap runs in the same tick's
+                # deadline-defaults step before the attempt is used.
                 conn.execute(
                     "UPDATE attempts SET state='running', external_handle=?,"
-                    " heartbeat_at=?, updated_at=? WHERE attempt_id=?",
+                    " heartbeat_at=?, updated_at=?"
+                    " WHERE attempt_id=?",
                     (handle, now, str(now), att["attempt_id"]))
                 conn.execute(
                     "UPDATE dispatch_intents SET status='launched'"

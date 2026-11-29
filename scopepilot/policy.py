@@ -6,13 +6,17 @@ to critic pools, deadline defaults, caps and a USD spend limit. Unknown
 keys or bad values raise PolicyError naming the dotted key path. Spend
 checks fail closed: an unlisted model or a paid model with no positive
 spend limit is refused.
+
+M5: an optional [projects.<id>] table per project carries the fair-share
+priority weight, per-project concurrency caps for the leads/workers/
+critics buckets and an optional per-project spend_limit_usd override.
 """
 
 from __future__ import annotations
 
 import math
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .errors import ScopePilotError
@@ -31,10 +35,13 @@ DEFAULT_POLICY_PATH = Path(__file__).parent / "templates" / "policy.toml"
 DEFAULT_DEADLINES = {"milestone": 8, "task": 3, "critic": 2}
 
 _TOP_KEYS = frozenset(
-    {"roles", "tiers", "caps", "deadlines", "spend_limit_usd", "models"})
+    {"roles", "tiers", "caps", "deadlines", "spend_limit_usd", "models",
+     "projects"})
 _DEADLINE_KINDS = frozenset(DEFAULT_DEADLINES)
 _TIERS = frozenset({"A", "B", "C"})
 _CAP_GROUPS = frozenset({"agents", "pools"})
+_PROJECT_KEYS = frozenset({"priority", "caps", "spend_limit_usd"})
+_PROJECT_CAP_BUCKETS = frozenset({"leads", "workers", "critics"})
 
 
 @dataclass(frozen=True)
@@ -48,6 +55,21 @@ class ModelPolicy(dict):
 
 
 @dataclass(frozen=True)
+class ProjectPolicy(dict):
+    """[projects.<id>] entry; supports entry["priority"] and
+    entry.priority. spend_limit_usd=None inherits the global limit."""
+
+    priority: float = 1.0
+    caps: dict = field(default_factory=dict)
+    spend_limit_usd: float | None = None
+
+    def __post_init__(self):
+        self["priority"] = self.priority
+        self["caps"] = self.caps
+        self["spend_limit_usd"] = self.spend_limit_usd
+
+
+@dataclass(frozen=True)
 class Policy:
     roles: dict[str, dict]
     tiers: dict[str, str | None]
@@ -55,6 +77,7 @@ class Policy:
     deadlines: dict[str, int | float]
     spend_limit_usd: float
     models: dict[str, ModelPolicy]
+    projects: dict[str, ProjectPolicy] = field(default_factory=dict)
 
 
 def _pos_int(v):
@@ -74,19 +97,37 @@ def _parse_roles(table):
         if not isinstance(entry, dict):
             raise PolicyError(f"roles.{role}: must be a table")
         mode = entry.get("mode")
+        # optional dispatch-cost keys: the model a launch would run and
+        # its projected USD cost — the scheduler's spend gate falls
+        # back to these when a task selector does not declare its own
+        model = entry.get("model")
+        if model is not None and (not isinstance(model, str)
+                                  or not model):
+            raise PolicyError(
+                f"roles.{role}.model: must be a non-empty string")
+        est = entry.get("est_usd")
+        if est is not None and (not _num(est) or est < 0):
+            raise PolicyError(
+                f"roles.{role}.est_usd: must be a non-negative number")
+        extras = {}
+        if model is not None:
+            extras["model"] = model
+        if est is not None:
+            extras["est_usd"] = est
         if mode == "pool":
             for k in entry:
-                if k not in ("mode", "name"):
+                if k not in ("mode", "name", "model", "est_usd"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             name = entry.get("name")
             if not isinstance(name, str) or not name:
                 raise PolicyError(
                     f"roles.{role}.name: pool mode requires a non-empty"
                     " pool name")
-            roles[role] = {"mode": "pool", "name": name}
+            roles[role] = {"mode": "pool", "name": name, **extras}
         elif mode == "exact":
             for k in entry:
-                if k not in ("mode", "account", "id"):
+                if k not in ("mode", "account", "id", "model",
+                             "est_usd"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             if ("account" in entry) == ("id" in entry):
                 raise PolicyError(
@@ -97,7 +138,8 @@ def _parse_roles(table):
                 raise PolicyError(
                     f"roles.{role}.account: exact mode requires a"
                     " non-empty account id")
-            roles[role] = {"mode": "exact", "id": val, "account": val}
+            roles[role] = {"mode": "exact", "id": val, "account": val,
+                           **extras}
         else:
             raise PolicyError(
                 f"roles.{role}.mode: must be 'pool' or 'exact'")
@@ -176,6 +218,43 @@ def _parse_models(table):
     return models
 
 
+def _parse_projects(table):
+    if not isinstance(table, dict):
+        raise PolicyError("projects: must be a table")
+    projects = {}
+    for pid, entry in table.items():
+        if not isinstance(entry, dict):
+            raise PolicyError(f"projects.{pid}: must be a table")
+        for k in entry:
+            if k not in _PROJECT_KEYS:
+                raise PolicyError(f"projects.{pid}.{k}: unknown key")
+        priority = entry.get("priority", 1)
+        if not _num(priority) or priority <= 0:
+            raise PolicyError(
+                f"projects.{pid}.priority: must be a positive number")
+        caps = entry.get("caps", {})
+        if not isinstance(caps, dict):
+            raise PolicyError(f"projects.{pid}.caps: must be a table")
+        pcaps = {}
+        for k, v in caps.items():
+            if k not in _PROJECT_CAP_BUCKETS:
+                raise PolicyError(
+                    f"projects.{pid}.caps.{k}: unknown cap bucket")
+            if not _pos_int(v):
+                raise PolicyError(
+                    f"projects.{pid}.caps.{k}: must be a positive"
+                    " integer")
+            pcaps[k] = v
+        spend = entry.get("spend_limit_usd")
+        if spend is not None and (not _num(spend) or spend < 0):
+            raise PolicyError(
+                f"projects.{pid}.spend_limit_usd: must be a"
+                " non-negative number")
+        projects[pid] = ProjectPolicy(
+            priority=float(priority), caps=pcaps, spend_limit_usd=spend)
+    return projects
+
+
 def load_policy(path=None):
     """Load and strictly validate a policy TOML file.
 
@@ -212,6 +291,7 @@ def load_policy(path=None):
         deadlines=_parse_deadlines(data.get("deadlines", {})),
         spend_limit_usd=spend,
         models=_parse_models(data["models"]),
+        projects=_parse_projects(data.get("projects", {})),
     )
 
 
@@ -237,11 +317,41 @@ def deadline_hours(policy, kind):
     return policy.deadlines[kind]
 
 
-def check_spend(policy, model, projected_usd=0.0, spent_usd=0.0):
+def project_policy(policy, project_id):
+    """The [projects.<id>] entry, or the neutral default (priority 1,
+    no caps, global spend limit) for unlisted projects."""
+    pp = getattr(policy, "projects", {}).get(project_id)
+    if pp is not None:
+        return pp
+    return ProjectPolicy()
+
+
+def project_priority(policy, project_id):
+    """Fair-share weight for shared slots: [projects.<id>].priority."""
+    return project_policy(policy, project_id)["priority"]
+
+
+def project_cap(policy, project_id, bucket):
+    """Per-project live-attempt cap for a role bucket ('leads',
+    'workers' or 'critics'), or None when uncapped."""
+    return project_policy(policy, project_id)["caps"].get(bucket)
+
+
+def spend_limit(policy, project_id):
+    """Effective USD spend limit for a project: its
+    [projects.<id>].spend_limit_usd override, else the global limit."""
+    override = project_policy(policy, project_id)["spend_limit_usd"]
+    return policy.spend_limit_usd if override is None else override
+
+
+def check_spend(policy, model, projected_usd=0.0, spent_usd=0.0, *,
+                project_id=None):
     """Refuse spend that violates the policy. Fails closed.
 
     Raises SpendRefused for invalid amounts, models missing from [models],
     paid models at spend_limit_usd <= 0, and totals crossing the limit.
+    When project_id is given the project's spend_limit_usd override (if
+    any) replaces the global limit.
     """
     for name, v in (("projected_usd", projected_usd),
                     ("spent_usd", spent_usd)):
@@ -250,15 +360,17 @@ def check_spend(policy, model, projected_usd=0.0, spent_usd=0.0):
     if model not in policy.models:
         raise SpendRefused(
             f"models.{model}: unknown model (fail closed)")
+    limit = spend_limit(policy, project_id) if project_id \
+        else policy.spend_limit_usd
     is_paid = policy.models[model]["paid"]
-    if is_paid and policy.spend_limit_usd <= 0:
+    if is_paid and limit <= 0:
         raise SpendRefused(
             f"paid model {model!r} refused at spend_limit_usd=0")
-    if spent_usd + projected_usd > policy.spend_limit_usd:
+    if spent_usd + projected_usd > limit:
         raise SpendRefused(
             f"projected spend {spent_usd + projected_usd} exceeds"
-            f" spend_limit_usd {policy.spend_limit_usd}")
-    if is_paid and spent_usd >= policy.spend_limit_usd:
+            f" spend_limit_usd {limit}")
+    if is_paid and spent_usd >= limit:
         raise SpendRefused(
             f"paid model {model!r} exhausted spend_limit_usd"
-            f" {policy.spend_limit_usd}")
+            f" {limit}")
