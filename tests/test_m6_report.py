@@ -1,4 +1,6 @@
 import json
+import os
+import sqlite3
 
 import pytest
 
@@ -197,6 +199,106 @@ def test_report_notification_insert_failure_rolls_back(tmp_path, monkeypatch):
     assert conn.execute("SELECT count(*) FROM events WHERE kind LIKE 'owner.report%'").fetchone()[0] == 0
     reports.transitions(conn, 'p', now=3)
     assert len(reports.list_reports(conn, project_id='p')) == 1
+
+
+def test_rolled_back_transition_never_touches_committed_file(tmp_path, monkeypatch):
+    """F10: the report file is staged as <path>.<rowid>.tmp and renamed
+    into place only after its row commits. A rolled-back emission
+    leaves the previously committed file byte-identical and drops its
+    staged tmp — no file is created and none is touched."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    reports.transitions(conn, 'p', now=2)
+    path = reports.list_reports(conn, project_id='p')[0]['path']
+    committed = open(path).read()
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t2',1,'p','g','M1-r1','o','worker','fake','{}','waiting','1')")
+    real = reports.record_event
+
+    def flaky(c, kind, actor, **kw):
+        if kind == 'owner.report_state':
+            raise RuntimeError('crash after the file was staged')
+        return real(c, kind, actor, **kw)
+
+    monkeypatch.setattr(reports, 'record_event', flaky)
+    with pytest.raises(RuntimeError):
+        reports.transitions(conn, 'p', now=3)
+    monkeypatch.undo()
+    assert open(path).read() == committed
+    assert [r['key'] for r in reports.list_reports(conn, project_id='p')] == ['transition:M1-r1:0']
+    assert list((tmp_path / 'reports').glob('*.tmp')) == []
+    reports.transitions(conn, 'p', now=4)
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 2
+    assert 't2' in listed[1]['text']
+    assert open(listed[1]['path']).read() == listed[1]['text']
+
+
+def test_committed_report_recovers_file_staged_by_row_id(tmp_path, monkeypatch):
+    """F10 crash window: the rows commit but the process dies before the
+    post-commit rename, leaving only the rowid-staged .tmp. The next
+    scan sees the committed key, completes the rename and does not
+    emit a duplicate report."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+
+    def boom(src, dst):
+        raise RuntimeError('crash before rename')
+
+    monkeypatch.setattr(os, 'replace', boom)
+    with pytest.raises(RuntimeError):
+        reports.transitions(conn, 'p', now=2)
+    monkeypatch.undo()
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 1
+    path = listed[0]['path']
+    assert not os.path.exists(path)
+    staged = [p for p in (tmp_path / 'reports').iterdir()
+              if p.name.startswith(os.path.basename(path) + '.')
+              and p.name.endswith('.tmp')]
+    assert len(staged) == 1
+    assert staged[0].name[len(os.path.basename(path)) + 1:-4].isdigit()
+    reports.transitions(conn, 'p', now=3)
+    listed = reports.list_reports(conn, project_id='p')
+    assert len(listed) == 1
+    assert open(path).read() == listed[0]['text']
+
+
+def test_simultaneous_transition_scans_emit_one_report(tmp_path, monkeypatch):
+    """F11: the digest read, compare, report insert and digest update
+    hold one BEGIN IMMEDIATE transaction. A rival scan that starts
+    while the first scan's commit is open sees only the committed
+    digest: exactly one report and one recorded state — never a
+    digest update without its report."""
+    from scopepilot import reports
+    conn = _project_with_waiting_task(tmp_path)
+    rival = connect(str(tmp_path))
+    rival.execute('PRAGMA busy_timeout=50')
+    raced = {'done': False}
+    real_emit = reports._emit
+
+    def racing_emit(c, project_id, milestone_revision, key, **kw):
+        if not raced['done']:
+            raced['done'] = True
+            try:
+                reports.transitions(rival, 'p', now=kw['now'])
+            except sqlite3.OperationalError:
+                pass  # the outer scan's BEGIN IMMEDIATE holds the lock
+            try:
+                rival.execute("UPDATE tasks SET status='eligible' WHERE task_id='t'")
+            except sqlite3.OperationalError:
+                pass  # still locked under the fix; lands pre-commit unfixed
+        return real_emit(c, project_id, milestone_revision, key, **kw)
+
+    monkeypatch.setattr(reports, '_emit', racing_emit)
+    reports.transitions(conn, 'p', now=2)
+    monkeypatch.undo()
+    reports.transitions(conn, 'p', now=3)
+    rival.close()
+    listed = reports.list_reports(conn, project_id='p')
+    states = conn.execute(
+        "SELECT count(*) FROM events WHERE kind='owner.report_state'").fetchone()[0]
+    assert len(listed) == 1
+    assert states == 1
 
 
 def test_report_includes_deadline_default_decisions(tmp_path):
