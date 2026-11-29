@@ -1,6 +1,6 @@
 import json
 
-from .db import record_event
+from .db import record_event, tx
 from .errors import Conflict, NotFound
 
 ASSURANCE_ORDER = {"none": 0, "operator-attested": 1, "provider-verified": 2}
@@ -70,37 +70,52 @@ def drain(conn, account_id, now=None):
 
 def revoke(conn, account_id, now=None):
     _get(conn, account_id)
-    conn.execute(
-        "UPDATE accounts SET lifecycle='revoked' WHERE account_id=?",
-        (account_id,),
-    )
-    live = conn.execute(
-        "SELECT a.attempt_id, a.task_id, a.task_revision FROM attempts a"
-        " WHERE a.account_id=? AND a.state IN"
-        " ('reserved','running','waiting_decision','cancelling','quarantined')",
-        (account_id,),
-    ).fetchall()
-    for att in live:
-        _bump_fence(conn, att["task_id"], att["task_revision"], now)
-        _release_slots(conn, att["attempt_id"])
+    # D-58/C2: the whole revoke is ONE transaction. The connection is
+    # autocommit (isolation_level=None), so without BEGIN IMMEDIATE the
+    # per-attempt unresolved-AO-spawn guard SELECT inside
+    # _release_slots and the slot-freeing UPDATEs would commit
+    # separately — a spawn claim's transaction could interleave
+    # between them (guard sees no lock -> claim commits lock+running ->
+    # UPDATEs free the slots -> spawn launches holding none). BEGIN
+    # IMMEDIATE serializes against the claim tx, and a guarded
+    # release_slots Conflict now rolls the WHOLE revoke back — the
+    # account stays active and every attempt keeps its slots.
+    with tx(conn):
         conn.execute(
-            "UPDATE attempts SET state='stopped', updated_at=? WHERE attempt_id=?",
-            (str(now), att["attempt_id"]),
+            "UPDATE accounts SET lifecycle='revoked' WHERE account_id=?",
+            (account_id,),
         )
-        record_attempt_usage(
-            conn, conn.execute(
-                "SELECT * FROM attempts WHERE attempt_id=?",
-                (att["attempt_id"],)).fetchone(), now)
-        conn.execute(
-            "UPDATE tasks SET status='eligible' WHERE task_id=?"
-            " AND task_revision=?",
-            (att["task_id"], att["task_revision"]),
-        )
-    record_event(conn, "account.revoked", "operator",
-                 payload=json.dumps(
-                     {"account_id": account_id,
-                      "fenced_attempts": [a["attempt_id"] for a in live]}),
-                 now=now)
+        live = conn.execute(
+            "SELECT a.attempt_id, a.task_id, a.task_revision"
+            " FROM attempts a"
+            " WHERE a.account_id=? AND a.state IN"
+            " ('reserved','running','waiting_decision','cancelling',"
+            " 'quarantined')",
+            (account_id,),
+        ).fetchall()
+        for att in live:
+            _bump_fence(conn, att["task_id"], att["task_revision"], now)
+            _release_slots(conn, att["attempt_id"])
+            conn.execute(
+                "UPDATE attempts SET state='stopped', updated_at=?"
+                " WHERE attempt_id=?",
+                (str(now), att["attempt_id"]),
+            )
+            record_attempt_usage(
+                conn, conn.execute(
+                    "SELECT * FROM attempts WHERE attempt_id=?",
+                    (att["attempt_id"],)).fetchone(), now)
+            conn.execute(
+                "UPDATE tasks SET status='eligible' WHERE task_id=?"
+                " AND task_revision=?",
+                (att["task_id"], att["task_revision"]),
+            )
+        record_event(conn, "account.revoked", "operator",
+                     payload=json.dumps(
+                         {"account_id": account_id,
+                          "fenced_attempts":
+                              [a["attempt_id"] for a in live]}),
+                     now=now)
 
 
 def set_health(conn, account_id, state, *, cooldown_until=None, now=None):
@@ -295,11 +310,10 @@ def _bump_fence(conn, task_id, task_revision, now=None):
 
 
 def _release_slots(conn, attempt_id):
-    conn.execute(
-        "UPDATE account_slots SET attempt_id=NULL WHERE attempt_id=?",
-        (attempt_id,),
-    )
-    conn.execute(
-        "UPDATE worker_slots SET attempt_id=NULL WHERE attempt_id=?",
-        (attempt_id,),
-    )
+    # D-58: delegate so scheduler.release_slots' unresolved-AO-spawn
+    # guard (spawn lock held, or quarantined with no recorded session)
+    # applies inside revoke's transaction too — accounts.revoke cannot
+    # free a slot an in-flight `ao spawn` may still be using. Lazy
+    # import: scheduler already imports accounts.
+    from . import scheduler
+    scheduler.release_slots(conn, attempt_id)

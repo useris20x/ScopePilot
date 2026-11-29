@@ -33,6 +33,22 @@ scheduler.reconcile is already fail-closed for AO (no 'ao' runner is
 ever registered, so an AO attempt's probe is always "unknown" →
 quarantine, never release).
 
+D-58 spawn serialization: at most ONE ``ao spawn`` per AO project is
+ever in flight. The reserved->running claim inserts a row into the
+``ao_spawn_lock`` table in the same transaction; a second claimant
+rolls back and WAITS (bounded) until the lock frees. The row is
+deleted only inside the transaction that resolves the post-spawn
+listing (bind CAS or ``_quarantine``) or inside ``_undo_claim`` — a
+coordinator crash leaves it, and the attempt stays unresolvable until
+operator ``scopepilot ao resolve``. While an attempt holds the lock
+OR is quarantined with a NULL external_handle, every slot-release
+path refuses with Conflict naming that remedy (scheduler.release_slots
+and accounts._release_slots enforce it inside the releasing
+transaction). For NULL-handle attempts ``ensure_no_live_session``
+no longer guesses (the old kill-novel-sessions scan is gone): it
+quarantines the attempt holding its slots and refuses — operator
+resolution replaces guessing.
+
 Status scans warn once per distinct UNKNOWN live session id —
 ``ao.owner_alert`` — including orchestrator-role rows and sessions on
 ``scopepilot/`` branches that are not in-flight launch evidence. Only
@@ -95,6 +111,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 from . import accounts, gitops
 from .db import record_event, tx
@@ -293,6 +310,37 @@ def _in_flight(att):
 # matching session warns like any other unaccounted one.
 _SPAWN_RESOLVE_WINDOW_S = 180.0
 
+# D-58: bound on how long a second `ao spawn` claimant polls for the
+# per-project spawn lock — the 120 s documented spawn timeout plus
+# margin for the pre/post session listings and the bind. Within it a
+# held lock is a normal wait, never an error; past it the caller gets a
+# clear Conflict naming the holder.
+_SPAWN_LOCK_WAIT_S = 180.0
+_SPAWN_LOCK_POLL_S = 0.25
+
+
+class _SpawnLockHeld(Conflict):
+    """Another attempt holds this AO project's spawn lock (D-58): the
+    claim transaction rolled back with the attempt still 'reserved' —
+    spawn_worker waits for the lock instead of failing."""
+
+    def __init__(self, project_id, holder_attempt_id):
+        super().__init__(
+            f"project {project_id} already has an `ao spawn` in flight "
+            f"(spawn lock held by attempt {holder_attempt_id})")
+        self.project_id = project_id
+        self.holder_attempt_id = holder_attempt_id
+
+
+def _clear_spawn_lock(conn, attempt_id):
+    """Delete this attempt's ao_spawn_lock row (D-58). Called ONLY
+    inside the transaction that resolves the post-spawn listing (the
+    bind CAS or ``_quarantine``), inside ``_undo_claim`` (pre-exec and
+    snapshot failures provably launched nothing), or by the operator
+    ``scopepilot ao resolve`` seam — nowhere else may free the lock."""
+    conn.execute(
+        "DELETE FROM ao_spawn_lock WHERE attempt_id=?", (attempt_id,))
+
 
 def _spawn_snapshot(conn, attempt_id):
     """The persisted pre-spawn session baseline — recorded immediately
@@ -426,7 +474,16 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
             continue
         candidates.setdefault(att["attempt_id"], []).append(sid)
     bound_ids = set()
+    locked = {r[0] for r in conn.execute(
+        "SELECT attempt_id FROM ao_spawn_lock")}
     for attempt_id, sids in candidates.items():
+        if attempt_id in locked:
+            # D-58/C4: the attempt still holds its spawn lock — `ao
+            # spawn` is in flight (or crashed holding it) and its own
+            # post-listing resolution owns this evidence. Keep the
+            # session pending: never bound by the tick, never alerted.
+            pending.update(sids)
+            continue
         if len(sids) == 1 and _bind_session_evidence(
                 conn, by_id[attempt_id], sids[0], now):
             bound_ids.add(sids[0])
@@ -467,6 +524,15 @@ def _bind_session_evidence(conn, att, session_id, now):
         if (cur is None or cur["external_handle"] is not None
                 or cur["state"] != "quarantined"):
             return False
+        if conn.execute(
+                "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+                (attempt_id,)).fetchone() is not None:
+            # D-58/C4: the attempt still holds its spawn lock — `ao
+            # spawn` may still be in flight (or crashed holding it),
+            # and the spawn's own post-listing resolution owns the
+            # bind. A tick bind here would free the lock mid-spawn and
+            # preempt that resolution, so the session stays unbound.
+            return False
         other = conn.execute(
             "SELECT attempt_id FROM attempts WHERE external_handle=?"
             " AND attempt_id<>?", (session_id, attempt_id)).fetchone()
@@ -489,6 +555,11 @@ def _bind_session_evidence(conn, att, session_id, now):
             (session_id, now,
              "running" if resolve else "quarantined",
              str(now), attempt_id))
+        # The listing is resolved — the bound session IS the spawn's
+        # outcome — so the spawn lock frees in the same transaction
+        # (D-58); the recorded handle is the evidence an operator
+        # `ao resolve` would have bound by hand.
+        _clear_spawn_lock(conn, attempt_id)
         conn.execute(
             "UPDATE dispatch_intents SET status='launched'"
             " WHERE attempt_id=? AND status='pending'", (attempt_id,))
@@ -719,12 +790,34 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     # handle stays NULL until the session id is known, so reconcile
     # covers the crash window. _claim_reserved keeps the slots the
     # reservation already holds and revalidates state, slots and fence
-    # inside the same transaction.
-    try:
-        _claim_reserved(conn, target_id, acct, now)
-    except ScopePilotError:
-        _restore_claim_marker(conn, att, target_id, now)
-        raise
+    # inside the same transaction — and takes the per-project spawn
+    # lock there too (D-58), so at most one `ao spawn` per AO project
+    # is ever in flight. A claim refused because another attempt holds
+    # the project's lock is NOT an error: poll (bounded — the spawn
+    # timeout plus margin) until the lock frees, then claim; the
+    # attempt stays 'reserved' with its slots while waiting. Past the
+    # bound the wait is a clear Conflict and the CAS marker is
+    # restored so a later spawn-worker can retry.
+    lock_deadline = time.monotonic() + _SPAWN_LOCK_WAIT_S
+    while True:
+        try:
+            _claim_reserved(conn, target_id, acct, now,
+                            ao_project=ao_project)
+            break
+        except _SpawnLockHeld as e:
+            if time.monotonic() >= lock_deadline:
+                _restore_claim_marker(conn, att, target_id, now)
+                raise Conflict(
+                    f"attempt {target_id}: timed out after "
+                    f"{_SPAWN_LOCK_WAIT_S:.0f}s waiting for AO project "
+                    f"{ao_project}'s spawn lock (held by "
+                    f"attempt {e.holder_attempt_id}); wait for that "
+                    "spawn or resolve the holder with "
+                    f"`scopepilot ao resolve {e.holder_attempt_id}`")
+            time.sleep(_SPAWN_LOCK_POLL_S)
+        except ScopePilotError:
+            _restore_claim_marker(conn, att, target_id, now)
+            raise
 
     # Post-claim eligibility recheck (F10): an account disabled or made
     # ineligible between the pre-check and the claim is caught here, and
@@ -799,7 +892,9 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         # miss here can only mean the attempt genuinely left 'running'
         # (stop/revoke/handoff raced the spawn): the session this
         # listing selected is then unowned evidence, not our handle
-        # (F11/F12/F14).
+        # (F11/F12/F14). Either way the listing is resolved, so the
+        # project's spawn lock frees in this same transaction (D-58).
+        _clear_spawn_lock(conn, target_id)
         cur = conn.execute(
             "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
             " updated_at=? WHERE attempt_id=? AND state='running'"
@@ -819,7 +914,10 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                          now=now)
         else:
             # Recorded in its own committed tx — the orphan event must
-            # survive the Conflict we raise next.
+            # survive the Conflict we raise next. A non-terminal attempt
+            # (e.g. decision-parked mid-spawn) quarantines holding its
+            # slots: an unrecorded live session exists, so only the
+            # operator's `ao resolve` may end the hold.
             record_event(
                 conn, "ao.session_orphaned", "coordinator",
                 project_id=att["project_id"], attempt_id=target_id,
@@ -827,6 +925,11 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                     {"session_id": session_id, "account_id": acct,
                      "ao_account": ao_acct}),
                 now=now)
+            conn.execute(
+                "UPDATE attempts SET state='quarantined', updated_at=?"
+                " WHERE attempt_id=? AND state IN"
+                " ('reserved','running','waiting_decision','cancelling')",
+                (str(now), target_id))
     if not recorded:
         raise Conflict(
             f"attempt {target_id} left 'running' before AO session "
@@ -886,11 +989,17 @@ def _launch_eligibility(conn, att, account_id, attempt_id, now):
     raise Conflict(f"account {account_id} not eligible: {reason}")
 
 
-def _claim_reserved(conn, attempt_id, account_id, now):
+def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
     """Atomically move a reserved attempt to running, keeping the
     account and worker slots the reservation already holds and
     re-validating state, fence, grant and eligibility inside the SAME
-    transaction so a concurrent caller cannot act on stale state (F1)."""
+    transaction so a concurrent caller cannot act on stale state (F1).
+
+    ``ao_project`` is the AO project ``ao spawn --project`` will target
+    (the --project override, defaulting to the attempt's ScopePilot
+    project) — the spawn lock keys on it, NOT on att['project_id']:
+    two attempts in different ScopePilot projects spawning into the
+    SAME AO project must serialize (D-58/C1)."""
     with tx(conn):
         att = conn.execute(
             "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
@@ -916,6 +1025,25 @@ def _claim_reserved(conn, attempt_id, account_id, now):
                 raise Conflict(
                     f"reserved worker attempt {attempt_id} holds no "
                     "worker slot")
+        # D-58/C1: take the per-AO-project spawn lock in the SAME
+        # transaction as the reserved->running claim — at most one
+        # `ao spawn` per AO project is ever in flight. The lock keys
+        # on the AO project actually passed to `ao spawn --project`
+        # (the override, not the attempt's ScopePilot project): two
+        # ScopePilot projects pointing at the same AO project
+        # serialize, different AO projects run concurrently. A lock
+        # row held by ANOTHER attempt rolls this tx back and the
+        # caller waits for it to free.
+        lock_project = ao_project or att["project_id"]
+        held = conn.execute(
+            "SELECT attempt_id FROM ao_spawn_lock WHERE project_id=?",
+            (lock_project,)).fetchone()
+        if held is not None and held["attempt_id"] != attempt_id:
+            raise _SpawnLockHeld(lock_project, held["attempt_id"])
+        conn.execute(
+            "INSERT OR IGNORE INTO ao_spawn_lock"
+            " (project_id, attempt_id, claimed_at) VALUES (?,?,?)",
+            (lock_project, attempt_id, str(now)))
         conn.execute(
             "UPDATE attempts SET account_id=?, external_handle=NULL,"
             " state='running', heartbeat_at=?, updated_at=?"
@@ -981,8 +1109,12 @@ def _undo_claim(conn, att, target_id, reason, now):
     """Roll back a claim when nothing was (or will be) launched: the
     attempt keeps its reservation slots and returns to 'reserved'.
     Guarded on the attempt still being 'running' — an externally stopped
-    attempt is left alone (nothing launched)."""
+    attempt is left alone (nothing launched). The project's spawn lock
+    is freed in the same transaction (D-58): pre-exec and pre-spawn
+    snapshot failures provably launched no session, so the lock's
+    protection is done."""
     with tx(conn):
+        _clear_spawn_lock(conn, target_id)
         cur = conn.execute(
             "SELECT state FROM attempts WHERE attempt_id=?",
             (target_id,)).fetchone()
@@ -1016,13 +1148,19 @@ def _quarantine(conn, att, target_id, error, now):
     """Ambiguous spawn outcome: keep slots until evidence resolves the
     attempt (quarantine invariant) and record ``ao.spawn_ambiguous``
     (D-44) — post-exec failure, unreachable or inconclusive session
-    evidence are all the same unknown outcome. Guarded on 'running' —
-    an attempt that was stopped concurrently is left as the operator
-    set it, with the ambiguous outcome still recorded."""
+    evidence are all the same unknown outcome. Guarded on non-terminal
+    states — an attempt stopped concurrently is left as the operator
+    set it, while a decision-parked one still quarantines (a session
+    may exist, so a parked NULL-handle attempt must never be
+    releasable). The spawn lock is freed in the same transaction
+    (D-58): the spawn is done, its outcome recorded as ambiguous — the
+    quarantined-NULL release guard now owns the slot hold."""
     with tx(conn):
+        _clear_spawn_lock(conn, target_id)
         cur = conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=?"
-            " WHERE attempt_id=? AND state='running'",
+            " WHERE attempt_id=? AND state IN"
+            " ('reserved','running','waiting_decision','cancelling')",
             (str(now), target_id))
         if cur.rowcount:
             record_event(conn, "attempt.quarantined", "coordinator",
@@ -1079,13 +1217,14 @@ def ensure_session_dead(conn, attempt_id, *, now=None):
     if att["backend"] != "ao":
         return True
     if session_id is None:
-        # F15: a parked (decision/cancel) claimed attempt carries an
-        # unresolved AO spawn even with no handle — handoff's release
-        # must not proceed; route the full unresolved-spawn contract
-        # (unclaimed attempts return early inside).
-        if att["state"] in ("waiting_decision", "cancelling"):
-            return ensure_no_live_session(conn, attempt_id, now=now)
-        return True
+        # F15/D-58: EVERY NULL-handle AO attempt routes through the
+        # unresolved-spawn contract — a recorded session is ensured
+        # dead, an unclaimed attempt provably launched nothing, and a
+        # claimed one is refused to operator `ao resolve` (a parked
+        # decision/cancel attempt carries an unresolved spawn too).
+        # Unclaimed, reserved and terminal attempts return early
+        # inside.
+        return ensure_no_live_session(conn, attempt_id, now=now)
     project_id = att["project_id"]
     try:
         run_ao(["session", "kill", session_id, "--project",
@@ -1129,22 +1268,19 @@ def ensure_session_dead(conn, attempt_id, *, now=None):
 
 
 def ensure_no_live_session(conn, attempt_id, *, now=None):
-    """F7/D-44: a release path (account revoke, decision ask, or an
+    """F7/D-44/D-58: a release path (account revoke, decision ask, or an
     attempt stop on a decision-parked attempt) must not free an AO
     attempt's slots while a session its spawn may have created can
     still be live — or still be CREATED. A recorded handle is ensured
-    dead via ``ensure_session_dead``; for a NULL-handle attempt with a
-    persisted spawn snapshot the outcome is still unresolved: every
-    NOVEL live session on the attempt's dedicated branch running the
-    spawned harness — the same evidence rule the detection tick
-    applies — is killed and confirmed absent via ``ao session ls``,
-    and then the attempt is quarantined retaining its slots and the
-    release ABORTED (Conflict): `ao spawn` may still be in flight, or
-    the daemon may surface the session after this scan, so no listing
-    can prove nothing more will appear. A session surfacing later
-    binds as recorded evidence on the quarantined attempt; the
-    operator resolves the hold via a later stop/revoke once evidence
-    exists.
+    dead via ``ensure_session_dead``; a claimed attempt (``runner ==
+    'ao'``) with a NULL handle is an UNRESOLVED SPAWN: this function
+    quarantines it in one transaction (revoking the fence while it is
+    still ours and re-binding any stripped slots) and REFUSES with
+    Conflict — operator resolution via ``scopepilot ao resolve``
+    replaces the old kill-novel-sessions guessing (D-58). A claimed
+    attempt with NO persisted ``ao.spawn_snapshot`` is quarantined the
+    same way wherever it is encountered — that is the claim->snapshot
+    crash window, not proof that nothing launched (F16).
 
     An attempt spawn_worker never claimed (``runner != 'ao'`` — no
     snapshot can exist either, since the snapshot is persisted between
@@ -1164,55 +1300,6 @@ def ensure_no_live_session(conn, attempt_id, *, now=None):
         return True
     if att["runner"] != _AO_RUNNER:
         return True
-    snap = _spawn_snapshot(conn, attempt_id)
-    if snap is not None:
-        project_id = att["project_id"]
-        live = [s for s in _session_ls(project_id)
-                if s.get("id") and not s.get("isTerminated")
-                and s["id"] not in snap["before_ids"]
-                and str(s.get("branch") or "") == snap["branch"]
-                and s.get("harness") == snap["harness"]
-                and s.get("role") != "orchestrator"]
-        for sess in live:
-            sid = sess["id"]
-            try:
-                run_ao(["session", "kill", sid, "--project",
-                        project_id])
-            except ScopePilotError as e:
-                # D-44 literal: a failed kill is unresolved even when a
-                # later listing might show the session gone.
-                _kill_unresolved(
-                    conn, att, f"ao session kill {sid} failed: {e}",
-                    now)
-                raise Conflict(
-                    f"attempt {attempt_id}: ao session kill {sid} "
-                    f"failed ({e}); the attempt is quarantined "
-                    "retaining its slots")
-            try:
-                after = _session_ls(project_id)
-            except ScopePilotError as e:
-                _kill_unresolved(conn, att, str(e), now)
-                raise Conflict(
-                    f"attempt {attempt_id}: ao session ls could not "
-                    f"confirm session {sid} dead after ao session kill "
-                    f"(ls: {e}); the attempt "
-                    "is quarantined retaining its slots")
-            if [s for s in after if s.get("id") == sid
-                    and not s.get("isTerminated")]:
-                _kill_unresolved(
-                    conn, att, f"session {sid} still listed live after "
-                    "ao session kill", now)
-                raise Conflict(
-                    f"attempt {attempt_id}: AO session {sid} is still "
-                    "live after ao session kill; the attempt is "
-                    "quarantined retaining its slots")
-            record_event(
-                conn, "ao.session_dead", "coordinator",
-                project_id=project_id, attempt_id=attempt_id,
-                payload=json.dumps(
-                    {"session_id": sid,
-                     "confirmed_via": "ao session ls",
-                     "unrecorded": True}), now=now)
     bound = None
     with tx(conn):
         cur = conn.execute(
@@ -1221,32 +1308,35 @@ def ensure_no_live_session(conn, attempt_id, *, now=None):
         if cur is None or cur["state"] in _TERMINAL_ATTEMPT_STATES:
             return True  # resolved concurrently — nothing left to hold
         bound = cur["external_handle"]
-        if _fence_current(conn, att):
-            # revoke submission authority while it is still ours —
-            # mirrors scheduler.stop_attempt's in-flight quarantine
-            _bump_task_fence(
-                conn, att["task_id"], att["task_revision"], now)
-        chg = conn.execute(
-            "UPDATE attempts SET state='quarantined', updated_at=?"
-            " WHERE attempt_id=? AND state<>'quarantined'",
-            (str(now), attempt_id))
-        _ensure_quarantined_slots(conn, att)
-        if chg.rowcount:
-            record_event(
-                conn, "attempt.quarantined", "coordinator",
-                project_id=project_id, attempt_id=attempt_id,
-                payload=json.dumps(
-                    {"reason": "release requested while the AO spawn "
-                               "outcome is unresolved"}), now=now)
+        if bound is None:
+            if _fence_current(conn, att):
+                # revoke submission authority while it is still ours —
+                # mirrors scheduler.stop_attempt's in-flight quarantine
+                _bump_task_fence(
+                    conn, att["task_id"], att["task_revision"], now)
+            chg = conn.execute(
+                "UPDATE attempts SET state='quarantined', updated_at=?"
+                " WHERE attempt_id=? AND state<>'quarantined'",
+                (str(now), attempt_id))
+            _ensure_quarantined_slots(conn, att)
+            if chg.rowcount:
+                record_event(
+                    conn, "attempt.quarantined", "coordinator",
+                    project_id=att["project_id"], attempt_id=attempt_id,
+                    payload=json.dumps(
+                        {"reason": "release requested while the AO "
+                                   "spawn outcome is unresolved",
+                         "spawn_snapshot": _spawn_snapshot(
+                             conn, attempt_id) is not None}), now=now)
     if bound is not None:
-        # A detection-tick bind interleaved between the scan and the
-        # quarantine — the now-recorded session is still live; kill and
-        # confirm it before reporting the release aborted.
-        ensure_session_dead(conn, attempt_id, now=now)
+        # A detection-tick bind interleaved between the read and the
+        # transaction — the now-recorded session is still live; route
+        # the recorded-session contract (kill + confirm) instead.
+        return ensure_session_dead(conn, attempt_id, now=now)
     raise Conflict(
-        f"attempt {attempt_id}: AO spawn outcome is unresolved — a "
-        "session may still surface; the attempt is quarantined "
-        "retaining its slots and the release is aborted")
+        f"attempt {attempt_id}: AO spawn outcome is unresolved — the "
+        "attempt is quarantined retaining its slots and the release is "
+        f"refused; resolve it with `scopepilot ao resolve {attempt_id}`")
 
 
 def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
@@ -1270,12 +1360,14 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
         return stop_attempt(conn, attempt_id, now=now,
                             final_state=final_state)
     if att["external_handle"] is None:
-        if att["state"] in ("waiting_decision", "cancelling"):
-            # F7/F15: parked mid-spawn — scheduler.stop_attempt would
-            # release a state it does not know is an unresolved AO
-            # spawn; route through the kill+quarantine contract
-            # (unclaimed attempts return early inside).
-            ensure_no_live_session(conn, attempt_id, now=now)
+        # F7/F15/D-58: any NULL-handle AO attempt routes through the
+        # unresolved-spawn contract first — a claimed attempt is
+        # quarantined holding its slots and the stop REFUSES to
+        # operator `ao resolve` (scheduler.stop_attempt would release
+        # or quarantine a state it cannot prove launched nothing);
+        # unclaimed, reserved and terminal attempts return early
+        # inside and keep their normal stop semantics.
+        ensure_no_live_session(conn, attempt_id, now=now)
         return stop_attempt(conn, attempt_id, now=now,
                             final_state=final_state)
     ensure_session_dead(conn, attempt_id, now=now)

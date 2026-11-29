@@ -717,10 +717,14 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
             " VALUES (?,?,?,?,?,?,?)",
             (submission_id, idempotency_key, attempt_id, candidate_sha,
              report_digest, att["fence"], str(now)))
+        # D-58: release BEFORE marking 'submitted' — the
+        # unresolved-AO-spawn guard inside release_slots keys on the
+        # pre-submit state; releasing after the state update would
+        # hide a claimed NULL-handle attempt behind a terminal state.
+        release_slots(conn, attempt_id)
         conn.execute(
             "UPDATE attempts SET state='submitted', updated_at=?"
             " WHERE attempt_id=?", (str(now), attempt_id))
-        release_slots(conn, attempt_id)
         accounts.record_attempt_usage(conn, att, now)
         record_event(conn, "attempt.submitted", "coordinator",
                      project_id=att["project_id"], attempt_id=attempt_id,
@@ -823,6 +827,12 @@ def reconcile(conn, runners: dict, *, now=None):
                               and att["external_handle"] is None))
             if not resolvable:
                 continue  # already resolved concurrently
+            if _ao_release_blocked(conn, att):
+                # D-58: reconcile must never release an AO attempt whose
+                # spawn outcome is unresolved (lock held, or
+                # quarantined-NULL) — force the ambiguous-probe branch:
+                # quarantine, slots held, waiting on `ao resolve`.
+                probe = "unknown"
             if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
@@ -902,7 +912,46 @@ def _dep_staged(conn, project_id, dep_task_id):
     return row is not None and row["status"] in ("staged", "delivered")
 
 
+def _ao_release_blocked(conn, att):
+    """D-58 release guard: an AO attempt whose spawn outcome is
+    unresolved must never have its slots freed — a session its
+    `ao spawn` may have created could still be live, or still be
+    created. Unresolved shapes: the attempt holds the per-AO-project
+    spawn lock (the claim->post-spawn-listing window; a coordinator
+    crash leaves the row so the hold ends only via operator
+    `scopepilot ao resolve`), or it has no recorded session id AND is
+    either quarantined or CLAIMED (runner='ao' — the spawn_worker CAS
+    marker; _undo_claim/_restore_claim_marker restore the pre-claim
+    value so unclaimed and undone attempts never match) in a
+    non-terminal, non-'reserved' state. The claimed clause covers a
+    parked quarantine escape — decisions.ask --retain-execution
+    rewrites quarantined->waiting_decision without releasing (F15):
+    the spawn stays unresolved whatever state parked it."""
+    if att["backend"] != "ao":
+        return False
+    if conn.execute(
+            "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+            (att["attempt_id"],)).fetchone() is not None:
+        return True
+    if att["external_handle"] is not None:
+        return False
+    if att["state"] == "quarantined":
+        return True
+    return (att["runner"] == "ao"
+            and att["state"] in ("running", "waiting_decision",
+                                 "cancelling"))
+
+
 def release_slots(conn, attempt_id):
+    att = conn.execute(
+        "SELECT attempt_id, backend, state, external_handle, runner"
+        " FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if att is not None and _ao_release_blocked(conn, att):
+        raise Conflict(
+            f"attempt {attempt_id}: unresolved AO spawn — slots stay "
+            f"held until operator resolution; run "
+            f"`scopepilot ao resolve {attempt_id}`")
     conn.execute(
         "UPDATE account_slots SET attempt_id=NULL WHERE attempt_id=?",
         (attempt_id,))

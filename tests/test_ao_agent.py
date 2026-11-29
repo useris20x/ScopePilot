@@ -2306,11 +2306,12 @@ def test_d44_cli_revoke_kills_recorded_session(env, fake_ao, tmp_path):
 
 def test_d44_cli_revoke_kills_novel_then_quarantines(
         env, fake_ao, tmp_path):
-    """F7: revoke on a NULL-handle attempt with a persisted spawn
-    snapshot kills every NOVEL session on its dedicated branch — but
-    still cannot release: `ao spawn` may be in flight or the daemon
-    may surface another session later. The attempt quarantines
-    retaining its slots; the revoke aborts, account stays active."""
+    """F7/D-58: revoke on a NULL-handle attempt with a persisted spawn
+    snapshot is REFUSED — the attempt quarantines retaining its slots
+    and the account stays active. Operator resolution replaces
+    guessing: no novel-session kill is attempted (a live session the
+    spawn may have created stays the operator's `ao resolve`
+    evidence), and a retry hits the same refusal."""
     from scopepilot import cli
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
@@ -2328,16 +2329,15 @@ def test_d44_cli_revoke_kills_novel_then_quarantines(
     assert att["state"] == "quarantined"
     assert free_slots(env, "a1") == 0
     kills = [c for c in fake_ao.calls() if c[:2] == ["session", "kill"]]
-    assert kills == [["session", "kill", "sess-orphan",
-                      "--project", "p1"]]
+    assert kills == []  # D-58: no kill-scan — operator resolves
     assert env.conn.execute(
         "SELECT COUNT(*) FROM events WHERE kind='ao.session_dead'"
-        " AND attempt_id=?", (att_id,)).fetchone()[0] == 1
+        " AND attempt_id=?", (att_id,)).fetchone()[0] == 0
     assert env.conn.execute(
         "SELECT lifecycle FROM accounts WHERE account_id='a1'"
     ).fetchone()[0] == "active"
-    # the killed session is no longer live — the quarantine waits on
-    # evidence, and a retry hits the same unresolved-outcome refusal
+    # the quarantine waits on evidence — a retry hits the same
+    # unresolved-outcome refusal
     assert cli.main(["--data-dir", env.data_dir,
                      "account", "revoke", "--id", "a1"]) == 2
     assert attempt(env, att_id)["state"] == "quarantined"

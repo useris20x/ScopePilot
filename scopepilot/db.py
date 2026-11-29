@@ -313,8 +313,21 @@ ALTER TABLE projects ADD COLUMN template_digest TEXT;
 ALTER TABLE projects ADD COLUMN sot_base_sha TEXT;
 """
 
+SCHEMA_V6 = """
+-- D-58: at most one `ao spawn` per AO project in flight. The row is
+-- inserted in the same transaction as the reserved->running claim and
+-- deleted only when the post-spawn listing resolves (bind or
+-- quarantine) or the claim is undone. A crash leaves the row for the
+-- operator `ao resolve` path.
+CREATE TABLE ao_spawn_lock (
+    project_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+);
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5}
+              5: SCHEMA_V5, 6: SCHEMA_V6}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
