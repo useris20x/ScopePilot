@@ -128,6 +128,7 @@ commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1517,7 +1518,19 @@ def _resolver_pid_ns():
     return _pid_ns_link("self")
 
 
-def _proc_mount_options():
+def _self_mountinfo():
+    """The resolver's ``/proc/self/mountinfo`` lines — read ONCE so a
+    mount appearing between two reads can never split the evidence a
+    view proof is computed from. None when the table is unreadable —
+    an unproven view."""
+    try:
+        with open("/proc/self/mountinfo", encoding="ascii") as f:
+            return f.readlines()
+    except OSError:
+        return None
+
+
+def _proc_mount_options(lines):
     """Super options of the procfs mounted at exactly ``/proc`` — the
     mountpoint every procfs read in this module goes through. The last
     matching mountinfo entry wins (overmounts). The mount root must be
@@ -1525,10 +1538,7 @@ def _proc_mount_options():
     ``/proc`` (a single task dir, ``/proc/sys``, ...) is a restricted
     view, not the real mount. None when the /proc mount cannot be
     identified as a root procfs at all — an unproven view."""
-    try:
-        with open("/proc/self/mountinfo", encoding="ascii") as f:
-            lines = f.readlines()
-    except OSError:
+    if lines is None:
         return None
     opts = None
     for line in lines:
@@ -1550,6 +1560,53 @@ def _proc_mount_options():
             continue
         opts = fields[sep + 3].split(",")
     return opts
+
+
+# kernel seq_escape() writes ' ', '\\t', '\\n' and '\\\\' as octal
+_MOUNTINFO_ESCAPES = re.compile(r"\\([0-7]{3})")
+
+
+def _proc_view_obstructed(lines):
+    """True when the ``/proc`` view cannot be trusted to expose every
+    task dir of its pid namespace — a missing ``/proc/<pid>`` must be
+    authoritative death evidence, so anything that can conceal or
+    forge a task dir fails closed (F6):
+
+    - a mount whose mountpoint is ``/proc/<pid>`` or below it — a
+      descendant overlay shadows that task's entries (stat, ns links)
+      while the whole-procfs root mount, the NSpid proof and the
+      namespace inode check all still pass;
+    - a SECOND mount over ``/`` — a covered mount still appears in
+      the table while lookups traverse the covering tree;
+    - a ``/proc`` or descendant mountpoint carrying kernel octal
+      escapes — its path cannot be compared safely;
+    - an unreadable table or a malformed row — an unproven view.
+
+    Mounts under ``/proc`` that cannot alias a task dir — non-numeric,
+    unescaped paths like ``/proc/sys/fs/binfmt_misc`` — do not
+    obstruct: no lookup for ``/proc/<pid>`` traverses them."""
+    if lines is None:
+        return True
+    root_mounts = 0
+    for line in lines:
+        fields = line.split()
+        try:
+            sep = fields.index("-")
+        except ValueError:
+            return True
+        if sep < 6 or sep + 3 >= len(fields):
+            return True
+        root, raw_mp = fields[3], fields[4]
+        mp = _MOUNTINFO_ESCAPES.sub(
+            lambda m: chr(int(m.group(1), 8)), raw_mp)
+        if mp == "/proc" or mp.startswith("/proc/"):
+            if "\\" in raw_mp or "\\" in root:
+                return True
+            if mp != "/proc" and mp[6:].split("/", 1)[0].isdigit():
+                return True
+        elif mp == "/":
+            root_mounts += 1
+    return root_mounts != 1
 
 
 def _self_nspid():
@@ -1586,11 +1643,19 @@ def _procfs_view_covers(recorded_ns):
       inode — this task's own namespace IS the recorded one;
     - the mount at ``/proc`` is a whole-procfs root mount without a
       restrictive hidepid — a subtree bind or restricted mount can
-      hide a live pid.
+      hide a live pid;
+    - NOTHING obstructs the task dirs: no descendant overlay at
+      ``/proc/<pid>`` or below it (a bind over a task dir conceals a
+      LIVE task's stat/ns files while every check above still
+      passes), no overmount of ``/`` (covered mounts stay listed
+      while lookups traverse the covering tree), no escaped or
+      malformed mountinfo paths — an uncertain view is never
+      evidence.
 
     A different pid namespace, a foreign/ancestor procfs (coincident
-    numeric pids included), a subtree bind, a restricted mount, an
-    unidentifiable view and a missing recorded namespace are all
+    numeric pids included), a subtree bind, a restricted mount, a
+    task-dir or ancestor overlay, an unreadable/malformed mountinfo,
+    an unidentifiable view and a missing recorded namespace are all
     unproven → not covered."""
     if not recorded_ns:
         return False
@@ -1599,8 +1664,9 @@ def _procfs_view_covers(recorded_ns):
         return False
     if _resolver_pid_ns() != recorded_ns:
         return False
-    opts = _proc_mount_options()
-    if opts is None:
+    lines = _self_mountinfo()
+    opts = _proc_mount_options(lines)
+    if opts is None or _proc_view_obstructed(lines):
         return False
     for opt in opts:
         if opt.startswith("hidepid") and opt != "hidepid=0":

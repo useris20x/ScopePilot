@@ -25,6 +25,7 @@ fails or a session still listed keeps quarantine and slots (F6/A2).
 The fake_ao/AO_BIN harness is reused via ``import test_ao_agent``
 (the way test_ao_spawn_lock.py and test_ao_integration.py do it).
 """
+import io
 import json
 import os
 import shutil
@@ -1332,7 +1333,10 @@ def test_gate_write_failure_after_delivery_retains_lock(env, fake_ao, tmp_path, 
 @pytest.mark.parametrize("view", ["different_ns", "restricted", "absent",
                                   "ancestor_procfs", "coincident_pid",
                                   "foreign_numbering", "unreadable_status",
-                                  "subtree_mount"])
+                                  "subtree_mount", "descendant_overlay",
+                                  "escaped_mount", "root_overmount",
+                                  "malformed_mountinfo",
+                                  "unreadable_mountinfo"])
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_unproven_procfs_view_retains_lock(
         env, fake_ao, tmp_path, monkeypatch, view, mode):
@@ -1345,9 +1349,13 @@ def test_unproven_procfs_view_retains_lock(
     NSpid — including one that keeps a COINCIDENT numeric pid for this
     task), a mount numbering this task under a foreign pid, an
     unreadable status, a restricted (hidepid) or subtree (non-root)
-    mount and a missing namespace all keep the lock and the slots —
-    the recorded processes then resolve normally once the view is
-    proven."""
+    mount, a DESCENDANT overlay at /proc/<pid> (conceals a live task's
+    entries while the root mount and every identity check still
+    pass), an escaped mountinfo path under /proc, a second mount over
+    / (covered mounts stay listed), a malformed or unreadable
+    mountinfo table and a missing namespace all keep the lock and the
+    slots — the recorded processes then resolve normally once the
+    view is proven."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
@@ -1360,11 +1368,13 @@ def test_unproven_procfs_view_retains_lock(
         (os.getpid(), ao_agent._pid_ns_link("self"), att_id))
     branch = _branch(att_id, head)
     tao._record_snapshot(env, att_id, branch)
+    proc_root = ("30 24 0:24 / /proc rw,nosuid,nodev,noexec,relatime"
+                 " - proc proc rw")
     seam = {"different_ns": ("_resolver_pid_ns", lambda: "pid:[1]"),
             "absent": ("_resolver_pid_ns", lambda: None),
             "restricted": ("_proc_mount_options",
-                           lambda: ["rw", "hidepid=2"]),
-            "subtree_mount": ("_proc_mount_options", lambda: None),
+                           lambda *_: ["rw", "hidepid=2"]),
+            "subtree_mount": ("_proc_mount_options", lambda *_: None),
             # an ancestor procfs numbers this task once per namespace
             # level — NSpid has multiple entries and coverage fails
             # even when the ancestor view coincidentally keeps THIS
@@ -1375,7 +1385,29 @@ def test_unproven_procfs_view_retains_lock(
                                lambda: [os.getpid(), os.getpid()]),
             "foreign_numbering": ("_self_nspid",
                                   lambda: [os.getpid() + 1]),
-            "unreadable_status": ("_self_nspid", lambda: None)}
+            "unreadable_status": ("_self_nspid", lambda: None),
+            # a whole root procfs mount plus a DESCENDANT mount over a
+            # task dir — the overlay shadows that task's entries while
+            # the /proc mount, NSpid and namespace checks all pass
+            "descendant_overlay": ("_self_mountinfo", lambda *_: [
+                proc_root,
+                "40 30 0:40 / /proc/424242 rw,relatime"
+                " - tmpfs tmpfs rw"]),
+            # an octal-escaped path under /proc cannot be compared —
+            # unproven
+            "escaped_mount": ("_self_mountinfo", lambda *_: [
+                proc_root,
+                "40 30 0:40 / /proc/hidden\\040dir rw,relatime"
+                " - tmpfs tmpfs rw"]),
+            # a second mount over / shadows the covered table entries
+            "root_overmount": ("_self_mountinfo", lambda *_: [
+                "20 0 0:20 / / rw,relatime - ext4 /dev/root rw",
+                proc_root,
+                "40 0 0:40 / / rw,relatime - tmpfs tmpfs rw"]),
+            # an unparseable or unreadable table is an unproven view
+            "malformed_mountinfo": ("_self_mountinfo",
+                                    lambda *_: ["junk without a dash"]),
+            "unreadable_mountinfo": ("_self_mountinfo", lambda *_: None)}
     attr, forged = seam[view]
     real = getattr(ao_agent, attr)
     monkeypatch.setattr(ao_agent, attr, forged)
@@ -1499,23 +1531,41 @@ def test_migrated_lock_releases_only_after_recorded_reboot(
 @pytest.mark.parametrize("field", ["boot_id", "observed_boot_id"])
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_realtime_jump_same_boot_never_releases(
-        env, fake_ao, tmp_path, mode, field):
-    """D-98/F8: no wall clock participates in reboot evidence — a huge
-    realtime correction within ONE boot can never release a lock. The
-    ScopePilot-recorded boot identity equals the current kernel
-    boot_id, so every timestamp in the row — the caller-supplied
-    claimed_at, a stale created_at, the advanced caller clock — is
-    irrelevant: same boot, still held."""
+        env, fake_ao, tmp_path, monkeypatch, mode, field):
+    """D-98/F8/F10: an ACTUAL large forward realtime correction within
+    ONE boot releases nothing. Here every ``time.time()`` read leaps
+    ~31 years ahead AND any ``/proc/stat`` btime lookup reports the
+    correspondingly shifted boot epoch — exactly the condition the
+    removed ``btime > created_at + 300`` inference released on. The
+    ScopePilot-recorded boot identity still equals the readable
+    current kernel boot_id, so the lock stays held: same boot, no
+    reboot, whatever any wall clock reports."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
+    pre_jump = time.time()
+    jump = 10 ** 9
     env.conn.execute(
         "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
         " spawn_pid=NULL, spawn_start=NULL, claimed_at='1', boot_id=NULL,"
         f" observed_boot_id=NULL, created_at=?, {field}=?"
         " WHERE attempt_id=?",
-        (str(time.time() + 10 ** 9), db._kernel_boot_id(), att_id))
+        (str(pre_jump), db._kernel_boot_id(), att_id))
+    # the realtime correction: every wall-clock read reports ~31
+    # years later while the kernel boot identity is unchanged
+    monkeypatch.setattr(time, "time", lambda: pre_jump + jump)
+    # and a kernel btime lookup — the removed fallback's input —
+    # reports the shifted boot epoch that made it infer a reboot
+    real_open = open
+
+    def fake_open(file, *args, **kwargs):
+        if file == "/proc/stat":
+            return io.StringIO(f"btime {int(pre_jump + jump)}\n")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setattr(io, "open", fake_open)
     env.clock.advance(10 ** 6)   # caller clock far past any old margin
     branch = _branch(att_id, head)
     tao._record_snapshot(env, att_id, branch)
@@ -1649,55 +1699,62 @@ def test_status_exposes_legacy_unknown_lock(
     assert st["legacy_locks"] == []
 
 
-@pytest.mark.parametrize("live_identity", ["owner", "spawn"])
+@pytest.mark.parametrize("field", ["boot_id", "observed_boot_id"])
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_reboot_inference_never_overrides_live_identity(
-        env, fake_ao, tmp_path, monkeypatch, live_identity, mode):
-    """D-97/D-98/F7: a recorded coordinator or child identity PROVEN
-    ALIVE retains the lock BEFORE any reboot inference is consulted,
-    in both resolve modes. This is the exact reported reproduction:
-    the real current PID/start/ns recorded, claimed_at='1', boot_id
-    NULL and an unreadable current kernel boot id — a reboot must
-    never be inferred past a demonstrably running process."""
+        env, fake_ao, tmp_path, field, mode):
+    """D-97/D-98/F7/F9: a recorded coordinator AND spawn child both
+    PROVEN ALIVE retain the lock against POSITIVE reboot evidence —
+    the recorded boot identity is readable AND different from the
+    current kernel boot_id, so the reboot inference is true here. If
+    the reboot check ran before the live-identity check this test
+    would release: the discriminating proof that liveness is checked
+    first, in both resolve modes."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
-    start = ao_agent._proc_start(os.getpid())
-    pid_ns = ao_agent._pid_ns_link("self")
-    assert start is not None and pid_ns is not None
-    if live_identity == "owner":
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        owner_start = ao_agent._proc_start(os.getpid())
+        child_start = ao_agent._proc_start(child.pid)
+        pid_ns = ao_agent._pid_ns_link("self")
+        assert (owner_start is not None and child_start is not None
+                and pid_ns is not None)
         env.conn.execute(
             "UPDATE ao_spawn_lock SET owner_pid=?, owner_start=?,"
-            " owner_pid_ns=?, spawn_pid=NULL, spawn_start=NULL"
+            " owner_pid_ns=?, spawn_pid=?, spawn_start=?,"
+            " spawn_pid_ns=?, claimed_at='1', boot_id=NULL,"
+            f" observed_boot_id=NULL, {field}='boot-before-restart'"
             " WHERE attempt_id=?",
-            (os.getpid(), start, pid_ns, att_id))
-    else:
-        env.conn.execute(
-            "UPDATE ao_spawn_lock SET owner_start='0', spawn_pid=?,"
-            " spawn_start=?, spawn_pid_ns=? WHERE attempt_id=?",
-            (os.getpid(), start, pid_ns, att_id))
-    env.conn.execute(
-        "UPDATE ao_spawn_lock SET claimed_at='1', boot_id=NULL"
-        " WHERE attempt_id=?", (att_id,))
-    # the current kernel boot id is unreadable AND the claim is
-    # backdated — the unsafe fallback would infer a reboot here
-    monkeypatch.setattr(ao_agent, "_kernel_boot_id", lambda: None)
-    branch = _branch(att_id, head)
-    tao._record_snapshot(env, att_id, branch)
-    if mode == "none":
-        tao.set_live_sessions(fake_ao, [])
-        kwargs = {"none": True}
-    else:
-        tao.set_live_sessions(fake_ao, [
-            tao.live_session("sess-late", branch=branch)])
-        kwargs = {"session_id": "sess-late"}
-    with pytest.raises(Conflict, match="in flight"):
-        ao_agent.resolve_attempt(
-            env.conn, att_id, now=env.clock.now(), **kwargs)
-    assert _lock_row(env.conn, att_id) is not None
-    assert tao.free_slots(env, "a1") == 0
-    assert tao.attempt(env, att_id)["external_handle"] is None
+            (os.getpid(), owner_start, pid_ns,
+             child.pid, child_start, pid_ns, att_id))
+        # the recorded boot identity IS stale — reboot evidence is
+        # positive — and yet the live owner/child must still hold
+        lock = env.conn.execute(
+            "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
+            (att_id,)).fetchone()
+        assert ao_agent._reboot_since_lock(lock)
+        branch = _branch(att_id, head)
+        tao._record_snapshot(env, att_id, branch)
+        if mode == "none":
+            tao.set_live_sessions(fake_ao, [])
+            kwargs = {"none": True}
+        else:
+            tao.set_live_sessions(fake_ao, [
+                tao.live_session("sess-late", branch=branch)])
+            kwargs = {"session_id": "sess-late"}
+        with pytest.raises(Conflict, match="still alive"):
+            ao_agent.resolve_attempt(
+                env.conn, att_id, now=env.clock.now(), **kwargs)
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+        assert tao.attempt(env, att_id)["external_handle"] is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
 
 
 @pytest.mark.parametrize("mode", ["none", "session"])
@@ -1826,3 +1883,65 @@ def test_real_foreign_procfs_view_retains_lock(tmp_path):
     # but the recorded host namespace is not the child's own — still
     # unproven, the lock would stay held
     assert out["host_covered"] is False
+
+
+def test_real_descendant_procfs_overlay_holds(tmp_path):
+    """D-98/F6 real boundary: inside a private mount namespace a REAL
+    bind mount over /proc/<live-pid> conceals that task's entries —
+    its stat file disappears while the whole-procfs root mount, the
+    NSpid proof and the namespace-inode check all still pass. The
+    view must then be unproven: the hidden LIVE task is neither
+    proven alive nor proven gone, so the lock stays held. Requires
+    rootless user+mount unshare — when the host forbids it or the
+    overlay cannot be established this test SKIPS and is never
+    counted as proof."""
+    if not shutil.which("unshare"):
+        pytest.skip("unshare(1) unavailable — real boundary not proven")
+    host_ns = ao_agent._pid_ns_link("self")
+    assert host_ns is not None
+    probe = (
+        "import ctypes, json, os, subprocess, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
+        "from scopepilot import ao_agent\n"
+        "ns, base = sys.argv[1], sys.argv[2]\n"
+        "sleepy = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "start = ao_agent._proc_start(sleepy.pid)\n"
+        "cover = os.path.join(base, 'cover')\n"
+        "os.makedirs(cover, exist_ok=True)\n"
+        "before = ao_agent._procfs_view_covers(ns)\n"
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
+        "rc = libc.mount(cover.encode(),\n"
+        "              f'/proc/{sleepy.pid}'.encode(),\n"
+        "              None, 4096, None)\n"      # MS_BIND
+        "hidden = (rc == 0\n"
+        "        and not os.path.exists(f'/proc/{sleepy.pid}/stat'))\n"
+        "print(json.dumps({\n"
+        " 'before': before,\n"
+        " 'established': hidden,\n"
+        " 'covered_after': ao_agent._procfs_view_covers(ns),\n"
+        " 'gone_after': ao_agent._process_gone(\n"
+        "     sleepy.pid, start or '0', ns),\n"
+        " 'alive_after': ao_agent._process_alive(\n"
+        "     sleepy.pid, start or '0', ns),\n"
+        "}))\n"
+        "sleepy.kill(); sleepy.wait()\n")
+    proc = subprocess.run(
+        ["unshare", "--user", "--map-root-user", "--mount",
+         sys.executable, "-c", probe, host_ns, str(tmp_path)],
+        capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        pytest.skip(
+            "host forbids user/mount unshare — real boundary not "
+            f"proven: {proc.stderr.strip()}")
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    if not out["established"]:
+        pytest.skip("a real descendant overlay over /proc/<pid> could "
+                    "not be established — boundary not proven")
+    # the covering view admits the host pid namespace before the
+    # overlay; after it, EVERY task-dir proof fails closed — the
+    # concealed LIVE task is neither alive-proven nor gone-proven
+    assert out["before"] is True
+    assert out["covered_after"] is False
+    assert out["gone_after"] is False
+    assert out["alive_after"] is False
