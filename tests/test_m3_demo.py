@@ -279,13 +279,17 @@ def test_ac4_subprocess_daemon_kill9_mid_run_and_restart_no_duplicates(env):
                              base=base)
         _finish(runner, handle,
                 json.dumps(report_for(att, candidate_sha=sha)))
-        _seed_pending_promotion(env, canon, base)
+        # D-99: a SIGSTOPped daemon can hold the SQLite write lock past
+        # the busy timeout — it must die (releasing the lock on exit)
+        # before the pending-promotion seed writes to the db. The seed
+        # still lands before the restart, preserving the crash window.
         proc.send_signal(signal.SIGKILL)
         assert proc.wait(timeout=15) == -signal.SIGKILL
         proc.communicate()
         # SIGKILL skipped the finally: the stale pid file is left behind,
         # but the kernel released the flock on fd close
         assert os.path.exists(pid_file)
+        _seed_pending_promotion(env, canon, base)
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGKILL)

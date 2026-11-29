@@ -374,8 +374,75 @@ WHERE kind='owner.report' AND json_valid(payload)
 ORDER BY event_id
 """
 
+# D-108: explicit owner holds. A hold row is created when a revision
+# starts waiting on the owner (hold_id, revision_id, generation,
+# created_at, released_at NULL, ended_at NULL); generation is one more
+# than the highest previous generation for that revision, and a released
+# or ended hold is never reused. Each owner question binds exactly one
+# hold_id on its decisions row at creation — immutable — or none
+# (dispatch-bound spend questions, unbound legacy rows). released_at is
+# set exactly once, by compare-and-set, when every question bound to the
+# hold is answered; ended_at marks a hold whose wait episode ended any
+# other way — including a status transition the coordinator did not
+# perform, which is why the hold-ending rules live in triggers on tasks:
+# every 'waiting' exit ends the live holds of that revision no matter
+# which code path (or manual update) moved it. Trigger-ended holds record
+# wall-clock time; coordinator-ended holds record the logical clock.
+# Statements are a list because trigger bodies contain semicolons.
+SCHEMA_V9 = [
+    """CREATE TABLE holds (
+        hold_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        task_revision INTEGER NOT NULL,
+        revision_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        released_at REAL,
+        ended_at REAL
+    )""",
+    """CREATE INDEX idx_holds_revision
+        ON holds(project_id, task_id, task_revision, released_at)""",
+    "ALTER TABLE decisions ADD COLUMN hold_id INTEGER",
+    """CREATE TRIGGER holds_end_on_leave_waiting
+    AFTER UPDATE OF status ON tasks
+    FOR EACH ROW
+    WHEN OLD.status = 'waiting' AND NEW.status <> 'waiting'
+    BEGIN
+        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        WHERE project_id = OLD.project_id
+          AND task_id = OLD.task_id
+          AND task_revision = OLD.task_revision
+          AND released_at IS NULL AND ended_at IS NULL;
+    END""",
+    """CREATE TRIGGER holds_end_on_drop_waiting
+    AFTER DELETE ON tasks
+    FOR EACH ROW
+    WHEN OLD.status = 'waiting'
+    BEGIN
+        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        WHERE project_id = OLD.project_id
+          AND task_id = OLD.task_id
+          AND task_revision = OLD.task_revision
+          AND released_at IS NULL AND ended_at IS NULL;
+    END""",
+    # D-113: the ONLY legacy adoption path is this migration — exactly
+    # one generation-1 hold for each revision already waiting when it
+    # runs, in the same transaction. Existing legacy questions stay
+    # unbound; a question asked later binds this live hold through the
+    # normal D-108 joint-custody path.
+    """INSERT INTO holds (project_id, task_id, task_revision,
+                         revision_id, generation, created_at,
+                         released_at, ended_at)
+       SELECT project_id, task_id, task_revision,
+              task_id || ':' || task_revision, 1,
+              unixepoch('now', 'subsec'), NULL, NULL
+       FROM tasks WHERE status = 'waiting'""",
+]
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
+              9: SCHEMA_V9}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
@@ -408,7 +475,10 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
         for version in sorted(MIGRATIONS):
             if version in applied:
                 continue
-            for stmt in MIGRATIONS[version].split(";"):
+            stmts = MIGRATIONS[version]
+            if isinstance(stmts, str):
+                stmts = stmts.split(";")
+            for stmt in stmts:
                 if stmt.strip():
                     conn.execute(stmt)
             conn.execute(

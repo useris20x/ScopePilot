@@ -7,7 +7,7 @@ import pytest
 
 from scopepilot import autopilot, contracts, decisions, notify, scheduler
 from scopepilot.db import connect, migrate, tx
-from scopepilot.errors import FenceError
+from scopepilot.errors import Conflict, FenceError
 from scopepilot.policy import load_policy
 from helpers import (attempt_row, exact, free_account_slots, make_account,
                      make_project, make_task, task_row)
@@ -36,7 +36,8 @@ def test_route_and_spend(db, tmp_path):
     db.execute("UPDATE projects SET spend_limit_usd=10 WHERE project_id='p'")
     under = ask(db, "spend_over_limit", projected_spend_usd=10)
     over = ask(db, "spend_over_limit", projected_spend_usd=10.01)
-    design = ask(db, "design_flaw")
+    _task_rev(db, 't', 1, 'eligible')
+    design = ask(db, "design_flaw", affected_tasks=['t'])
     assert db.execute("SELECT status FROM decisions WHERE question_id=?", (under,)).fetchone()[0] == "defaulted"
     lines = [json.loads(x) for x in (tmp_path / 'outbox/owner.jsonl').read_text().splitlines()]
     assert {x['question_id'] for x in lines} == {over, design}
@@ -58,7 +59,8 @@ def test_command_failure_and_retry(db, tmp_path):
     script.write_text("import pathlib,sys\np=pathlib.Path(sys.argv[1])\nif not p.exists(): sys.exit(1)\np.write_text(sys.stdin.read())\n")
     policy = {"notification_command": [sys.executable, str(script), str(output)]}
     db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps(policy),))
-    q = ask(db, 'design_flaw')
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
     row = db.execute("SELECT * FROM notifications").fetchone()
     assert row['status'] == 'pending' and row['last_error'] and row['attempts'] == 1
     output.touch()
@@ -81,7 +83,12 @@ def test_project_isolation_and_quarantine_hold(db):
         db.execute("INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES (?,1,?,'1','1','x','worker','fake','x','in_progress','0')", (task, project))
         db.execute("INSERT INTO attempts (attempt_id,project_id,task_id,task_revision,role,backend,state,created_at,updated_at) VALUES (?,?,?,1,'worker','fake',?,'0','0')", (task, project, task, 'quarantined' if task == 'held' else 'running'))
     db.execute("INSERT INTO worker_slots VALUES (0,'own'),(1,'held')")
-    q = ask(db, 'design_flaw', affected_tasks=['own', 'foreign', 'held'])
+    # D-99: an owner question takes exactly one subject task — a
+    # multi-task design_flaw ask is refused rather than silently
+    # granted multiple subjects
+    with pytest.raises(ValueError):
+        ask(db, 'design_flaw', affected_tasks=['own', 'foreign'])
+    q = ask(db, 'design_flaw', affected_tasks=['own'])
     assert dict(db.execute("SELECT attempt_id,state FROM attempts").fetchall()) == {'own': 'quarantined', 'foreign': 'running', 'held': 'quarantined'}
     assert [r[0] for r in db.execute('SELECT attempt_id FROM worker_slots ORDER BY ordinal')] == ['own', 'held']
     decisions.answer(db, q, text='ok', answered_by='owner', now=2)
@@ -147,7 +154,8 @@ def test_invalid_timeout_and_single_retry_per_tick(env, timeout):
 def test_command_timeout_is_recorded_and_retried(db):
     policy = {'notification_command': [sys.executable, '-c', 'import time; time.sleep(1)'], 'notification_timeout_s': 0.02}
     db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps(policy),))
-    ask(db, 'design_flaw')
+    _task_rev(db, 't', 1, 'eligible')
+    ask(db, 'design_flaw', affected_tasks=['t'])
     row = db.execute('SELECT status,attempts,last_error FROM notifications').fetchone()
     assert row[0] == 'pending' and row[1] == 1 and 'timed out' in row[2]
     notify.retry(db, now=2, project_id='p')
@@ -159,7 +167,8 @@ def test_command_receiver_must_deduplicate_after_crash(db, tmp_path):
     script = tmp_path / 'sink.py'
     script.write_text("import json,os,pathlib,sys\np=pathlib.Path(sys.argv[1])\nwith p.open('a') as f: f.write(json.dumps([json.load(sys.stdin),os.environ.get('SCOPEPILOT_NOTIFY_ID')])+'\\n')\n")
     db.execute("UPDATE projects SET policy=? WHERE project_id='p'", (json.dumps({'notification_command': [sys.executable, str(script), str(output)]}),))
-    ask(db, 'design_flaw')
+    _task_rev(db, 't', 1, 'eligible')
+    ask(db, 'design_flaw', affected_tasks=['t'])
     # Model a crash after the receiver acts and before the delivered commit.
     db.execute("UPDATE notifications SET status='pending', delivered_at=NULL")
     notify.retry(db, now=2)
@@ -408,11 +417,14 @@ def _assert_all_fences_stale(conn, task_id):
         assert att["fence"] != fences[att["task_revision"]], att
 
 
-def test_owner_hold_fences_live_attempt_on_every_revision(db):
-    """M6C-F2: a hold fences every live attempt of the task, each on its
-    own revision row — never just the newest. An attempt left unfenced
-    on the current revision keeps submission authority while the owner
-    is still deciding."""
+def test_owner_hold_is_exactly_its_subject_revision(db):
+    """M6C-F2 + D-104: the question's hold is exactly its subject — the
+    task's current revision. Its live attempts are fenced on that
+    revision's own row and quarantined, so the held revision never
+    accepts a late submission while the owner decides. Every other
+    revision and its attempts are untouched: the question owns no hold
+    on them and binding them would strand them with no question able
+    to release them."""
     _task_rev(db, 't', 1, 'in_progress', fence=20)
     _task_rev(db, 't', 2, 'in_progress', fence=10)
     # the current-revision attempt is the older one; a stale-revision
@@ -421,28 +433,33 @@ def test_owner_hold_fences_live_attempt_on_every_revision(db):
     _attempt_rev(db, 'old-live', 't', 1, 'running', fence=20, created='2')
     ask(db, 'design_flaw', affected_tasks=['t'])
     states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
-    assert states == {'cur-live': 'quarantined', 'old-live': 'quarantined'}
-    _assert_all_fences_stale(db, 't')
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
-    # the held task can never accept a late submission on any revision
+    assert states == {'cur-live': 'quarantined', 'old-live': 'running'}
+    fences = _fences(db, 't')
+    assert fences[2] != 10          # subject revision fenced
+    assert fences[1] == 20          # unrelated revision untouched
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
+    # the held revision can never accept a late submission
     with pytest.raises(FenceError):
         scheduler.submit_candidate(db, attempt_id='cur-live',
                                    candidate_sha='0' * 40,
                                    idempotency_key='late', now=2)
 
 
-def test_answer_resumes_only_current_revision(db):
-    """M6C-F2: an owner answer releases the current revision only. A
-    superseded revision stays parked — reviving it to 'eligible' makes
-    a dispatchable zombie whose attempts can never submit."""
+def test_answer_touches_only_the_subject_revision(db):
+    """M6C-F2 + D-104: the question parks only its subject — the held
+    current revision — and its answer releases exactly that revision.
+    The older revision is unrelated: never parked, never resumed, and
+    its running attempt keeps its own contract throughout."""
     _task_rev(db, 't', 1, 'in_progress', fence=101)
     _task_rev(db, 't', 2, 'in_progress', fence=202)
     _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
     _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
     q = ask(db, 'design_flaw', affected_tasks=['t'])
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
     decisions.answer(db, q, text='ok', answered_by='owner', now=2)
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'eligible'}
+    states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
+    assert states == {'a1': 'running', 'a2': 'quarantined'}
 
 
 def test_answer_never_revives_superseded_revision(env):
@@ -545,22 +562,24 @@ def test_revision_scoped_hold_stays_in_project(db):
         _task_rev(db, 'fx', rev, 'in_progress', project='other', fence=rev)
         _attempt_rev(db, f'f{rev}', 'fx', rev, 'running', project='other',
                      fence=rev, created=str(rev))
-    ask(db, 'design_flaw', affected_tasks=['t', 'fx'])
+    ask(db, 'design_flaw', affected_tasks=['t'])
     own = dict(db.execute(
         "SELECT attempt_id,state FROM attempts WHERE project_id='p'"))
     foreign = dict(db.execute(
         "SELECT attempt_id,state FROM attempts WHERE project_id='other'"))
-    assert own == {'a1': 'quarantined', 'a2': 'quarantined'}
+    assert own == {'a1': 'running', 'a2': 'quarantined'}
     assert foreign == {'f1': 'running', 'f2': 'running'}
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    # only the subject revision (current r2) is parked — r1 untouched
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
     assert _rev_status(db, 'fx', 'other') == \
         {1: 'in_progress', 2: 'in_progress'}
 
 
-def test_concurrent_asks_fence_each_live_attempt_once(db, tmp_path):
+def test_concurrent_asks_share_the_subject_without_refencing(db, tmp_path):
     """Two questions racing on the same multi-revision task serialize on
-    the write lock: each live attempt is fenced exactly once and the
-    second ask re-parks nothing."""
+    the write lock: both bind the one current revision — the second
+    takes joint custody under the first's open hold — and its attempts
+    are fenced exactly once. The unrelated revision is never touched."""
     _task_rev(db, 't', 1, 'in_progress', fence=101)
     _task_rev(db, 't', 2, 'in_progress', fence=202)
     _attempt_rev(db, 'a1', 't', 1, 'running', fence=101)
@@ -582,10 +601,11 @@ def test_concurrent_asks_fence_each_live_attempt_once(db, tmp_path):
         "SELECT question_id FROM decisions WHERE status='open'")}
     assert open_qs == {q1, q2}
     states = dict(db.execute("SELECT attempt_id,state FROM attempts"))
-    assert states == {'a1': 'quarantined', 'a2': 'quarantined'}
-    # exactly one fence bump per revision across both racing holds
-    assert db.execute("SELECT count(*) FROM fences").fetchone()[0] == 2
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    assert states == {'a1': 'running', 'a2': 'quarantined'}
+    # exactly one fence bump across both racing holds — the shared
+    # subject's revision only
+    assert db.execute("SELECT count(*) FROM fences").fetchone()[0] == 1
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
 
 
 # ------------------------------------------- M6C-F2: held-revision identity
@@ -615,18 +635,27 @@ def test_held_revisions_recorded_with_the_question(db):
     _task_rev(db, 't', 1, 'in_progress', fence=101)
     _task_rev(db, 't', 2, 'in_progress', fence=202)
     _task_rev(db, 'u', 1, 'deferred')          # terminal: never held
-    q = ask(db, 'design_flaw', affected_tasks=['t', 'u', 'ghost'])
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
     row = db.execute(
         "SELECT payload FROM events WHERE kind='decision.asked'"
         " AND json_extract(payload,'$.question_id')=?", (q,)).fetchone()
-    held = json.loads(row["payload"])["held_revisions"]
-    assert held == {'t': [1, 2], 'u': [], 'ghost': []}
+    payload = json.loads(row["payload"])
+    # D-104: the question parks exactly its subject — the held current
+    # revision — recorded as a single scalar id, never a set; the
+    # unrelated r1 and the terminal 'u' revision are untouched
+    assert payload["held_revisions"] == {'t': [2]}
+    assert payload["subject"] == {"kind": "revision", "id": "t:2"}
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
+    assert _rev_status(db, 'u') == {1: 'deferred'}
 
 
 def test_held_binding_survives_restart(tmp_path):
     """The question → held-revision binding is durable: a coordinator
     restart between ask and answer cannot turn it into a guess that
-    resumes a same-timestamp successor the question never held."""
+    resumes a same-timestamp successor the question never held. Under
+    D-99 the independently waiting r2 is bound to nothing: no question
+    answer can release it — only the coordinator's own resume
+    authority (a routine 'resume' default) can."""
     conn = connect(str(tmp_path))
     migrate(conn)
     conn.execute("INSERT INTO projects (project_id,owner,goal_revision,"
@@ -644,12 +673,19 @@ def test_held_binding_survives_restart(tmp_path):
     try:
         decisions.answer(conn2, q, text='ok', answered_by='owner', now=2)
         assert _rev_status(conn2, 't') == {1: 'waiting', 2: 'waiting'}
-        # and the held revision itself is still releasable: q3 asks and
-        # holds what is left, its answer resumes it
+        # r2 waited under no open hold, so a later question's subject
+        # is the task — waiting never creates a revision binding — and
+        # answering it can release nothing (D-104)
         q3 = decisions.ask(conn2, project_id='p',
                            decision_class='design_flaw', owner='o',
                            affected_tasks=['t'], now=3)
         decisions.answer(conn2, q3, text='go', answered_by='owner', now=4)
+        assert _rev_status(conn2, 't') == {1: 'waiting', 2: 'waiting'}
+        # the coordinator's own resume authority releases the current
+        # revision — it is bound to no unanswered hold
+        decisions.ask(conn2, project_id='p', decision_class='technical',
+                      owner='o', default_action='resume',
+                      affected_tasks=['t'], now=5)
         assert _rev_status(conn2, 't') == {1: 'waiting', 2: 'eligible'}
     finally:
         conn2.close()
@@ -670,9 +706,9 @@ def test_unbound_answer_releases_nothing(db):
     """M6C-F2 correction: an open decision with no recorded binding —
     a legacy row, a migrated row, a scheduler-escalated spend question —
     cannot prove it held any revision, so answering it releases nothing
-    and the task stays held fail-closed. Recovery is a fresh bound
-    question: it adopts the still-waiting revision and its answer
-    releases it."""
+    and the task stays held fail-closed. D-113: there is no ask-time
+    adoption — a fresh question on the hold-less wait binds nothing,
+    and the coordinator's own close authority is the remaining exit."""
     _task_rev(db, 't', 1, 'waiting', created='0')
     _insert_open_decision(db, 'Q-legacy')
     assert [r[0] for r in db.execute(
@@ -681,8 +717,9 @@ def test_unbound_answer_releases_nothing(db):
     decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner', now=2)
     assert _rev_status(db, 't') == {1: 'waiting'}
     q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "task", "id": "t"}
     decisions.answer(db, q, text='go', answered_by='owner', now=3)
-    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _rev_status(db, 't') == {1: 'waiting'}
 
 
 def test_unbound_answer_identical_timestamps_releases_nothing(db):
@@ -708,8 +745,10 @@ def test_legacy_question_never_resumes_later_revision(db):
 def test_open_unbound_question_holds_later_revision(db):
     """An open unbound question fails closed on every revision of its
     affected task — including one created after it was asked: a bound
-    question's answer cannot release the revision while it is open, and
-    answering the unbound question itself releases nothing."""
+    question's answer cannot release the revision while it is open.
+    Answering the unbound question releases nothing itself (D-108): its
+    unprovable hold is retained, and D-113 leaves no ask-time adoption —
+    the coordinator's close authority is the remaining exit."""
     _insert_open_decision(db, 'Q-spend', cls='spend_over_limit',
                           created='1')
     _task_rev(db, 't', 1, 'in_progress', fence=101, created='2')
@@ -721,11 +760,20 @@ def test_open_unbound_question_holds_later_revision(db):
     decisions.answer(db, q2, text='x', answered_by='owner', now=6)
     assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
     decisions.answer(db, 'Q-spend', text='x', answered_by='owner', now=7)
+    # the unbound answer can never release anything: r2's hold is spent
+    # and its retained latch keeps both revisions waiting
     assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
-    # once no unbound question is open, a fresh bound question releases
+    # r1 is superseded by r2: answering its bound question still never
+    # revives it — the release rule never resurrects a zombie
+    decisions.answer(db, q1, text='x', answered_by='owner', now=8)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    # D-113: r2 is already waiting under no live hold, so a fresh
+    # question is never adopted — it binds nothing and can never
+    # release anything; the retained latch keeps both revisions held
     q3 = ask(db, 'design_flaw', affected_tasks=['t'])
-    decisions.answer(db, q3, text='go', answered_by='owner', now=8)
-    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+    assert _subject_of(db, q3) == {"kind": "task", "id": "t"}
+    decisions.answer(db, q3, text='x', answered_by='owner', now=9)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
 
 
 def test_newer_question_releases_its_revision_while_earlier_open(db):
@@ -758,11 +806,12 @@ def test_second_question_co_holds_already_waiting_revision(db):
 
 
 def test_open_unbound_question_still_holds_earlier_revision(db):
-    """An open question with no recorded binding (scheduler spend
-    escalation shape) fails closed on the whole task: answering the
-    bound question cannot release the revision while it is open, and
-    answering the unbound question itself releases nothing — the
-    revision stays held until a fresh bound question releases it."""
+    """An open question with no recorded binding fails closed on the
+    whole task: answering the bound question cannot release the
+    revision while it is open. Answering the unbound question releases
+    nothing itself (D-108): its unprovable hold is retained. D-113:
+    the hold-less wait is never adopted at ask time — the coordinator's
+    own close authority discharges the retained latch."""
     _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
     q1 = ask(db, 'design_flaw', affected_tasks=['t'])
     _insert_open_decision(db, 'Q-spend', cls='spend_over_limit', created='2')
@@ -773,10 +822,27 @@ def test_open_unbound_question_still_holds_earlier_revision(db):
     decisions.answer(db, q1, text='x', answered_by='owner', now=3)
     assert _rev_status(db, 't') == {1: 'waiting'}
     decisions.answer(db, 'Q-spend', text='x', answered_by='owner', now=4)
+    # the unbound answer can never release anything: the retained
+    # latch keeps the revision waiting and stays visible
     assert _rev_status(db, 't') == {1: 'waiting'}
+    assert 'Q-spend' in {r['question_id'] for r in
+                         decisions.pending(db, 'p')}
+    # D-113: a fresh question on the hold-less wait is never adopted —
+    # it binds nothing and can never release; the revision stays held
+    # and the retained row stays visible
     q3 = ask(db, 'design_flaw', affected_tasks=['t'])
-    decisions.answer(db, q3, text='go', answered_by='owner', now=5)
-    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _subject_of(db, q3) == {"kind": "task", "id": "t"}
+    decisions.answer(db, q3, text='x', answered_by='owner', now=5)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert 'Q-spend' in {r['question_id'] for r in
+                         decisions.pending(db, 'p')}
+    # the remaining exit is the coordinator's own close authority,
+    # which discharges the retained latch
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-spend'"
+    ).fetchone()[0] == 'answered'
 
 
 def test_deadline_default_resume_is_revision_bounded(db):
@@ -833,15 +899,16 @@ def test_concurrent_answers_converge_on_held_revisions(db, tmp_path):
 # what it held. Answering it releases nothing, but the answer alone must
 # not erase the hold: the row keeps its fail-closed grip, stays listed
 # in the owner questions, and a later automatic resume stays blocked
-# until a question with an explicit binding releases the revision.
+# until the revision leaves 'waiting' (D-113: a hold-less wait is never
+# adopted — the coordinator's close authority is the remaining exit).
 
 def test_answered_unbound_hold_stays_visible_and_blocks_auto_resume(db):
     """M6C-REVISIONS/F1: answering an unbound legacy question records
     the answer yet retains the fail-closed hold — the task stays
     waiting, the question stays visible to the owner, and a later
-    automatic 'resume' cannot release the revision. A bound question's
-    answer is the recovery path: it releases the revision and resolves
-    the retained hold."""
+    automatic 'resume' cannot release the revision. D-113: the
+    hold-less wait is never adopted by a later question — the
+    coordinator's own close authority is the remaining exit."""
     _task_rev(db, 't', 1, 'waiting', created='0')
     _insert_open_decision(db, 'Q-legacy')
     decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
@@ -854,11 +921,18 @@ def test_answered_unbound_hold_stays_visible_and_blocks_auto_resume(db):
     # an automatic resume carries no binding: the retained hold blocks
     ask(db, 'technical', default_action='resume', affected_tasks=['t'])
     assert _rev_status(db, 't') == {1: 'waiting'}
-    # a bound owner question is the recovery path: answering it
-    # releases the bound revision and discharges the retained hold
+    # D-113: a fresh owner question on the hold-less wait binds
+    # nothing — its answer can never release the revision
     q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "task", "id": "t"}
     decisions.answer(db, q, text='go', answered_by='owner', now=3)
-    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert 'Q-legacy' in {r['question_id'] for r in
+                          decisions.pending(db, 'p')}
+    # the coordinator's own close authority ends the wait and
+    # discharges the retained latch
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
     assert db.execute(
         "SELECT status FROM decisions WHERE question_id='Q-legacy'"
     ).fetchone()[0] == 'answered'
@@ -881,10 +955,12 @@ def test_retained_hold_never_binds_by_equal_timestamp(db):
 
 
 def test_retained_hold_overlapping_questions(db):
-    """Overlapping holds: a live unbound question blocks a bound
-    release while it is unanswered; once answered its retained hold
-    still stops an automatic resume but discharges on the next
-    explicit bound release, which also resolves the legacy row."""
+    """Overlapping holds, unbound answered last: a live unbound
+    question blocks a bound release while it is unanswered; answering
+    it last releases nothing itself (D-108) — its unprovable hold is
+    retained. D-113: the hold-less wait is never adopted — a fresh
+    question binds nothing, and the coordinator's own close authority
+    is the remaining exit."""
     _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
     _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='0')
     q1 = ask(db, 'design_flaw', affected_tasks=['t'])
@@ -894,16 +970,23 @@ def test_retained_hold_overlapping_questions(db):
     assert _rev_status(db, 't') == {1: 'waiting'}
     decisions.answer(db, 'Q-legacy', text='x', answered_by='owner',
                      now=4)
+    # the unbound answer can never release anything: the retained
+    # latch keeps the revision waiting
     assert _rev_status(db, 't') == {1: 'waiting'}
-    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
-    assert _rev_status(db, 't') == {1: 'waiting'}
+    # D-113: no adoption — a fresh question on the hold-less wait
+    # binds nothing and can never release it
     q2 = ask(db, 'design_flaw', affected_tasks=['t'])
-    decisions.answer(db, q2, text='go', answered_by='owner', now=5)
-    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _subject_of(db, q2) == {"kind": "task", "id": "t"}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=5)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # the coordinator's close authority ends the wait and discharges
+    # the retained latch
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
     assert db.execute(
         "SELECT status FROM decisions WHERE question_id='Q-legacy'"
     ).fetchone()[0] == 'answered'
-    # the release never restores the fenced attempt's submission
+    # the close never restores the fenced attempt's submission
     # authority or lifts its quarantine
     assert db.execute("SELECT state FROM attempts WHERE attempt_id='a1'"
                       ).fetchone()[0] == 'quarantined'
@@ -977,11 +1060,15 @@ def test_deadline_defaulted_unbound_row_retains_hold(db):
     ask(db, 'technical', default_action='resume', affected_tasks=['t'])
     assert _rev_status(db, 't') == {1: 'waiting'}
     assert decisions.apply_due_defaults(db, now=11) == []
-    # a bound release discharges the retained default with its
-    # 'defaulted' provenance intact
+    # D-113: no adoption — a fresh question on the hold-less wait
+    # binds nothing and releases nothing; the coordinator's close
+    # authority discharges the retained default with its 'defaulted'
+    # provenance intact
     q = ask(db, 'design_flaw', affected_tasks=['t'])
     decisions.answer(db, q, text='go', answered_by='owner', now=12)
-    assert _rev_status(db, 't') == {1: 'eligible'}
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
     assert db.execute(
         "SELECT status FROM decisions WHERE question_id='Q-dd'"
     ).fetchone()[0] == 'defaulted'
@@ -1018,3 +1105,362 @@ def test_concurrent_answer_and_auto_resume_keep_retained_hold(
     assert _rev_status(db, 't') == {1: 'waiting'}
     assert 'Q-legacy' in {r['question_id'] for r in
                           decisions.pending(db, 'p')}
+
+
+# ----------------------------- D-99: exact subject binding regressions
+
+def test_answer_without_now_timestamps_and_refuses_repeat(db):
+    """M6C-REVISIONS/F3 (D-99): the answer timestamp is mandatory and
+    defaults to the real clock when now is omitted, and the
+    compare-and-set write makes a repeat answer refuse while the first
+    is preserved — previously an omitted now left answered_at NULL so
+    a second answer silently overwrote the first."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='0')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='first', answered_by='owner')
+    row = db.execute(
+        "SELECT answer,answered_by,answered_at,status FROM decisions"
+        " WHERE question_id=?", (q,)).fetchone()
+    assert row["answered_at"] is not None
+    assert (row["answer"], row["answered_by"], row["status"]) == \
+        ('first', 'owner', 'answered')
+    with pytest.raises(Conflict):
+        decisions.answer(db, q, text='second', answered_by='owner')
+    row2 = db.execute(
+        "SELECT answer,answered_at FROM decisions WHERE question_id=?",
+        (q,)).fetchone()
+    assert (row2["answer"], row2["answered_at"]) == \
+        ('first', row["answered_at"])
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_unbound_answer_without_now_retains_hold_and_refuses_repeat(
+        db):
+    """M6C-REVISIONS/F3 (D-99): the omitted-now path keeps the
+    fail-closed retained hold — the real-clock timestamp is recorded,
+    the row stays open holding the waiting revision, and a repeat
+    answer is refused instead of overwriting the first."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner')
+    row = db.execute(
+        "SELECT status,answered_at FROM decisions"
+        " WHERE question_id='Q-legacy'").fetchone()
+    assert row["status"] == 'open'
+    assert row["answered_at"] is not None
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    with pytest.raises(Conflict):
+        decisions.answer(db, 'Q-legacy', text='changed',
+                         answered_by='owner')
+    assert db.execute(
+        "SELECT answer FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'ok'
+    # D-113: a fresh question on the hold-less wait binds nothing —
+    # the retained latch keeps it held
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='go', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_answer_never_binds_independently_waiting_revision(db):
+    """M6C-REVISIONS-F2 + D-104: waiting alone creates no binding. The
+    current revision r2 is already 'waiting' under no open hold, so a
+    new question's subject is the task itself — it neither binds r2
+    nor substitutes the older live r1 (a non-current subject could
+    never be released). It parks nothing, and its answer releases
+    nothing; only the coordinator's own resume authority frees the
+    independently waiting revision."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='0')
+    _task_rev(db, 't', 2, 'waiting', created='0')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "task", "id": "t"}
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
+    assert db.execute("SELECT state FROM attempts"
+                      " WHERE attempt_id='a1'").fetchone()[0] == 'running'
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'waiting'}
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'in_progress', 2: 'eligible'}
+
+
+def _subject_of(db, qid):
+    row = db.execute(
+        "SELECT payload FROM events WHERE kind='decision.asked'"
+        " AND json_extract(payload,'$.question_id')=?", (qid,)).fetchone()
+    return json.loads(row["payload"])["subject"]
+
+
+def test_owner_question_subject_is_single_scalar_id(db):
+    """D-99/D-104: every newly created owner question carries exactly
+    one fixed subject — a stable kind plus a single non-null scalar
+    id, never a set. A design-flaw question's subject is the held
+    current revision; a spend question's is the dispatch it gates —
+    the refused-dispatch identity, or its own question id for a manual
+    ask naming none."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='1')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "revision", "id": "t:2"}
+    db.execute(
+        "UPDATE projects SET spend_limit_usd=5 WHERE project_id='p'")
+    qs = ask(db, 'spend_over_limit', affected_tasks=['t'],
+             projected_spend_usd=9)
+    assert _subject_of(db, qs) == {"kind": "dispatch", "id": qs}
+    qsr = ask(db, 'spend_over_limit', affected_tasks=['t'],
+              projected_spend_usd=9, authority_ref='ref:1')
+    assert _subject_of(db, qsr) == {"kind": "dispatch", "id": "ref:1"}
+    for qid in (q, qs, qsr):
+        subject = _subject_of(db, qid)
+        assert isinstance(subject["kind"], str)
+        assert isinstance(subject["id"], (str, int))
+
+
+def test_owner_question_rejects_ambiguous_multi_task_subject(db):
+    """D-99/D-104: a question has exactly one subject. A design_flaw
+    ask naming two tasks cannot pick one revision subject without
+    ambiguity, and one naming a task that does not exist has no
+    subject at all — both refused rather than recording a null or
+    arbitrary subject id. A terminal or independently waiting current
+    revision leaves the task itself as the subject; no task named
+    leaves the project."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _task_rev(db, 'u', 1, 'in_progress', fence=201, created='0')
+    _task_rev(db, 'x', 1, 'closed', created='0')
+    _task_rev(db, 'y', 1, 'waiting', created='0')
+    for tasks in (['t', 'u'], ['ghost']):
+        with pytest.raises(ValueError):
+            ask(db, 'design_flaw', affected_tasks=tasks)
+    assert _subject_of(db, ask(db, 'design_flaw')) == \
+        {"kind": "project", "id": "p"}
+    assert _subject_of(db, ask(db, 'design_flaw',
+                               affected_tasks=['x'])) == \
+        {"kind": "task", "id": "x"}
+    assert _subject_of(db, ask(db, 'design_flaw',
+                               affected_tasks=['y'])) == \
+        {"kind": "task", "id": "y"}
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "revision", "id": "t:1"}
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # the non-revision subjects parked nothing anywhere
+    assert _rev_status(db, 'u') == {1: 'in_progress'}
+    assert _rev_status(db, 'x') == {1: 'closed'}
+    assert _rev_status(db, 'y') == {1: 'waiting'}
+
+
+def test_same_subject_release_is_order_independent(db):
+    """D-99/F4: two questions sharing the same revision subject —
+    q2 takes joint custody of the revision q1 parked — release only
+    once both are answered, in either order. This is the reverse of
+    test_second_question_co_holds_already_waiting_revision."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q1) == _subject_of(db, q2) == \
+        {"kind": "revision", "id": "t:1"}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, q1, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_different_subject_answer_releases_nothing(db):
+    """D-99: a revision releases only by questions whose subject is
+    that revision id. Answering q1 (subject t:1) never releases r2,
+    which is bound to the still-open q2 (subject t:2); answering q2
+    then releases exactly r2."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    _attempt_rev(db, 'a1', 't', 1, 'running', fence=101, created='0')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'in_progress', fence=202, created='1')
+    _attempt_rev(db, 'a2', 't', 2, 'running', fence=202, created='1')
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q1) == {"kind": "revision", "id": "t:1"}
+    assert _subject_of(db, q2) == {"kind": "revision", "id": "t:2"}
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_spend_answer_never_triggers_revision_release(db):
+    """D-99: answering a spend question never alters any revision's
+    state. r1's only bound question is already answered, so a release
+    evaluation WOULD free it — but the spend question's subject is its
+    dispatch, not a revision, so its answer never evaluates revision
+    state at all. The coordinator's own resume authority still can."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    # an already-answered question whose subject is r1 (a recovered or
+    # migrated state where no release evaluation has run since)
+    db.execute(
+        "INSERT INTO decisions (question_id,project_id,decision_class,"
+        "owner,affected_tasks,status,answer,answered_by,answered_at,"
+        "created_at) VALUES ('Q-bound','p','design_flaw','o','[\"t\"]',"
+        "'answered','ok','owner',1,'0')")
+    db.execute(
+        "INSERT INTO events (kind,actor,project_id,payload,created_at)"
+        " VALUES ('decision.asked','coordinator','p',?,1)",
+        (json.dumps({"question_id": "Q-bound",
+                     "subject": {"kind": "revision", "id": "t:1"},
+                     "held_revisions": {"t": [1]}}),))
+    db.execute(
+        "UPDATE projects SET spend_limit_usd=5 WHERE project_id='p'")
+    qs = ask(db, 'spend_over_limit', affected_tasks=['t'],
+             projected_spend_usd=9)
+    assert _subject_of(db, qs) == {"kind": "dispatch", "id": qs}
+    decisions.answer(db, qs, text='raise', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # revision-capable authority — the synthetic resume default —
+    # still frees it: every subject-bound question is answered
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_subject_repro_scenario_d104(db):
+    """M6D-BIND/F1+F2 (D-104), the architect's M6D-subject-repro.py
+    scenario: a design_flaw ask with no subject task and a
+    spend_over_limit ask both produce non-null subjects — the design
+    ask binds the project it is about, the spend ask gets its own
+    gated-dispatch identity. Then a design ask on a two-revision
+    task parks ONLY the current r2 — never the unrelated r1 — and its
+    answer releases exactly r2."""
+    # a taskless design_flaw ask binds the project — never a null id
+    assert _subject_of(db, ask(db, 'design_flaw')) == \
+        {"kind": "project", "id": "p"}
+    # a spend question's single fixed subject is the gated dispatch —
+    # its own question id for a manual ask (never null)
+    db.execute(
+        "UPDATE projects SET spend_limit_usd=0 WHERE project_id='p'")
+    qs = ask(db, 'spend_over_limit', projected_spend_usd=1)
+    assert _subject_of(db, qs) == {"kind": "dispatch", "id": qs}
+    # the multi-revision scenario: r2 is current and live, so it is
+    # the question's only subject; r1 is unrelated and never parked
+    _task_rev(db, 't', 1, 'eligible')
+    _task_rev(db, 't', 2, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q) == {"kind": "revision", "id": "t:2"}
+    assert _rev_status(db, 't') == {1: 'eligible', 2: 'waiting'}
+    decisions.answer(db, q, text='ok', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible', 2: 'eligible'}
+
+
+# --------------------- D-105/D-106: consumed hold generations
+#
+# Release authority is bound to the specific active hold and consumed
+# once. Once every question bound to a revision is answered and the
+# hold generation they held ends — released, resumed, or otherwise
+# over — those answered bindings can never release a later, unrelated
+# wait of the same revision. An unrelated hold is released only by a
+# question bound to it (joint custody while it is live) or by the
+# coordinator's own resume/cancel authority.
+
+def test_answered_binding_never_releases_later_unrelated_hold(db):
+    """D-105/D-106 (the architect's M6D-stale-binding-repro.py): a
+    bound question's release authority is consumed by the generation
+    it released. When the same revision waits again under a later,
+    unrelated hold, answering an unbound legacy row must not release
+    it. D-113: the hold-less wait is never adopted — a fresh question
+    binds nothing and the retained latch keeps it held."""
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    # a later, unrelated hold parks the same revision — bound to nothing
+    db.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'"
+               " AND project_id='p' AND task_revision=1")
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # the spent binding never re-arms, and the hold-less wait is never
+    # adopted: a fresh question binds nothing and can never release it
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _subject_of(db, q2) == {"kind": "task", "id": "t"}
+    decisions.answer(db, q2, text='go', answered_by='owner', now=4)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'open'
+
+
+def test_spend_answer_never_releases_later_unrelated_hold(db):
+    """D-105/D-106: the later unrelated hold also ignores a spend
+    answer — a spend question's subject is its dispatch, so its
+    answer never alters revision state, and only the coordinator's
+    own resume authority frees the unbound wait."""
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    db.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'"
+               " AND project_id='p' AND task_revision=1")
+    db.execute(
+        "UPDATE projects SET spend_limit_usd=5 WHERE project_id='p'")
+    qs = ask(db, 'spend_over_limit', affected_tasks=['t'],
+             projected_spend_usd=9)
+    decisions.answer(db, qs, text='raise', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)])
+def test_consumed_joint_binding_never_releases_later_hold(db, order):
+    """D-105/D-106 order-independence: two questions sharing one hold
+    generation release it once both are answered — in either order —
+    and that release consumes both bindings, so a later unrelated
+    wait of the same revision is released by neither."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    pair = [q1, q2]
+    decisions.answer(db, pair[order[0]], text='x', answered_by='owner',
+                     now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, pair[order[1]], text='x', answered_by='owner',
+                     now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    # both bindings are spent: a later unrelated wait is not theirs
+    db.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'"
+               " AND project_id='p' AND task_revision=1")
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=4)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_answer_after_external_release_consumes_binding(db):
+    """D-105/D-106: when the coordinator's own authority ends the hold
+    while the bound question is still open, answering it spends the
+    binding — the generation is over even though no release fired —
+    so a later unrelated wait is never released by it."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101, created='0')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    # the coordinator releases the hold by its own authority while
+    # the owner question is still open
+    db.execute("UPDATE tasks SET status='eligible' WHERE task_id='t'"
+               " AND project_id='p' AND task_revision=1")
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    db.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'"
+               " AND project_id='p' AND task_revision=1")
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_hold_default_starts_a_fresh_unbound_generation(db):
+    """D-105/D-106: a coordinator 'hold' default that parks a released
+    revision starts a new hold generation — the spent bindings of the
+    released generation are consumed at park time, so answering an
+    unbound row afterwards never releases the new hold."""
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    ask(db, 'technical', default_action='hold', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}

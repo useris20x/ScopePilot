@@ -436,9 +436,9 @@ def test_owner_report_events_migrate_into_report_rows(tmp_path, monkeypatch):
     from scopepilot.db import record_event
     record_event(conn, 'owner.report', 'coordinator', project_id='p',
                  payload=payload, now=2)
-    # The upgrade applies only v8 — create plus backfill in one
-    # migration transaction — and a second run is a no-op.
-    assert db.migrate(conn) == [8]
+    # The upgrade applies v8's report backfill and the later hold migration
+    # in one migration transaction; a second run is a no-op.
+    assert db.migrate(conn) == [8, 9]
     assert db.migrate(conn) == []
     row = conn.execute('SELECT * FROM reports').fetchone()
     assert row['project_id'] == 'p'

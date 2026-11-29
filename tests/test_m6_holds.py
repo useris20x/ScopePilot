@@ -1,0 +1,582 @@
+import json
+
+import pytest
+
+from scopepilot import decisions
+from scopepilot import db as dbmod
+from scopepilot.db import connect, migrate
+from scopepilot.errors import Conflict
+
+
+@pytest.fixture
+def db(tmp_path):
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute(
+        "INSERT INTO projects (project_id, owner, goal_revision,"
+        " created_at) VALUES ('p','o','1','0')")
+    yield conn
+    conn.close()
+
+
+def ask(db, cls, **kwargs):
+    return decisions.ask(
+        db, project_id="p", decision_class=cls, owner="o",
+        default_action=kwargs.pop("default_action", "resume"), now=1,
+        **kwargs)
+
+
+def _task_rev(conn, task_id, rev, status, *, project='p', fence=None,
+              created='0'):
+    conn.execute(
+        "INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,"
+        "milestone_revision,outcome_id,role,backend,account_selector,status,"
+        "active_fence,created_at) VALUES (?,?,?,'1','1','x','worker','fake',"
+        "'x',?,?,?)", (task_id, rev, project, status, fence, created))
+
+
+def _rev_status(conn, task_id, project='p'):
+    return dict(conn.execute(
+        "SELECT task_revision,status FROM tasks"
+        " WHERE task_id=? AND project_id=?", (task_id, project)))
+
+
+def _insert_open_decision(conn, qid, *, task='t', created='1',
+                          cls='design_flaw'):
+    conn.execute(
+        "INSERT INTO decisions (question_id,project_id,decision_class,"
+        "owner,affected_tasks,status,created_at) VALUES (?,?,?,?,?,'open',?)",
+        (qid, 'p', cls, 'o', json.dumps([task]), created))
+
+
+def _holds(conn, task_id='t', rev=None):
+    sql = ("SELECT * FROM holds WHERE task_id=?" +
+           (" AND task_revision=?" if rev is not None else "") +
+           " ORDER BY generation")
+    params = (task_id, rev) if rev is not None else (task_id,)
+    return conn.execute(sql, params).fetchall()
+
+
+def _hold_of(conn, qid):
+    return conn.execute(
+        "SELECT hold_id FROM decisions WHERE question_id=?",
+        (qid,)).fetchone()["hold_id"]
+
+
+# ------------------------------- D-108: schema migration 9
+
+def test_migration_9_creates_hold_schema_on_fresh_db(tmp_path):
+    """migrate() runs versions 1-9 on a new database and is idempotent:
+    the holds table, its index, decisions.hold_id and both wait-exit
+    triggers all exist after one run and a second run applies nothing."""
+    conn = connect(str(tmp_path))
+    try:
+        assert migrate(conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert migrate(conn) == []
+        names = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "holds" in names
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(holds)")]
+        for col in ("hold_id", "project_id", "task_id", "task_revision",
+                    "revision_id", "generation", "created_at",
+                    "released_at", "ended_at"):
+            assert col in cols
+        dcols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)")]
+        assert dcols.count("hold_id") == 1
+        triggers = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {"holds_end_on_leave_waiting",
+                "holds_end_on_drop_waiting"} <= triggers
+        versions = [r[0] for r in conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version")]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    finally:
+        conn.close()
+
+
+def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
+    """A database created before the D-108 schema migrates from v8:
+    the hold schema appears, exactly one generation-1 live hold is
+    created for each revision already waiting (D-113 — the ONLY
+    legacy adoption path), legacy decision rows keep hold_id NULL
+    (unbound, never a release authority), and migrate() stays
+    idempotent."""
+    conn = connect(str(tmp_path))
+    try:
+        v8 = {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8}
+        monkeypatch.setattr(dbmod, "MIGRATIONS", v8)
+        assert migrate(conn) == [1, 2, 3, 4, 5, 6, 7, 8]
+        conn.execute(
+            "INSERT INTO projects (project_id, owner, goal_revision,"
+            " created_at) VALUES ('p','o','1','0')")
+        conn.execute(
+            "INSERT INTO decisions (question_id,project_id,"
+            "decision_class,owner,affected_tasks,status,created_at)"
+            " VALUES ('Q-legacy','p','design_flaw','o','[\"t\"]','open','1')")
+        conn.execute(
+            "INSERT INTO tasks (task_id,task_revision,project_id,"
+            "goal_revision,milestone_revision,outcome_id,role,backend,"
+            "account_selector,status,created_at) VALUES"
+            " ('t',1,'p','1','1','x','worker','fake','x','waiting','0')")
+        conn.execute(
+            "INSERT INTO tasks (task_id,task_revision,project_id,"
+            "goal_revision,milestone_revision,outcome_id,role,backend,"
+            "account_selector,status,created_at) VALUES"
+            " ('u',1,'p','1','1','x','worker','fake','x','eligible','0')")
+        monkeypatch.undo()
+        assert migrate(conn) == [9]
+        assert migrate(conn) == []
+        # the waiting revision got exactly one generation-1 live hold;
+        # the non-waiting revision got none
+        holds = _holds(conn)
+        assert [(h["task_id"], h["task_revision"], h["generation"],
+                 h["released_at"], h["ended_at"]) for h in holds] == \
+            [('t', 1, 1, None, None)]
+        assert holds[0]["revision_id"] == 't:1'
+        assert conn.execute(
+            "SELECT hold_id FROM decisions WHERE question_id='Q-legacy'"
+        ).fetchone()["hold_id"] is None
+        # the legacy row is unbound: its answer releases nothing and
+        # retains a fail-closed latch
+        decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o',
+                         now=2)
+        assert _rev_status(conn, 't') == {1: 'waiting'}
+        assert conn.execute(
+            "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+        ).fetchone()["status"] == 'open'
+    finally:
+        conn.close()
+
+
+def test_leave_waiting_trigger_ends_live_hold(db):
+    """The tasks trigger ends a live hold the moment its revision
+    leaves 'waiting' by ANY path — recorded as ended_at, never as
+    released_at while bound questions are still unanswered."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    h = _holds(db)[0]
+    assert h["released_at"] is None and h["ended_at"] is None
+    db.execute("UPDATE tasks SET status='eligible' WHERE task_id='t'"
+               " AND task_revision=1")
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None
+    assert h["released_at"] is None
+    # the ended hold is no longer live: the bound question's answer
+    # cannot release anything and is recorded plainly
+    decisions.answer(db, q, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    h = _holds(db)[0]
+    assert h["released_at"] is None and h["ended_at"] is not None
+
+
+def test_delete_waiting_trigger_ends_live_hold(db):
+    """A revision row deleted while 'waiting' ends its live hold the
+    same way — the episode is over whatever the path."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    ask(db, 'design_flaw', affected_tasks=['t'])
+    db.execute("DELETE FROM tasks WHERE task_id='t' AND task_revision=1")
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None
+    assert h["released_at"] is None
+
+
+# ------------------------------- D-108: durable hold rows
+
+def test_park_creates_one_hold_row_bound_to_question(db):
+    """A design_flaw question that parks a live revision opens exactly
+    one hold row — generation 1, released_at NULL — and the question is
+    immutably bound to that hold_id at creation."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    holds = _holds(db)
+    assert len(holds) == 1
+    h = holds[0]
+    assert (h["task_id"], h["task_revision"], h["generation"]) == \
+        ('t', 1, 1)
+    assert h["released_at"] is None and h["ended_at"] is None
+    assert h["revision_id"] == 't:1'
+    assert _hold_of(db, q) == h["hold_id"]
+
+
+def test_joint_custody_shares_one_hold_id(db):
+    """A question asked while the revision already waits under a live
+    hold binds the SAME hold_id — joint custody — and no new hold row
+    is opened."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, q1) == _hold_of(db, q2)
+    assert len(_holds(db)) == 1
+
+
+def test_joint_custody_release_requires_every_bound_answer(db):
+    """Both answer orders: the hold releases only when every question
+    bound to it is answered — answering one of two leaves the revision
+    waiting, answering the last frees it."""
+    for first in (0, 1):
+        db.execute("DELETE FROM tasks")
+        db.execute("DELETE FROM decisions")
+        db.execute("DELETE FROM holds")
+        _task_rev(db, 't', 1, 'in_progress', fence=101)
+        q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+        q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+        order = (q1, q2) if first == 0 else (q2, q1)
+        decisions.answer(db, order[0], text='x', answered_by='owner',
+                         now=2)
+        assert _rev_status(db, 't') == {1: 'waiting'}
+        assert _holds(db)[0]["released_at"] is None
+        decisions.answer(db, order[1], text='x', answered_by='owner',
+                         now=3)
+        assert _rev_status(db, 't') == {1: 'eligible'}
+        h = _holds(db)[0]
+        assert h["released_at"] is not None
+
+
+def test_new_generation_never_reuses_released_hold(db):
+    """A fresh park of the same revision opens generation prev+1; the
+    released hold row stays durable and is never reused."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    holds = _holds(db)
+    assert len(holds) == 2
+    assert [h["generation"] for h in holds] == [1, 2]
+    assert holds[0]["released_at"] is not None
+    assert holds[1]["released_at"] is None
+    assert _hold_of(db, q2) == holds[1]["hold_id"]
+    decisions.answer(db, q2, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_old_answered_binding_cannot_release_later_hold(db):
+    """M6D-D106 counterexample, durable: a question answered under one
+    hold generation can never release a later hold of the same
+    revision — the new question bound to generation 2 must be answered
+    itself."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    # a second hold generation parks the revision again; q1's spent
+    # answer must not free it
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert _hold_of(db, q2) != _hold_of(db, q1)
+    # re-evaluating generation 1 is a no-op even now
+    decisions._evaluate_hold(db, _hold_of(db, q1), now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    decisions.answer(db, q2, text='x', answered_by='owner', now=4)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_interrupted_hold_answer_never_releases_later_wait(db):
+    """M6E lead repro, leg 2 (D-108): a bound question's wait episode
+    ends when the revision leaves 'waiting' — the trigger ends the
+    hold rather than releasing it. A later, unrelated wait of the same
+    revision is a different episode: answering the old bound question
+    releases nothing."""
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    h1 = _hold_of(db, q)
+    # the wait is interrupted and a later, unrelated wait begins —
+    # both transitions bypass the coordinator entirely
+    db.execute("UPDATE tasks SET status='eligible' WHERE task_id='t'")
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None and h["released_at"] is None
+    db.execute("UPDATE tasks SET status='waiting' WHERE task_id='t'")
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # the ended hold stays ended and unreleased; the later wait is
+    # unowned and remains so
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None and h["released_at"] is None
+    assert _live_hold(db, 't', 1) is None
+
+
+def _live_hold(conn, task_id, rev):
+    return conn.execute(
+        "SELECT * FROM holds WHERE task_id=? AND task_revision=?"
+        " AND released_at IS NULL AND ended_at IS NULL",
+        (task_id, rev)).fetchone()
+
+
+def test_ask_on_wait_claimed_by_unanswered_row_binds_nothing(db):
+    """M6E lead repro, leg 1 (D-108): a revision waiting under an open
+    unbound question's fail-closed claim is that question's wait — a
+    new question must bind nothing and can never release it; no
+    authority is inferred from the legacy row."""
+    _task_rev(db, 't', 1, 'waiting')
+    _insert_open_decision(db, 'Q-legacy')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, q) is None
+    assert _holds(db) == []
+    assert _subject_kind(db, q) == 'task'
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def _subject_kind(conn, qid):
+    row = conn.execute(
+        "SELECT payload FROM events WHERE kind='decision.asked'"
+        " AND json_extract(payload,'$.question_id')=?",
+        (qid,)).fetchone()
+    return json.loads(row["payload"])["subject"]["kind"]
+
+
+def test_ask_on_bare_wait_binds_nothing(db):
+    """A revision merely 'waiting' under no claim at all is not bound:
+    waiting is never a binding (D-99/D-108), so the question takes the
+    task subject, parks nothing, and its answer releases nothing."""
+    _task_rev(db, 't', 1, 'waiting')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, q) is None
+    assert _holds(db) == []
+    assert _subject_kind(db, q) == 'task'
+    decisions.answer(db, q, text='ok', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_unbound_answer_never_releases(db):
+    """A row with no hold binding — legacy, migrated, pre-D-108 — can
+    never release anything: its answer retains a fail-closed latch and
+    every still-waiting revision stays held. D-113: there is no
+    ask-time adoption — a later question binds nothing, so the
+    retained latch grips until the coordinator's own close authority
+    ends the wait."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='owner',
+                     now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'open'
+    # no adoption: the new question binds nothing and can never
+    # release anything — the wait stays held
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, q) is None
+    assert _subject_kind(db, q) == 'task'
+    decisions.answer(db, q, text='go', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    # the remaining exit is the coordinator's own close authority,
+    # which discharges the retained latch
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
+    assert db.execute(
+        "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+    ).fetchone()[0] == 'answered'
+
+
+def test_adopted_wait_releases_only_after_bound_answer(
+        tmp_path, monkeypatch):
+    """D-113: migration 9 is the only adoption path — a revision
+    waiting when it runs gets exactly one generation-1 hold and the
+    legacy row stays unbound. Questions asked later take joint
+    custody of that live hold through the normal D-108 path; the wait
+    releases only once every question bound to the hold is answered —
+    a legacy answer never releases it."""
+    conn = connect(str(tmp_path))
+    try:
+        v8 = {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8}
+        monkeypatch.setattr(dbmod, "MIGRATIONS", v8)
+        assert migrate(conn) == [1, 2, 3, 4, 5, 6, 7, 8]
+        conn.execute(
+            "INSERT INTO projects (project_id, owner, goal_revision,"
+            " created_at) VALUES ('p','o','1','0')")
+        _task_rev(conn, 't', 1, 'waiting', created='0')
+        _insert_open_decision(conn, 'Q-legacy')
+        monkeypatch.undo()
+        assert migrate(conn) == [9]
+        hold = _live_hold(conn, 't', 1)
+        assert hold is not None and hold["generation"] == 1
+        # the legacy row stays unbound — its answer never releases
+        decisions.answer(conn, 'Q-legacy', text='ok', answered_by='o',
+                         now=1)
+        assert _rev_status(conn, 't') == {1: 'waiting'}
+        # questions asked after migration take joint custody of the
+        # migrated live hold — no new hold row is opened
+        q1 = decisions.ask(conn, project_id='p',
+                           decision_class='design_flaw', owner='o',
+                           affected_tasks=['t'], now=2)
+        q2 = decisions.ask(conn, project_id='p',
+                           decision_class='design_flaw', owner='o',
+                           affected_tasks=['t'], now=3)
+        assert _hold_of(conn, q1) == _hold_of(conn, q2) == \
+            hold["hold_id"]
+        assert len(_holds(conn)) == 1
+        decisions.answer(conn, q1, text='x', answered_by='owner', now=4)
+        assert _rev_status(conn, 't') == {1: 'waiting'}
+        decisions.answer(conn, q2, text='x', answered_by='owner', now=5)
+        assert _rev_status(conn, 't') == {1: 'eligible'}
+        assert _holds(conn)[0]["released_at"] is not None
+        # the bound release discharged the legacy retained latch
+        assert conn.execute(
+            "SELECT status FROM decisions WHERE question_id='Q-legacy'"
+        ).fetchone()["status"] == 'answered'
+    finally:
+        conn.close()
+
+
+def test_wait_without_live_hold_stays_held(db):
+    """M6E-retained-legacy-repro (D-113): a revision waiting under no
+    live hold — never adopted at ask time — stays held: the new
+    question binds nothing, its answer releases nothing, and the
+    answered legacy row's retained latch keeps the grip."""
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    _insert_open_decision(db, 'Q-legacy')
+    decisions.answer(db, 'Q-legacy', text='ok', answered_by='o', now=1)
+    question = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, question) is None
+    assert _live_hold(db, 't', 1) is None
+    decisions.answer(db, question, text='ok', answered_by='o', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_spend_answer_never_touches_holds(db):
+    """A spend question binds a dispatch, not a hold: its answer alters
+    no revision state and releases no hold."""
+    db.execute(
+        "UPDATE projects SET spend_limit_usd=5 WHERE project_id='p'")
+    _task_rev(db, 't', 1, 'eligible')
+    qs = ask(db, 'spend_over_limit', affected_tasks=['t'],
+             projected_spend_usd=9)
+    assert _hold_of(db, qs) is None
+    assert _holds(db) == []
+    decisions.answer(db, qs, text='raise it', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    # even parked next to a live hold, the spend answer leaves it alone
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    _insert_open_decision(db, 'Q-sp2', cls='spend_over_limit')
+    decisions.answer(db, 'Q-sp2', text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    h = _holds(db)[0]
+    assert h["released_at"] is None
+    decisions.answer(db, q, text='ok', answered_by='owner', now=4)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_answer_cas_refuses_second_answer(db):
+    """The compare-and-set write refuses a second answer and preserves
+    the first — and the already-released hold cannot be re-evaluated."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='first', answered_by='owner', now=2)
+    with pytest.raises(Conflict):
+        decisions.answer(db, q, text='second', answered_by='owner',
+                         now=3)
+    row = db.execute(
+        "SELECT answer,answered_at FROM decisions WHERE question_id=?",
+        (q,)).fetchone()
+    assert (row["answer"], row["answered_at"]) == ('first', 2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_binding_is_immutable(db):
+    """The question→hold binding is written once at creation and never
+    rewritten: answers, later holds and new generations leave every
+    question's hold_id untouched."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    h1 = _hold_of(db, q1)
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    assert _hold_of(db, q1) == h1
+    assert _hold_of(db, q2) is not None and _hold_of(db, q2) != h1
+
+
+def test_coordinator_resume_respects_live_hold(db):
+    """The coordinator's own resume authority is not a released hold:
+    a merely-waiting revision frees, but a live hold row on the
+    revision is an open hold claim that blocks it (D-108)."""
+    _task_rev(db, 'u', 1, 'waiting', created='0')
+    ask(db, 'technical', default_action='resume', affected_tasks=['u'])
+    assert _rev_status(db, 'u') == {1: 'eligible'}
+    _task_rev(db, 't', 1, 'waiting', created='0')
+    db.execute(
+        "INSERT INTO holds (project_id,task_id,task_revision,"
+        "revision_id,generation,created_at,released_at,ended_at)"
+        " VALUES ('p','t',1,'t:1',1,'0',NULL,NULL)")
+    ask(db, 'technical', default_action='resume', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'waiting'}
+
+
+def test_cancel_default_closes_task_holds(db):
+    """A cancel default closes the task's non-terminal revisions and
+    ENDS their live holds — ended, never released — so no bound answer
+    can resurrect them."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    ask(db, 'technical', default_action='cancel', affected_tasks=['t'])
+    assert _rev_status(db, 't') == {1: 'closed'}
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None and h["released_at"] is None
+    decisions.answer(db, q, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'closed'}
+
+
+def test_superseded_bound_revision_stays_parked(db):
+    """A hold bound to a superseded revision releases the hold row but
+    never the revision — dispatch has no revision filter, so reviving
+    it would create a reservable zombie (M6C-F2)."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    _task_rev(db, 't', 2, 'waiting', created='5')
+    decisions.answer(db, q, text='x', answered_by='owner', now=6)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
+    assert _holds(db)[0]["released_at"] is not None
+
+
+def test_answered_other_task_question_leaves_hold(db):
+    """An answer releases only the hold it was bound to: a bound
+    question on another task's hold leaves this hold untouched."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    _task_rev(db, 'u', 1, 'in_progress', fence=102)
+    qt = ask(db, 'design_flaw', affected_tasks=['t'])
+    qu = ask(db, 'design_flaw', affected_tasks=['u'])
+    decisions.answer(db, qu, text='x', answered_by='owner', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting'}
+    assert _rev_status(db, 'u') == {1: 'eligible'}
+    assert _holds(db, 't')[0]["released_at"] is None
+    assert _holds(db, 'u')[0]["released_at"] is not None
+    decisions.answer(db, qt, text='x', answered_by='owner', now=3)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_ended_hold_never_becomes_released(db):
+    """An interrupted hold is ended, not released: even after every
+    question bound to it is answered, released_at stays NULL — release
+    is the discharge of a live wait, and this wait is already over."""
+    _task_rev(db, 't', 1, 'in_progress', fence=101)
+    q1 = ask(db, 'design_flaw', affected_tasks=['t'])
+    q2 = ask(db, 'design_flaw', affected_tasks=['t'])
+    db.execute("UPDATE tasks SET status='eligible' WHERE task_id='t'")
+    decisions.answer(db, q1, text='x', answered_by='owner', now=2)
+    decisions.answer(db, q2, text='x', answered_by='owner', now=3)
+    h = _holds(db)[0]
+    assert h["ended_at"] is not None and h["released_at"] is None
+    assert _rev_status(db, 't') == {1: 'eligible'}
+
+
+def test_release_survives_restart(tmp_path):
+    """The hold row and binding are durable: a coordinator restart
+    between ask and answer changes nothing — the same hold still
+    gates the same wait."""
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,"
+                 "created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'in_progress', fence=101, created='0')
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw',
+                      owner='o', affected_tasks=['t'], now=1)
+    h1 = _hold_of(conn, q)
+    conn.close()
+    conn2 = connect(str(tmp_path))
+    try:
+        assert _hold_of(conn2, q) == h1
+        decisions.answer(conn2, q, text='ok', answered_by='owner', now=2)
+        assert _rev_status(conn2, 't') == {1: 'eligible'}
+        assert _holds(conn2)[0]["released_at"] is not None
+    finally:
+        conn2.close()

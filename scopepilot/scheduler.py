@@ -1021,24 +1021,22 @@ def _escalate_spend_refusal(conn, policy, task, now):
         "projected_spend_usd": total, "limit_usd": limit,
         "spent_usd": spent, "projected_usd": projected,
         "model": model}, now=now)
-    # M6C-SPEND/F2 (D-92): bind the question to the task revisions it
-    # actually holds — the same held-revisions record decisions.ask
-    # writes. A spend refusal parks nothing (the task stays eligible
-    # so a raised limit can dispatch it next pass), so the set is
-    # normally empty; it must never be left UNBOUND, which would make
-    # decisions._still_held read this question as holding every
-    # revision and strand a task another overlapping question
-    # legitimately released.
-    held = {task["task_id"]: [r[0] for r in conn.execute(
-        "SELECT task_revision FROM tasks WHERE task_id=?"
-        " AND project_id=? AND status='waiting'"
-        " ORDER BY task_revision",
-        (task["task_id"], task["project_id"]))]}
+    # D-99: the question's single fixed subject is the refused dispatch
+    # itself — a spend refusal parks nothing (the task stays eligible
+    # so a raised limit can dispatch it next pass), so the recorded
+    # bound set is EMPTY and an answer can never alter revision state.
+    # The set must never be left UNBOUND (no event), which would make
+    # the fail-closed legacy path read this question as holding every
+    # revision, nor populated from waiting status, which would let its
+    # answer release revisions it never held (M6C-SPEND/F4).
+    held = {task["task_id"]: []}
     record_event(conn, "decision.asked", "coordinator",
                  project_id=task["project_id"],
                  payload=json.dumps({"question_id": qid,
                                      "class": "spend_over_limit",
                                      "authority_ref": ref,
+                                     "subject": {"kind": "dispatch",
+                                                 "id": ref},
                                      "held_revisions": held}), now=now)
     return (nid,)
 
