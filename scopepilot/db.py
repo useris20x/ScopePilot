@@ -313,8 +313,32 @@ ALTER TABLE projects ADD COLUMN template_digest TEXT;
 ALTER TABLE projects ADD COLUMN sot_base_sha TEXT;
 """
 
+SCHEMA_V6 = """
+ALTER TABLE projects ADD COLUMN spend_limit_usd REAL NOT NULL DEFAULT 0
+    CHECK (spend_limit_usd >= 0);
+ALTER TABLE decisions RENAME TO decisions_v5;
+CREATE TABLE decisions (
+    question_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+    decision_class TEXT NOT NULL, authority_ref TEXT, owner TEXT NOT NULL,
+    options TEXT NOT NULL DEFAULT '[]', recommendation TEXT, default_action TEXT,
+    default_authorized INTEGER NOT NULL DEFAULT 0, deadline REAL,
+    affected_tasks TEXT NOT NULL DEFAULT '[]', condition TEXT,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'answered', 'defaulted', 'cancelled')),
+    answer TEXT, answered_by TEXT, answered_at REAL, created_at TEXT NOT NULL,
+    reason TEXT
+);
+INSERT INTO decisions SELECT *, NULL FROM decisions_v5;
+DROP TABLE decisions_v5;
+CREATE TABLE notifications (
+    notification_id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT, created_at TEXT NOT NULL, delivered_at TEXT
+);
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5}
+              5: SCHEMA_V5, 6: SCHEMA_V6}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

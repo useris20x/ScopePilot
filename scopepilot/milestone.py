@@ -38,8 +38,11 @@ def accept(conn, *, canon, workdirs_dir, project_id, milestone_revision,
                      project_id=project_id,
                      payload=json.dumps({"milestone": milestone_revision,
                                          "sha": staging_sha}), now=now)
-    return promotion.publish(conn, canon=canon, project_id=project_id,
-                             milestone_revision=milestone_revision, now=now)
+    intent = promotion.publish(conn, canon=canon, project_id=project_id,
+                               milestone_revision=milestone_revision, now=now)
+    from . import reports
+    reports.accepted(conn, project_id, milestone_revision, now=now)
+    return intent
 
 
 def _head(repo, ref):

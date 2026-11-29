@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,20 @@ def main(argv=None):
     c.add_argument("--journey", default="")
     c.add_argument("--template", help="skeleton dir (default: built-in)")
     c.add_argument("--sot-dir", help="source-of-truth destination")
+    c = ssub.add_parser("set-spend-limit")
+    c.add_argument("--project", required=True)
+    c.add_argument("--usd", type=float, required=True)
+
+    sp = sub.add_parser("owner")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("questions")
+    c.add_argument("--project")
+    c = ssub.add_parser("answer")
+    c.add_argument("qid")
+    c.add_argument("--text", required=True)
+    c = ssub.add_parser("reports")
+    c.add_argument("--project")
+    c.add_argument("--since", type=float)
 
     sp = sub.add_parser("account")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -137,7 +152,8 @@ def main(argv=None):
     c = ssub.add_parser("ask")
     c.add_argument("--project", required=True)
     c.add_argument("--class", dest="klass", required=True,
-                   choices=["implementation", "technical", "product", "owner"])
+                   choices=["implementation", "technical", "product", "owner",
+                            "design_flaw", "spend_over_limit"])
     c.add_argument("--owner", required=True)
     c.add_argument("--deadline", type=float)
     c.add_argument("--default")
@@ -228,6 +244,31 @@ def main(argv=None):
 
 def _dispatch(args, conn, clock):
     now = clock.now()
+    if args.cmd == "project" and args.sub == "set-spend-limit":
+        if not math.isfinite(args.usd) or args.usd < 0:
+            raise ScopePilotError("spend limit must be a finite non-negative amount")
+        cur = conn.execute("UPDATE projects SET spend_limit_usd=? WHERE project_id=?",
+                           (args.usd, args.project))
+        if not cur.rowcount:
+            raise ScopePilotError(f"project {args.project} not found")
+        return {"project_id": args.project, "spend_limit_usd": args.usd}
+    if args.cmd == "owner":
+        if args.sub == "answer":
+            row = conn.execute("SELECT decision_class FROM decisions WHERE question_id=? AND status='open'", (args.qid,)).fetchone()
+            if row is None or row["decision_class"] not in ("design_flaw", "spend_over_limit"):
+                raise ScopePilotError("open owner question not found")
+            decisions.answer(conn, args.qid, text=args.text, answered_by="owner", now=now)
+            return {"question_id": args.qid, "status": "answered"}
+        if args.sub == "questions":
+            sql = "SELECT * FROM decisions WHERE status='open' AND decision_class IN ('design_flaw','spend_over_limit')"
+            params = []
+            if args.project:
+                sql += " AND project_id=?"
+                params.append(args.project)
+            return [dict(row) for row in conn.execute(sql + " ORDER BY created_at, question_id", params)]
+        if args.sub == "reports":
+            from . import reports
+            return reports.list_reports(conn, project_id=args.project, since=args.since)
     if args.cmd == "project" and args.sub == "create":
         from . import template
         sot = args.sot_dir or f"{args.data_dir}/sot/{args.id}"

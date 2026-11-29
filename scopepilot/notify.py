@@ -1,0 +1,86 @@
+"""Durable notifications. send() queues inside an existing transaction.
+
+Call retry(conn, now=...) after commit and on each coordinator tick. The project
+policy may set notification_command to an argv array and notification_timeout_s
+(default 10). The command receives the payload JSON on stdin; consumers should
+deduplicate by question_id, including after a crash during delivery.
+"""
+import fcntl
+import json
+import os
+import subprocess
+
+from .db import tx
+
+
+def send(conn, kind, payload, *, now):
+    """Queue one notification per (kind, question_id); deliver after commit."""
+    identity = payload.get("question_id") or payload.get("notification_id")
+    if not isinstance(identity, str) or not identity:
+        raise ValueError("notification requires question_id or notification_id")
+    notification_id = f"{kind}:{identity}"
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    inside = conn.in_transaction
+    conn.execute(
+        "INSERT OR IGNORE INTO notifications"
+        " (notification_id, kind, payload, created_at) VALUES (?,?,?,?)",
+        (notification_id, kind, encoded, str(now)))
+    existing = conn.execute("SELECT payload FROM notifications WHERE notification_id=?",
+                            (notification_id,)).fetchone()
+    if existing[0] != encoded:
+        raise ValueError("notification identity reused with different payload")
+    if not inside:
+        retry(conn, now=now)
+    return notification_id
+
+
+def retry(conn, *, now):
+    """Attempt pending deliveries, recording errors for the next tick."""
+    if conn.in_transaction:
+        raise RuntimeError("retry requires a committed transaction")
+    ids = [r[0] for r in conn.execute(
+        "SELECT notification_id FROM notifications WHERE status='pending' ORDER BY rowid")]
+    for notification_id in ids:
+        with tx(conn):
+            row = conn.execute("SELECT * FROM notifications WHERE notification_id=? AND status='pending'",
+                               (notification_id,)).fetchone()
+            if row is None:
+                continue
+            try:
+                payload = json.loads(row["payload"])
+                project = conn.execute("SELECT policy FROM projects WHERE project_id=?",
+                                       (payload.get("project_id"),)).fetchone()
+                policy = json.loads(project[0]) if project else {}
+                argv = policy.get("notification_command")
+                if argv is not None:
+                    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
+                        raise ValueError("notification_command must be a nonempty argv array")
+                    timeout = float(policy.get("notification_timeout_s", 10))
+                    if timeout <= 0:
+                        raise ValueError("notification timeout must be positive")
+                    subprocess.run(argv, input=row["payload"], text=True, timeout=timeout,
+                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+                    if not db_path:
+                        raise ValueError("notification outbox requires a file-backed database")
+                    directory = os.path.join(os.path.dirname(db_path), "outbox")
+                    os.makedirs(directory, mode=0o700, exist_ok=True)
+                    path = os.path.join(directory, "owner.jsonl")
+                    with open(path, "a+", encoding="utf-8") as out:
+                        fcntl.flock(out, fcntl.LOCK_EX)
+                        out.seek(0)
+                        found = any(json.loads(line).get("_notification_id") == notification_id
+                                    for line in out if line.strip())
+                        if not found:
+                            out.seek(0, os.SEEK_END)
+                            out.write(json.dumps({**payload, "_notification_id": notification_id},
+                                                 sort_keys=True) + "\n")
+                            out.flush()
+                            os.fsync(out.fileno())
+                conn.execute("UPDATE notifications SET status='delivered', attempts=attempts+1,"
+                             " last_error=NULL, delivered_at=? WHERE notification_id=?",
+                             (str(now), notification_id))
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                conn.execute("UPDATE notifications SET attempts=attempts+1, last_error=?"
+                             " WHERE notification_id=?", (str(exc), notification_id))

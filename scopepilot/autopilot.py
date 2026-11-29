@@ -454,6 +454,8 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
     _ensure_worker_slots(conn)
 
     report = TickReport()
+    from . import notify, reports
+    notify.retry(conn, now=now)
 
     # 1. reconcile-on-restart FIRST: resolve launch ambiguity on runner
     # evidence before deadline enforcement runs — an overdue default
@@ -484,6 +486,7 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
     # 9. dispatch pass
     report.dispatched = scheduler.dispatch_pass(conn, project_id, runners,
                                                 now=now, policy=policy)
+    reports.transitions(conn, project_id, now=now)
     return report
 
 
@@ -735,6 +738,8 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
     _ensure_worker_slots(conn)
     project_ids = _project_ids(conn)
     reports = {pid: TickReport() for pid in project_ids}
+    from . import notify, reports as owner_reports
+    notify.retry(conn, now=now)
 
     canons = {}
     for pid in project_ids:
@@ -791,6 +796,8 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
         if pid not in reports:
             reports[pid] = TickReport()
         reports[pid].dispatched = res
+    for pid in project_ids:
+        owner_reports.transitions(conn, pid, now=now)
     return reports
 
 

@@ -1,4 +1,7 @@
 import json
+import math
+
+from . import notify
 import uuid
 
 from .db import record_event, tx
@@ -9,21 +12,56 @@ from .scheduler import _contract_fields, packet_digest, release_slots
 def ask(conn, *, project_id, decision_class, owner, options=None,
         recommendation=None, default_action=None, default_authorized=False,
         deadline=None, affected_tasks=(), condition=None, authority_ref=None,
-        stop_execution=True, now=None):
+        stop_execution=True, now=None, projected_spend_usd=None, reason=None):
     """Record a decision request. Affected tasks' live attempts move to
     waiting_decision; when stop_execution is set the attempt is stopped
     first so the slot is released while the decision is pending (§4)."""
+    known = {"implementation", "technical", "product", "owner",
+             "design_flaw", "spend_over_limit"}
+    if decision_class not in known:
+        raise ValueError(f"unknown decision class: {decision_class}")
+    affected_tasks = tuple(affected_tasks)
     qid = f"Q-{uuid.uuid4().hex[:8]}"
     with tx(conn):
+        project = conn.execute("SELECT spend_limit_usd FROM projects WHERE project_id=?",
+                               (project_id,)).fetchone()
+        if project is None:
+            raise NotFound(f"project {project_id}")
+        owner_question = decision_class == "design_flaw"
+        if decision_class == "spend_over_limit":
+            if (isinstance(projected_spend_usd, bool) or
+                    not isinstance(projected_spend_usd, (int, float)) or
+                    not math.isfinite(projected_spend_usd) or projected_spend_usd < 0):
+                raise ValueError("projected_spend_usd must be a finite nonnegative number")
+            owner_question = projected_spend_usd > project[0]
+        if not owner_question and not default_action:
+            raise ValueError("automatic decisions require default_action")
+        decision_reason = reason or recommendation or "Applied the coordinator default"
         conn.execute(
             "INSERT INTO decisions (question_id, project_id, decision_class,"
             " authority_ref, owner, options, recommendation, default_action,"
             " default_authorized, deadline, affected_tasks, condition,"
-            " status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'open', ?)",
+            " status, answer, answered_by, answered_at, created_at, reason)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (qid, project_id, decision_class, authority_ref, owner,
              json.dumps(options or []), recommendation, default_action,
-             int(default_authorized), deadline,
-             json.dumps(list(affected_tasks)), condition, str(now)))
+             int(default_authorized), deadline, json.dumps(list(affected_tasks)),
+             condition, "open" if owner_question else "defaulted",
+             None if owner_question else default_action,
+             None if owner_question else "coordinator",
+             None if owner_question else now, str(now),
+             None if owner_question else decision_reason))
+        if not owner_question:
+            record_event(conn, "decision.defaulted", "coordinator", project_id=project_id,
+                         payload=json.dumps({"question_id": qid, "default": default_action,
+                                             "reason": decision_reason}), now=now)
+            return qid
+        notify.send(conn, "owner_question", {
+            "question_id": qid, "project_id": project_id, "class": decision_class,
+            "owner": owner, "options": options or [], "recommendation": recommendation,
+            "default_action": default_action, "affected_tasks": list(affected_tasks),
+            "condition": condition, "projected_spend_usd": projected_spend_usd,
+        }, now=now)
         for task_id in affected_tasks:
             att = conn.execute(
                 "SELECT * FROM attempts a JOIN tasks t"
@@ -50,6 +88,7 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
                      payload=json.dumps({"question_id": qid,
                                          "class": decision_class}),
                      now=now)
+    notify.retry(conn, now=now)
     return qid
 
 
@@ -73,11 +112,12 @@ def answer(conn, question_id, *, text, answered_by, now=None):
 def apply_due_defaults(conn, *, now, project_id=None):
     """Deadline-based defaults: apply only when still authorized; verify
     scope/authority still permits before applying (§4)."""
+    notify.retry(conn, now=now)
     applied = []
     decision_scope = " AND project_id=?" if project_id is not None else ""
     decision_params = (now, project_id) if project_id is not None else (now,)
     rows = conn.execute(
-        "SELECT * FROM decisions WHERE status='open' AND deadline IS NOT NULL"
+        "SELECT * FROM decisions WHERE status='open' AND decision_class NOT IN ('design_flaw','spend_over_limit') AND deadline IS NOT NULL"
         " AND deadline <= ?" + decision_scope, decision_params).fetchall()
     for q in rows:
         with tx(conn):
