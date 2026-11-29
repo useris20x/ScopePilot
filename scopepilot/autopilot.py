@@ -455,7 +455,7 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
 
     report = TickReport()
     from . import notify, reports
-    notify.retry(conn, now=now)
+    notify.retry(conn, now=now, project_id=project_id)
 
     # 1. reconcile-on-restart FIRST: resolve launch ambiguity on runner
     # evidence before deadline enforcement runs — an overdue default

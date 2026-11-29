@@ -799,10 +799,10 @@ def test_ac1_due_decision_default_applied_once(env):
     make_project(env, "p1")
     qid = decisions.ask(env.conn, project_id="p1",
                         decision_class="technical", owner="o",
-                        default_action="proceed", default_authorized=True,
+                        default_action="resume", default_authorized=True,
                         deadline=env.clock.now() - 1, now=env.clock.now())
     row = env.conn.execute("SELECT status, answer, answered_by FROM decisions WHERE question_id=?", (qid,)).fetchone()
-    assert tuple(row) == ("defaulted", "proceed", "coordinator")
+    assert tuple(row) == ("defaulted", "resume", "coordinator")
     assert do_tick(env).defaults_applied == []
     assert do_tick(env).defaults_applied == []
 

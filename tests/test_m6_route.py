@@ -5,8 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from scopepilot import decisions, notify
+from scopepilot import decisions, notify, scheduler
 from scopepilot.db import connect, migrate, tx
+from helpers import (attempt_row, exact, free_account_slots, make_account,
+                     make_task, task_row)
+
+GRANT = ("p1", "worker", "fake")
 
 
 @pytest.fixture
@@ -155,6 +159,71 @@ def test_default_action_effect(db, action, expected):
     q = ask(db, 'technical', default_action=action, affected_tasks=['t'])
     assert db.execute("SELECT status FROM tasks WHERE task_id='t'").fetchone()[0] == expected
     assert db.execute("SELECT answer FROM decisions WHERE question_id=?", (q,)).fetchone()[0] == action
+
+
+def _running_attempt(env):
+    out = scheduler.dispatch_pass(env.conn, "p1", {"fake": env.runner},
+                                  now=env.clock.now())
+    return out["launched"][0]
+
+
+@pytest.mark.parametrize(
+    "action,task_status,att_state",
+    [("resume", "in_progress", "running"),
+     ("hold", "waiting", "quarantined"),
+     ("cancel", "closed", "quarantined")])
+def test_default_action_effect_on_live_attempt(env, action, task_status,
+                                               att_state):
+    """F2: each closed-set default applies its own effect. resume leaves
+    live work alone; hold parks the task and fences its attempt like a
+    pending question; cancel closes the task and quarantines the
+    attempt (slots stay held until evidence resolves it)."""
+    make_account(env, "acc-a", grants=[GRANT], capacity=1)
+    make_task(env, "t1", selector=exact("acc-a"))
+    att = _running_attempt(env)
+    q = decisions.ask(env.conn, project_id="p1", decision_class="technical",
+                      owner="o", default_action=action,
+                      affected_tasks=["t1"], now=env.clock.now())
+    assert task_row(env, "t1")["status"] == task_status
+    assert attempt_row(env, att)["state"] == att_state
+    row = env.conn.execute(
+        "SELECT status,answer,answered_by FROM decisions"
+        " WHERE question_id=?", (q,)).fetchone()
+    assert tuple(row) == ("defaulted", action, "coordinator")
+
+
+def test_answer_successor_reserve_and_reconcile(env):
+    """F7: after the owner answers, the resumed task reserves a
+    successor while the quarantined attempt still holds its slot;
+    reconcile then resolves the quarantine on runner evidence without
+    touching the successor."""
+    make_account(env, "acc-a", grants=[GRANT], capacity=2)
+    make_task(env, "t1", selector=exact("acc-a"))
+    att = _running_attempt(env)
+    q = decisions.ask(env.conn, project_id="p1",
+                      decision_class="design_flaw", owner="o",
+                      affected_tasks=["t1"], now=env.clock.now())
+    assert attempt_row(env, att)["state"] == "quarantined"
+    assert task_row(env, "t1")["status"] == "waiting"
+    decisions.answer(env.conn, q, text="resume", answered_by="owner",
+                     now=env.clock.now())
+    assert task_row(env, "t1")["status"] == "eligible"
+    with tx(env.conn):
+        succ, reason = scheduler.reserve(env.conn, task_row(env, "t1"),
+                                         now=env.clock.now())
+    assert succ is not None, reason
+    assert succ["attempt_id"] != att
+    env.runner.start({"attempt_id": succ["attempt_id"],
+                      "packet_digest": succ["packet_digest"]})
+    report = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                 now=env.clock.now(), project_id="p1")
+    assert att in report["released"]
+    assert attempt_row(env, att)["state"] == "stopped"
+    assert succ["attempt_id"] in report["reattached"]
+    assert attempt_row(env, succ["attempt_id"])["state"] == "running"
+    assert task_row(env, "t1")["status"] == "in_progress"
+    assert free_account_slots(env, "acc-a") == 1
+
 
 def test_invalid_default_rejected(db):
     with pytest.raises(ValueError):

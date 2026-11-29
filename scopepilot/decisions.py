@@ -52,8 +52,8 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
              None if owner_question else now, str(now),
              None if owner_question else decision_reason))
         if not owner_question:
-            _apply_action(conn, {"project_id": project_id,
-                                 "affected_tasks": json.dumps(affected_tasks)}, default_action, now)
+            _apply_action(conn, project_id, affected_tasks, default_action,
+                          stop_execution, now)
             record_event(conn, "decision.defaulted", "coordinator", project_id=project_id,
                          payload=json.dumps({"question_id": qid, "default": default_action,
                                              "reason": decision_reason}), now=now)
@@ -65,21 +65,7 @@ def ask(conn, *, project_id, decision_class, owner, options=None,
             "condition": condition, "projected_spend_usd": projected_spend_usd,
         }, now=now)
         for task_id in affected_tasks:
-            att = conn.execute(
-                "SELECT * FROM attempts a JOIN tasks t"
-                " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
-                " WHERE t.task_id=? AND t.project_id=? AND a.project_id=? AND a.state IN"
-                " ('reserved','running')"
-                " ORDER BY a.created_at DESC LIMIT 1",
-                (task_id, project_id, project_id)).fetchone()
-            if att is not None:
-                if stop_execution:
-                    _bump(conn, task_id, att["task_revision"], now)
-                conn.execute(
-                    "UPDATE attempts SET state=?, updated_at=?"
-                    " WHERE attempt_id=?",
-                    ("quarantined" if stop_execution else "waiting_decision",
-                     str(now), att["attempt_id"]))
+            _hold_task(conn, task_id, project_id, stop_execution, now)
             conn.execute(
                 "UPDATE tasks SET status='waiting' WHERE task_id=? AND project_id=?"
                 " AND status IN ('proposed','eligible','reserved',"
@@ -131,7 +117,9 @@ def apply_due_defaults(conn, *, now, project_id=None):
                 (q["default_action"], now, q["question_id"], q["project_id"]))
             if updated.rowcount != 1:
                 continue
-            _resume(conn, q, now)
+            _apply_action(conn, q["project_id"],
+                          json.loads(q["affected_tasks"]),
+                          q["default_action"], True, now)
             record_event(conn, "decision.defaulted", "coordinator",
                          project_id=q["project_id"],
                          payload=json.dumps(
@@ -277,25 +265,58 @@ def pending(conn, project_id):
         (project_id,)).fetchall()
 
 
-def _apply_action(conn, q, action, now):
-    if action == "resume":
-        _resume(conn, q, now)
-    elif action in {"hold", "cancel"}:
-        for task_id in json.loads(q["affected_tasks"]):
-            if action == "cancel":
-                attempts = conn.execute(
-                    "SELECT a.attempt_id, a.task_revision FROM attempts a JOIN tasks t"
-                    " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
-                    " WHERE a.task_id=? AND a.project_id=? AND t.project_id=?"
-                    " AND a.state IN ('reserved','running','waiting_decision')",
-                    (task_id, q["project_id"], q["project_id"])).fetchall()
-                for attempt in attempts:
-                    _bump(conn, task_id, attempt["task_revision"], now)
-                    conn.execute("UPDATE attempts SET state='quarantined', updated_at=? WHERE attempt_id=?",
-                                 (str(now), attempt["attempt_id"]))
-            conn.execute("UPDATE tasks SET status=? WHERE task_id=? AND project_id=?"
+def _apply_action(conn, project_id, affected_tasks, action,
+                  stop_execution, now):
+    """Closed-set default effects (D-70/F2): resume puts held tasks back
+    to eligible, hold leaves them waiting with their live attempts
+    fenced like a pending question does, cancel closes them and
+    quarantines every live attempt on the revision."""
+    if action == "hold":
+        for task_id in affected_tasks:
+            _hold_task(conn, task_id, project_id, stop_execution, now)
+            conn.execute(
+                "UPDATE tasks SET status='waiting' WHERE task_id=?"
+                " AND project_id=? AND status IN ('proposed','eligible',"
+                " 'reserved','in_progress','verified','waiting')",
+                (task_id, project_id))
+    elif action == "cancel":
+        for task_id in affected_tasks:
+            attempts = conn.execute(
+                "SELECT a.attempt_id, a.task_revision FROM attempts a JOIN tasks t"
+                " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
+                " WHERE a.task_id=? AND a.project_id=? AND t.project_id=?"
+                " AND a.state IN ('reserved','running','waiting_decision')",
+                (task_id, project_id, project_id)).fetchall()
+            for attempt in attempts:
+                _bump(conn, task_id, attempt["task_revision"], now)
+                conn.execute("UPDATE attempts SET state='quarantined', updated_at=? WHERE attempt_id=?",
+                             (str(now), attempt["attempt_id"]))
+            conn.execute("UPDATE tasks SET status='closed' WHERE task_id=? AND project_id=?"
                          " AND status IN ('proposed','eligible','reserved','in_progress','verified','waiting')",
-                         ('waiting' if action == 'hold' else 'closed', task_id, q["project_id"]))
+                         (task_id, project_id))
+    else:
+        _resume(conn, {"project_id": project_id,
+                       "affected_tasks": json.dumps(list(affected_tasks))}, now)
+
+
+def _hold_task(conn, task_id, project_id, stop_execution, now):
+    """Park one affected task's latest live attempt the same way a
+    pending owner question does: stop_execution fences and quarantines
+    it (slots stay held until independent termination evidence),
+    otherwise it moves to waiting_decision with its fence intact."""
+    att = conn.execute(
+        "SELECT a.attempt_id, a.task_revision FROM attempts a JOIN tasks t"
+        " ON a.task_id=t.task_id AND a.task_revision=t.task_revision"
+        " WHERE t.task_id=? AND t.project_id=? AND a.project_id=? AND a.state IN"
+        " ('reserved','running') ORDER BY a.created_at DESC LIMIT 1",
+        (task_id, project_id, project_id)).fetchone()
+    if att is not None:
+        if stop_execution:
+            _bump(conn, task_id, att["task_revision"], now)
+        conn.execute(
+            "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?",
+            ("quarantined" if stop_execution else "waiting_decision",
+             str(now), att["attempt_id"]))
 
 
 def _resume(conn, q, now):

@@ -1,7 +1,7 @@
 import json
 
 from scopepilot import cli
-from scopepilot.db import connect, migrate
+from scopepilot.db import connect, migrate, tx
 
 
 def test_owner_commands_and_project_spend_limit(tmp_path, capsys):
@@ -93,6 +93,31 @@ def test_report_path_does_not_overwrite_another_project(tmp_path):
     assert p['path'] != q['path']
     assert open(p['path']).read().startswith('# p:')
     assert open(q['path']).read().startswith('# q:')
+
+
+def test_tick_scopes_retry_and_reports_to_one_project(tmp_path):
+    """The tick hook retries only the project's own pending deliveries —
+    another project's notification command must not run on this tick —
+    and emits that project's change-only transition report."""
+    from scopepilot import notify, reports
+    conn = connect(str(tmp_path))
+    migrate(conn)
+    for project in ('p', 'other'):
+        conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES(?, 'o','g','1')", (project,))
+    conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',1,'p','g','M1-r1','o','worker','fake','{}','waiting','1')")
+    with tx(conn):
+        notify.send(conn, 'owner_question', {'question_id': 'qp', 'project_id': 'p'}, now=1)
+        notify.send(conn, 'owner_question', {'question_id': 'qo', 'project_id': 'other'}, now=1)
+    reports.tick(conn, 'p', now=2)
+    statuses = dict(conn.execute(
+        "SELECT notification_id,status FROM notifications"
+        " WHERE notification_id LIKE 'owner_question%'"))
+    assert statuses == {'owner_question:qp': 'delivered',
+                        'owner_question:qo': 'pending'}
+    assert len(reports.list_reports(conn, project_id='p')) == 1
+    assert reports.list_reports(conn, project_id='other') == []
+    reports.tick(conn, 'other', now=3)
+    assert conn.execute("SELECT status FROM notifications WHERE notification_id='owner_question:qo'").fetchone()[0] == 'delivered'
 
 
 def test_decision_ask_accepts_projected_spend(tmp_path, capsys):

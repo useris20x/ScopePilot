@@ -28,6 +28,15 @@ def accepted(conn, project_id, milestone_revision, *, now):
     return _write(conn, project_id, milestone_revision, key, now=now)
 
 
+def tick(conn, project_id, *, now):
+    """Project-scoped tick hook for the coordinator loop: retry this
+    project's pending notification deliveries, then emit change-only
+    blocked/overdue transition reports. Scoped so one project's tick
+    never runs another project's notification command."""
+    notify.retry(conn, now=now, project_id=project_id)
+    transitions(conn, project_id, now=now)
+
+
 def transitions(conn, project_id, *, now):
     """Record changes to each milestone's blocked and overdue state."""
     for row in conn.execute("SELECT DISTINCT milestone_revision FROM promotions WHERE project_id=? AND status='applied'", (project_id,)):
