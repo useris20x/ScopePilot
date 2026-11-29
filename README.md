@@ -10,8 +10,9 @@ implemented at engineering-evidence level, covering S1/S2, U1–U3, I1–I11,
 the project template, usage limits, the D-12 worker sandbox, the release
 scenario, plus M3 autopilot daemon, change-only alerts and full scheduler
 wiring (structured role output, failover, verification, critic pipeline,
-serial staging integration), and M4 policy-as-data, quota probes and the
-spend guard.**
+serial staging integration), M4 policy-as-data, quota probes and the
+spend guard, M5 multi-project scheduling, and the M6 owner channel
+(decision routing, notifications and milestone reports).**
 
 ## What it does
 
@@ -244,6 +245,54 @@ weighted-fair-share dispatch round across active projects, so projects
 share account and worker capacity according to priority without one
 project draining the pool.
 
+## Owner channel (M6)
+
+The owner is interrupted only for things that need a human: a
+`design_flaw` (a flaw that changes what the owner approved) and
+`spend_over_limit` (projected spend above the project's
+`spend_limit_usd`, set with `project set-spend-limit`). Every other
+`decision ask` class is auto-decided inside the same transaction — the
+default action is applied and the row is recorded
+`answered_by="coordinator"` — and an unknown class is refused. A
+`spend_over_limit` ask at or under the limit auto-decides the same way;
+only the over-limit projection stays open as an owner question.
+
+```sh
+python3 -m scopepilot --data-dir .scopepilot owner questions [--project P]
+python3 -m scopepilot --data-dir .scopepilot owner answer Q-… --text "…"
+python3 -m scopepilot --data-dir .scopepilot owner reports [--project P] [--since TS]
+```
+
+### Notifications: at-least-once, idempotent per question
+
+Each owner question queues exactly one notification keyed by
+`question_id` (`owner_question:<qid>`; reports use `report:<id>`), so a
+repeat `ask` can never double-notify and a delivered row is never
+pending again. Delivery is **at-least-once**: the default sink appends
+one deduplicated JSON line per question to
+`<data-dir>/outbox/owner.jsonl`; a policy `notification_command` argv
+(no shell, `notification_timeout_s` default 10 s) receives the payload
+JSON on stdin with the identity in `SCOPEPILOT_NOTIFY_ID`. A failed
+command is recorded (`attempts`, `last_error`) and retried on the next
+tick — never lost — and a crash after the receiver acted but before the
+delivered commit can invoke it again, so receivers should deduplicate
+durably by `question_id`.
+
+### Milestone reports and derived export
+
+`milestone accept` writes one report per milestone
+(`accepted:<rev>`), and change-only blocked/overdue transitions write
+more; nothing is emitted when nothing changed. The `reports` table row
+— full markdown text included — is the source of truth and commits
+inside the writer's transaction, so a rollback leaves no file behind.
+The markdown under `<data-dir>/reports/<milestone>-<rev>-<report_id>.md`
+is a **derived export**: `export_pending` runs on every tick and from
+`owner reports` / `decision tick`, refuses inside an open transaction,
+writes via a unique tmp file plus `os.replace`, then marks
+`exported_at`. It is idempotent — a crash between write and mark only
+re-exports identical bytes, and file names are bound to the report row
+id, so they are never reused.
+
 ## Autopilot daemon (`scopepilot.autopilot`) and change-only alerts
 
 M3 delivers the autonomous coordinator loop, change-only progress monitoring,
@@ -447,6 +496,8 @@ scopepilot/
   scheduler.py  slots, fences, dispatch intents, submissions, reconcile
   contracts.py  task contracts, dep validation, plan approval
   decisions.py  decision classes, deadlines, defaults
+  notify.py     owner notifications: deduped queue, command/outbox sinks
+  reports.py    milestone reports (DB source of truth) + derived export
   verifier.py   trusted checks + result binding
   gates.py      submission pipeline + critic verdicts
   handoff.py    fence+queue successor, operator attach
