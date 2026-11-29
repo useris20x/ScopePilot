@@ -265,18 +265,23 @@ python3 -m scopepilot --data-dir .scopepilot owner reports [--project P] [--sinc
 
 ### Notifications: at-least-once, idempotent per question
 
-Each owner question queues exactly one notification keyed by
-`question_id` (`owner_question:<qid>`; reports use `report:<id>`), so a
-repeat `ask` can never double-notify and a delivered row is never
-pending again. Delivery is **at-least-once**: the default sink appends
-one deduplicated JSON line per question to
+Each owner-bound `ask` mints a fresh `question_id` (`Q-…`) and queues
+one notification `owner_question:<qid>` (reports use `report:<id>`).
+Repeating an identical ask is a new question and notifies again —
+deduplication is keyed on the question, not the ask's content. What
+is idempotent is delivery of that one question: the notification row
+is `INSERT OR IGNORE`d on `owner_question:<qid>`, a delivered row is
+never pending again, and every attempt — the first try and each
+retry — hands the sink the same idempotency identity in
+`SCOPEPILOT_NOTIFY_ID`. Delivery is **at-least-once**: the default
+sink appends one deduplicated JSON line per question to
 `<data-dir>/outbox/owner.jsonl`; a policy `notification_command` argv
-(no shell, `notification_timeout_s` default 10 s) receives the payload
-JSON on stdin with the identity in `SCOPEPILOT_NOTIFY_ID`. A failed
-command is recorded (`attempts`, `last_error`) and retried on the next
-tick — never lost — and a crash after the receiver acted but before the
-delivered commit can invoke it again, so receivers should deduplicate
-durably by `question_id`.
+(no shell, `notification_timeout_s` default 10 s) receives the
+payload JSON on stdin with the identity in `SCOPEPILOT_NOTIFY_ID`. A
+failed command is recorded (`attempts`, `last_error`) and retried on
+the next tick — never lost — and a crash after the receiver acted but
+before the delivered commit can invoke it again, so receivers should
+deduplicate durably by `question_id`.
 
 ### Milestone reports and derived export
 

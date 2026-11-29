@@ -133,6 +133,21 @@ def test_ac5_owner_channel_real_paths(env, capsys):
     assert {q['question_id']
             for q in json.loads(capsys.readouterr().out)} == {over}
 
+    # A repeated identical ask is a new question: fresh question_id,
+    # fresh notification identity, second sink delivery — dedup is
+    # per question, not per ask (F1).
+    q_flaw2 = decisions.ask(
+        env.conn, project_id='p1', decision_class='design_flaw',
+        owner='o', affected_tasks=['t-flaw'], now=env.clock.now())
+    assert q_flaw2 != q_flaw
+    got = _sink_calls(calls)
+    assert [c['question_id'] for c in got] == [over, q_flaw, q_flaw2]
+    assert got[-1]['_notify_id'] == q_flaw2
+    assert cli.main(['--data-dir', env.data_dir, 'owner', 'answer',
+                     q_flaw2, '--text', 'proceed anyway']) == 0
+    capsys.readouterr()
+    assert task_row(env, 't-flaw')['status'] == 'eligible'
+
     # Milestone accept through the real gate: journey check + PASS
     # verdict bound to the staging SHA + PM accept + CAS publish.
     canon, head, _seed = make_repo(env.tmp_path / 'rel')
