@@ -116,6 +116,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 from . import accounts, gitops
@@ -160,7 +161,7 @@ _QUIET_ATTEMPT_STATES = ("reserved", "running", "waiting_decision",
                          "cancelling", "quarantined")
 
 
-def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False):
+def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None):
     """Single entry point for every `ao` CLI invocation. argv list only —
     never a shell. Raises ScopePilotError on a missing binary, timeout,
     non-zero exit, OS-level spawn failure or unparseable JSON.
@@ -184,8 +185,41 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False):
         raise err
     cmd = [bin_path, *[str(a) for a in args]]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, check=False)
+        if on_spawn is None:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout, check=False)
+        else:
+            # The gate prevents exec until the child identity is durable. If
+            # the coordinator dies before recording it, EOF prevents launch.
+            read_fd, write_fd = os.pipe()
+            gate = ("import os,sys; f=int(sys.argv[1]); "
+                    "b=os.read(f,1); os.close(f); "
+                    "os.execv(sys.argv[2],sys.argv[2:]) if b == b'1' else sys.exit(1)")
+            try:
+                child = subprocess.Popen([sys.executable, "-c", gate, str(read_fd), *cmd],
+                                         pass_fds=(read_fd,), stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+            except BaseException:
+                os.close(read_fd)
+                os.close(write_fd)
+                raise
+            os.close(read_fd)
+            try:
+                on_spawn(child.pid)
+                os.write(write_fd, b"1")
+            except BaseException:
+                child.kill()
+                child.wait()
+                raise
+            finally:
+                os.close(write_fd)
+            try:
+                stdout, stderr = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            proc = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         err = ScopePilotError(
             f"ao command timed out after {timeout}s: {' '.join(cmd)}")
@@ -239,6 +273,16 @@ def _session_ls(project_id):
     if (not isinstance(data, dict) or not isinstance(data.get("data"), list)
             or any(not isinstance(row, dict) for row in data["data"])):
         raise ScopePilotError("ao session ls returned a malformed data envelope")
+    # AO 0.15.6 sessionListEntry always serializes these fields, but
+    # omits empty branch and harness values.  Identity and liveness must
+    # be trustworthy even when a caller is looking for a different ID.
+    for row in data["data"]:
+        if (any(not isinstance(row.get(key), str) or not row[key].strip()
+                for key in ("id", "projectId", "role"))
+                or not isinstance(row.get("isTerminated"), bool)
+                or any(key in row and not isinstance(row[key], str)
+                       for key in ("branch", "harness"))):
+            raise ScopePilotError("ao session ls returned an incomplete session row")
     return data["data"]
 
 
@@ -313,8 +357,7 @@ def _in_flight(att):
 # Within it a session matching a 'running' attempt's snapshot is the
 # spawn's own pending evidence — spawn_worker alone owns the exactly-one
 # decision, so the tick neither binds it nor alerts on it (F11/F12/F14).
-# Past it the spawn provably ended (crash without a disposition), so a
-# matching session warns like any other unaccounted one.
+# Past it the spawn may still be active; matching sessions warn.
 _SPAWN_RESOLVE_WINDOW_S = 180.0
 
 # D-58: bound on how long a second `ao spawn` claimant polls for the
@@ -400,6 +443,34 @@ def _warned_session_ids(conn, project_id):
     return warned
 
 
+def _mark_stale_spawn_locks(conn, project_id, now):
+    try:
+        current = float(time.time() if now is None else now)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not math.isfinite(current):
+        return
+    rows = conn.execute(
+        "SELECT l.*, a.project_id AS owner_project FROM ao_spawn_lock l "
+        "JOIN attempts a ON a.attempt_id=l.attempt_id "
+        "WHERE a.project_id=? AND l.spawn_stale=0", (project_id,)).fetchall()
+    for row in rows:
+        try:
+            claimed = float(row["claimed_at"])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(claimed) or current - claimed <= _SPAWN_RESOLVE_WINDOW_S:
+            continue
+        with tx(conn):
+            changed = conn.execute(
+                "UPDATE ao_spawn_lock SET spawn_stale=1 WHERE attempt_id=? AND spawn_stale=0",
+                (row["attempt_id"],))
+            if changed.rowcount:
+                record_event(conn, "ao.owner_alert", "coordinator",
+                             project_id=row["owner_project"], attempt_id=row["attempt_id"],
+                             payload=json.dumps({"alert": "spawn_stale"}), now=now)
+
+
 def detect_unaccounted_sessions(conn, project_id, *, now=None):
     """AC-4 detection tick: list the project's live AO sessions through
     the documented read-only ``ao session ls --project <id> --json``
@@ -424,12 +495,13 @@ def detect_unaccounted_sessions(conn, project_id, *, now=None):
     holds the spawn lock (F11/F12/F14:
     the spawn's own post-listing owns the exactly-one decision, so a
     healthy spawn's own session must not alert mid-bind). Once the
-    window lapses the spawn provably ended, and the session warns
+    window lapses the spawn may still be active, and the session warns
     like any other unaccounted one. An orchestrator-role row is never
     evidence and warns too. Only a session id recorded on a LIVE
     attempt is quiet: a recorded id on a terminal attempt whose
     session still lists live is a leaked session and warns (D-44).
     """
+    _mark_stale_spawn_locks(conn, project_id, now)
     sessions = _session_ls(project_id)
     rows = conn.execute(
         "SELECT attempt_id, external_handle, state, fence, task_id,"
@@ -772,8 +844,19 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                           "ao_project": ao_project,
                           "before_ids": sorted(before_ids)}), now=now)
 
+    def register_child(pid):
+        start = _proc_start(pid)
+        if start is None:
+            raise ScopePilotError("cannot establish AO spawn process identity")
+        with tx(conn):
+            cur = conn.execute(
+                "UPDATE ao_spawn_lock SET spawn_pid=?, spawn_start=? WHERE attempt_id=?",
+                (pid, start, target_id))
+            if cur.rowcount != 1:
+                raise ScopePilotError("AO spawn lock disappeared before launch")
+
     try:
-        run_ao(spawn_argv, timeout=120)
+        run_ao(spawn_argv, timeout=120, on_spawn=register_child)
     except ScopePilotError as e:
         if getattr(e, "pre_exec", False):
             # The ao process was never started: provably no session.
@@ -977,10 +1060,14 @@ def _claim_reserved(conn, attempt_id, account_id, now, *, ao_project=None):
             (lock_project,)).fetchone()
         if held is not None and held["attempt_id"] != attempt_id:
             raise _SpawnLockHeld(lock_project, held["attempt_id"])
+        owner_pid = os.getpid()
+        owner_start = _proc_start(owner_pid)
+        if owner_start is None:
+            raise Conflict("cannot establish spawn coordinator identity")
         conn.execute(
             "INSERT OR IGNORE INTO ao_spawn_lock"
-            " (project_id, attempt_id, claimed_at) VALUES (?,?,?)",
-            (lock_project, attempt_id, str(now)))
+            " (project_id, attempt_id, claimed_at, owner_pid, owner_start) VALUES (?,?,?,?,?)",
+            (lock_project, attempt_id, str(now), owner_pid, owner_start))
         conn.execute(
             "UPDATE attempts SET account_id=?, external_handle=NULL,"
             " state='running', heartbeat_at=?, updated_at=?"
@@ -1334,20 +1421,44 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
                  "final_state": final_state}), now=now)
 
 
+def _proc_start(pid):
+    """Linux start ticks, robust to spaces and parentheses in comm."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
+            stat = f.read()
+        return str(int(stat[stat.rindex(")") + 2:].split()[19]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_gone(pid, start):
+    try:
+        pid = int(pid)
+        expected = int(start)
+        if pid <= 0 or expected < 0:
+            return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
+            stat = f.read()
+        actual = int(stat[stat.rindex(")") + 2:].split()[19])
+    except FileNotFoundError:
+        # A missing procfs is not evidence that a particular process died.
+        return os.path.exists("/proc/self/stat")
+    except (OSError, ValueError, IndexError):
+        return False
+    return actual != expected
+
+
 def _check_resolve_lock(lock, attempt_id, now):
     if lock is None:
         return
-    try:
-        claimed = float(lock["claimed_at"])
-        current = float(now)
-        stale = (math.isfinite(claimed) and math.isfinite(current)
-                 and current - claimed > _SPAWN_RESOLVE_WINDOW_S)
-    except (TypeError, ValueError, OverflowError):
-        stale = False
-    if not stale:
+    if not (_process_gone(lock["owner_pid"], lock["owner_start"])
+            and _process_gone(lock["spawn_pid"], lock["spawn_start"])):
         raise Conflict(
-            f"attempt {attempt_id}: spawn may still be in flight or its "
-            "lock timestamp is invalid; retry after the resolve window")
+            f"attempt {attempt_id}: spawn may still be in flight or process "
+            "identity is unknown; confirm both processes have exited")
 
 
 def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
@@ -1369,10 +1480,10 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
     nothing is written.
 
     ``--none``: the fresh listing must show ZERO novel sessions for
-    the attempt's branch (non-orchestrator, branch+harness match, id
-    absent from before_ids); a missing snapshot fails closed — the
-    listing must show zero live sessions on the derived
-    branch+harness AT ALL. Then in ONE transaction the lock row is
+    the attempt's branch (non-orchestrator, same branch whatever the
+    harness, id absent from before_ids); a missing snapshot fails
+    closed — the listing must show zero live sessions on the derived
+    branch AT ALL. Then in ONE transaction the lock row is
     deleted, the attempt moves to 'stopped' and its slots release —
     the only path that frees a quarantined-NULL attempt's slots. A
     novel match is a Conflict naming the ids."""
@@ -1391,13 +1502,14 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
     if now is None:
         now = time.time()
     lock = conn.execute(
-        "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+        "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
         (attempt_id,)).fetchone()
     if att["state"] != "quarantined" and lock is None:
         raise Conflict(
             f"attempt {attempt_id} is {att['state']} and holds no "
             "spawn lock — `ao resolve` applies only to a quarantined "
             "AO attempt or one holding the per-AO-project spawn lock")
+    _mark_stale_spawn_locks(conn, att["project_id"], now)
     _check_resolve_lock(lock, attempt_id, now)
     snap = _spawn_snapshot(conn, attempt_id)
     ao_project = ((snap or {}).get("ao_project")
@@ -1454,7 +1566,7 @@ def _resolve_session(conn, att, attempt_id, session_id, sessions, now):
             "SELECT state, external_handle FROM attempts"
             " WHERE attempt_id=?", (attempt_id,)).fetchone()
         lock = conn.execute(
-            "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+            "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
             (attempt_id,)).fetchone()
         _check_resolve_lock(lock, attempt_id, now)
         locked = lock is not None
@@ -1507,14 +1619,18 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
     session — verified against a FRESH listing, then the attempt stops
     and its slots release in one transaction (the only release path a
     quarantined-NULL attempt has)."""
+    unknown = [row["id"] for row in sessions
+               if not row.get("branch", "").strip()
+               or not row.get("harness", "").strip()]
+    if unknown:
+        raise Conflict(f"attempt {attempt_id}: unknown session rows {unknown}; refusing --none")
     snap = _spawn_snapshot(conn, attempt_id)
     if snap is not None and snap["branch"]:
         novel = sorted(
             s["id"] for s in sessions
             if s.get("id") and not s.get("isTerminated")
             and s.get("role") != "orchestrator"
-            and str(s.get("branch") or "") == snap["branch"]
-            and s.get("harness") == snap["harness"]
+            and s.get("branch") == snap["branch"]
             and s["id"] not in snap["before_ids"])
         if novel:
             raise Conflict(
@@ -1525,23 +1641,18 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
         # Missing snapshot (the claim->snapshot crash window, F16):
         # the novelty rule cannot be replayed, so fail closed — refuse
         # unless the listing shows ZERO live sessions on the attempt's
-        # branch+harness at all.
+        # branch at all, whatever their harness.
         starting = att["checkpoint_sha"] or att["base_sha"]
         if not starting:
             raise Conflict(
                 f"attempt {attempt_id}: no persisted ao.spawn_snapshot "
                 "and no base/checkpoint SHA — the attempt's branch "
                 "cannot be derived; refusing --none (fail closed)")
-        acct = conn.execute(
-            "SELECT harness FROM accounts WHERE account_id=?",
-            (att["account_id"],)).fetchone() if att["account_id"] else None
-        harness = acct["harness"] if acct else None
         branch = _worker_branch(attempt_id, starting)
         live = sorted(
             s["id"] for s in sessions
             if s.get("id") and not s.get("isTerminated")
-            and str(s.get("branch") or "") == branch
-            and (harness is None or s.get("harness") == harness))
+            and s.get("branch") == branch)
         if live:
             raise Conflict(
                 f"attempt {attempt_id}: no persisted ao.spawn_snapshot "
@@ -1553,7 +1664,7 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
             "SELECT state, external_handle FROM attempts"
             " WHERE attempt_id=?", (attempt_id,)).fetchone()
         lock = conn.execute(
-            "SELECT project_id, claimed_at FROM ao_spawn_lock WHERE attempt_id=?",
+            "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
             (attempt_id,)).fetchone()
         _check_resolve_lock(lock, attempt_id, now)
         locked = lock is not None

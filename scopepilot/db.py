@@ -326,8 +326,16 @@ CREATE TABLE ao_spawn_lock (
 );
 """
 
+SCHEMA_V7 = """
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_pid INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_start TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_start TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_stale INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
-              5: SCHEMA_V5, 6: SCHEMA_V6}
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

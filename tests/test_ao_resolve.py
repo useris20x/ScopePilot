@@ -25,6 +25,7 @@ The fake_ao/AO_BIN harness is reused via ``import test_ao_agent``
 (the way test_ao_spawn_lock.py and test_ao_integration.py do it).
 """
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -218,6 +219,7 @@ def test_resolve_session_on_lock_held_attempt(env, fake_ao, tmp_path):
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
     env.clock.advance(181)
+    env.conn.execute("UPDATE ao_spawn_lock SET owner_start='0', spawn_pid=?, spawn_start='0' WHERE attempt_id=?", (os.getpid(), att_id))
     branch = _branch(att_id, head)
     tao._record_snapshot(env, att_id, branch)
     tao.set_live_sessions(fake_ao, [
@@ -415,6 +417,7 @@ def test_resolve_none_clears_lock_row(env, fake_ao, tmp_path):
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
     env.clock.advance(181)
+    env.conn.execute("UPDATE ao_spawn_lock SET owner_start='0', spawn_pid=?, spawn_start='0' WHERE attempt_id=?", (os.getpid(), att_id))
     tao._record_snapshot(env, att_id, _branch(att_id, head))
     tao.set_live_sessions(fake_ao, [])
     out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
@@ -665,6 +668,49 @@ def test_malformed_listing_never_releases_capacity(env, fake_ao, tmp_path, monke
     assert tao.attempt(env, att_id)["state"] == "quarantined"
 
 
+@pytest.mark.parametrize("field", ["id", "projectId", "role", "isTerminated"])
+@pytest.mark.parametrize("operation", ["none", "kill"])
+def test_missing_required_row_field_cannot_prove_absence(
+        env, fake_ao, tmp_path, monkeypatch, field, operation):
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    if operation == "kill":
+        env.conn.execute("UPDATE attempts SET external_handle='sess-late' WHERE attempt_id=?", (att_id,))
+    row = tao.live_session("sess-late", branch=branch)
+    del row[field]
+    monkeypatch.setattr(ao_agent, "run_ao", lambda argv, **kw: {"data": [row]} if argv[:2] == ["session", "ls"] else "")
+    with pytest.raises((Conflict, ScopePilotError)):
+        if operation == "none":
+            ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+        else:
+            ao_agent.ensure_session_dead(env.conn, att_id, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
+
+
+@pytest.mark.parametrize("field", ["branch", "harness"])
+@pytest.mark.parametrize("snapshot", [True, False])
+def test_optional_missing_match_field_cannot_prove_none(
+        env, fake_ao, tmp_path, monkeypatch, field, snapshot):
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path, snapshot=snapshot)
+    row = tao.live_session("sess-late", branch=branch)
+    del row[field]
+    monkeypatch.setattr(ao_agent, "run_ao", lambda argv, **kw: {"data": [row]})
+    with pytest.raises(Conflict, match="sess-late"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_optional_fields_may_be_absent_when_identity_confirms_kill(
+        env, fake_ao, tmp_path, monkeypatch):
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    env.conn.execute("UPDATE attempts SET external_handle='sess-late' WHERE attempt_id=?", (att_id,))
+    row = tao.live_session("other-session", branch=branch)
+    del row["branch"]
+    del row["harness"]
+    monkeypatch.setattr(ao_agent, "run_ao", lambda argv, **kw: {"data": [row]} if argv[:2] == ["session", "ls"] else "")
+    assert ao_agent.ensure_session_dead(env.conn, att_id, now=env.clock.now())
+
+
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_override_project_persisted_for_ambiguous_spawn_resolution(env, fake_ao, tmp_path, mode):
     head, repo = tao._ao_env(env, fake_ao, tmp_path)
@@ -749,6 +795,7 @@ def test_resolution_cannot_release_during_overlapping_spawn(
     worker.start()
     try:
         assert entered.wait(10), outcome
+        env.clock.advance(181)
         with pytest.raises(Conflict, match="in flight"):
             ao_agent.resolve_attempt(env.conn, att_id, none=True,
                                      now=env.clock.now())
@@ -760,4 +807,95 @@ def test_resolution_cannot_release_during_overlapping_spawn(
     assert not worker.is_alive()
     assert len(outcome) == 1 and isinstance(outcome[0], dict), outcome
     assert tao.attempt(env, att_id)["external_handle"] == "sess-abc123"
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_stale_lock_alert_is_change_only_and_preserves_capacity(env, fake_ao, tmp_path):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.clock.advance(181)
+    for _ in range(2):
+        ao_agent.detect_unaccounted_sessions(env.conn, "p1", now=env.clock.now())
+    row = env.conn.execute("SELECT spawn_stale FROM ao_spawn_lock WHERE attempt_id=?", (att_id,)).fetchone()
+    assert row[0] == 1
+    alerts = env.conn.execute("SELECT payload FROM events WHERE kind='ao.owner_alert' AND attempt_id=?", (att_id,)).fetchall()
+    assert len(alerts) == 1 and json.loads(alerts[0][0])["alert"] == "spawn_stale"
+    assert tao.free_slots(env, "a1") == 0
+
+
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.conn.execute("UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL WHERE attempt_id=?", (att_id,))
+    env.clock.advance(181)
+    with pytest.raises(Conflict, match="identity"):
+        ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(), **({"none": True} if mode == "none" else {"session_id": "s"}))
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
+    conn = db.connect(str(tmp_path / "old"))
+    conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+    for version in range(1, 7):
+        for stmt in db.MIGRATIONS[version].split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, '')", (version,))
+    conn.execute("INSERT INTO ao_spawn_lock VALUES ('p', 'a', '1')")
+    assert db.migrate(conn) == [7]
+    lock = conn.execute("SELECT * FROM ao_spawn_lock").fetchone()
+    assert lock["owner_pid"] is None and lock["spawn_stale"] == 0
+    with pytest.raises(Conflict, match="identity"):
+        ao_agent._check_resolve_lock(lock, "a", 1000)
+    assert db.migrate(conn) == []
+    conn.close()
+
+
+@pytest.mark.parametrize("live_identity", ["owner", "spawn"])
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_either_live_process_prevents_resolution(env, fake_ao, tmp_path, live_identity, mode):
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    start = ao_agent._proc_start(os.getpid())
+    assert start is not None
+    env.conn.execute("UPDATE ao_spawn_lock SET owner_pid=?, owner_start=?, spawn_pid=?, spawn_start=? WHERE attempt_id=?",
+                     (os.getpid(), start if live_identity == "owner" else "0", os.getpid(), start if live_identity == "spawn" else "0", att_id))
+    env.clock.advance(181)
+    with pytest.raises(Conflict, match="in flight"):
+        ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(), **({"none": True} if mode == "none" else {"session_id": "s"}))
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_missing_procfs_does_not_confirm_process_gone(monkeypatch):
+    monkeypatch.setattr(ao_agent.os.path, "exists", lambda path: False)
+    assert not ao_agent._process_gone(999999999, "1")
+
+
+@pytest.mark.parametrize("field", ["branch", "harness"])
+def test_blank_match_field_is_unknown_even_for_known_id(env, fake_ao, tmp_path, monkeypatch, field):
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    row = tao.live_session("old", branch=branch)
+    row[field] = "   "
+    monkeypatch.setattr(ao_agent, "run_ao", lambda argv, **kw: {"data": [row]})
+    with pytest.raises(Conflict, match="unknown"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
+    assert tao.free_slots(env, "a1") == 0
+
+
+def test_resolve_none_refuses_novel_same_branch_different_harness(
+        env, fake_ao, tmp_path):
+    """D-58: any novel live session on the attempt branch retains slots."""
+    att_id, branch = _quarantined_attempt(env, fake_ao, tmp_path)
+    row = tao.live_session("sess-other-harness", branch=branch)
+    row["harness"] = "another-harness"
+    tao.set_live_sessions(fake_ao, [row])
+    with pytest.raises(Conflict, match="sess-other-harness"):
+        ao_agent.resolve_attempt(env.conn, att_id, none=True, now=env.clock.now())
     assert tao.free_slots(env, "a1") == 0
