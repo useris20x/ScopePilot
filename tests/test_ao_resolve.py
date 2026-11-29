@@ -852,17 +852,73 @@ def test_stale_lock_alert_is_change_only_and_preserves_capacity(env, fake_ao, tm
 
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_missing_process_identity_never_resolves(env, fake_ao, tmp_path, mode):
-    """D-71: unknown process identities block both resolve forms."""
+    """D-71: unknown process identities block both resolve forms —
+    a lock migrated before process tracking carries NULL identities
+    for owner AND child, and resolution can never prove the spawn
+    finished."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
-    env.conn.execute("UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL, claimed_at=? WHERE attempt_id=?",
-                     (str(time.time()), att_id))
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?"
+        " WHERE attempt_id=?",
+        (str(time.time()), att_id))
     env.clock.advance(181)
     with pytest.raises(Conflict, match="identity"):
         ao_agent.resolve_attempt(env.conn, att_id, now=env.clock.now(), **({"none": True} if mode == "none" else {"session_id": "s"}))
+    assert _lock_row(env.conn, att_id) is not None
     assert tao.free_slots(env, "a1") == 0
+
+
+@pytest.mark.parametrize("mode", ["none", "session"])
+def test_migrated_lock_refuses_paused_pre_migration_coordinator(
+        env, fake_ao, tmp_path, mode):
+    """D-71/F3: a pre-migration coordinator can hold the lock while
+    PAUSED after its claim but before run_ao — at that instant no
+    spawn child exists anywhere and its own argv shows no `ao spawn`,
+    yet it can resume and launch one. A real SIGSTOPed process models
+    exactly that state: both resolve forms must still refuse and the
+    lock and slots stay held — absence of a spawn-signature process is
+    NOT evidence the holder is gone."""
+    head, _ = tao._ao_env(env, fake_ao, tmp_path)
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = tao.reserve_attempt(env)
+    tsl._lock_held_attempt(env, att_id)
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"
+        " spawn_pid=NULL, spawn_start=NULL, claimed_at=?"
+        " WHERE attempt_id=?",
+        (str(env.clock.now()), att_id))
+    # the paused pre-migration coordinator: claimed the lock, stopped
+    # before any `ao spawn` child was ever launched — a /proc scan for
+    # a spawn argv would find nothing and wrongly release
+    coordinator = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        os.kill(coordinator.pid, signal.SIGSTOP)
+        branch = _branch(att_id, head)
+        tao._record_snapshot(env, att_id, branch)
+        if mode == "session":
+            tao.set_live_sessions(
+                fake_ao, [tao.live_session("sess-late", branch=branch)])
+            kwargs = {"session_id": "sess-late"}
+        else:
+            tao.set_live_sessions(fake_ao, [])
+            kwargs = {"none": True}
+        with pytest.raises(Conflict, match="identity"):
+            ao_agent.resolve_attempt(
+                env.conn, att_id, now=env.clock.now(), **kwargs)
+        assert _lock_row(env.conn, att_id) is not None
+        assert tao.free_slots(env, "a1") == 0
+    finally:
+        try:
+            os.kill(coordinator.pid, signal.SIGCONT)
+        except OSError:
+            pass
+        coordinator.kill()
+        coordinator.wait()
 
 
 def test_v6_database_migrates_preserving_unknown_lock(tmp_path):
@@ -1021,12 +1077,17 @@ def test_claim_child_window_blocks_while_owner_lives(
 
 @pytest.mark.parametrize("mode", ["none", "session"])
 def test_backdated_migrated_lock_with_live_child_refuses(env, fake_ao, tmp_path, mode):
-    """A live ungated pre-migration child and backdated claim cannot resolve."""
+    """A live ungated pre-migration child — argv still carrying the
+    `ao spawn --project <p>` signature — plus a backdated claim can
+    never resolve: the wall-clock claim time is not process evidence
+    (F5/D-71)."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     tsl._lock_held_attempt(env, att_id)
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)",
+         "spawn", "--project", "p1"])
     try:
         env.conn.execute(
             "UPDATE ao_spawn_lock SET owner_pid=NULL, owner_start=NULL,"

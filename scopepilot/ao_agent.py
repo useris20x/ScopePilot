@@ -1557,10 +1557,10 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
     the same transaction. Any verification failure is a Conflict —
     nothing is written.
 
-    ``--none``: the fresh listing must show ZERO live sessions on the
+    ``--none``: the fresh listing must show ZERO sessions on the
     attempt's branch that are not proven to be its own — every role,
-    every harness, baseline ids included (M9F AC-1; terminated rows
-    excepted — they provably consume nothing and can never be bound).
+    every harness, baseline ids and terminated rows included (M9F
+    AC-1).
     With a persisted snapshot the attempt's branch comes from it;
     a missing snapshot fails closed by deriving the branch from the
     attempt's recorded base/checkpoint — and refusing when neither
