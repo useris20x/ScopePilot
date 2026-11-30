@@ -694,24 +694,46 @@ def _shadow_pass(work, runners, *, now, policy, project_ids, rewritable):
     INSIDE the pass — after the virtual reservations that precede it
     — never precomputed once for the whole pass (F2).
 
+    Before each step, EVERY still-open rewritable revision's stored
+    backend is re-derived through _routed_backend on the CURRENT
+    snapshot, so the pass compares real candidates: left at the
+    importer's 'fake' placeholder every imported task would static-gate
+    'no-runner' in the same round, and the pending pick — and with it
+    the derivation order — would degrade to project order instead of
+    the weighted-fair-share key (AC-F1). A candidate that loses the
+    step is then re-derived next iteration, after the winner's virtual
+    reservation landed, so a mixed-backend pool still re-derives the
+    next grant's backend against the remaining capacity.
+
     Each step re-runs scheduler.simulate_pass on the evolving
     snapshot; accepted dispatches are committed back through the same
     _reserve_gated/_charge_fair_service calls the pass itself makes
     (_shadow_commit_grant), so the allocator reads the state its own
-    next iteration would see. When the allocator's next pick is a
-    rewritable revision whose stored backend is not the enrolled one,
-    the backend normal routing would dispatch under is derived NOW —
-    _routed_backend over the routed selector on this post-reservation
-    state — the row is corrected and the pass re-runs: the account it
-    then grants IS the allocator's pick for the real enrolled
-    backend. Waits need no commit (the pass re-derives them each run;
-    `processed` keeps them single-recorded). Returns [(pid, decision)]
-    in pass order with sequential round numbers."""
+    next iteration would see and the account it grants IS the
+    allocator's pick for the derived backend. Waits need no commit
+    (the pass re-derives them each run; `processed` keeps them
+    single-recorded). Returns [(pid, decision)] in pass order with
+    sequential round numbers."""
     processed = set()           # (pid, task_id) already accepted
     blocked = set()             # task_ids the grant path consumed
     capped = set()              # (pid, bucket) — a cap was observed
     ordered = []
     while True:
+        for key in rewritable:
+            row = work.execute(
+                "SELECT project_id, role, backend, account_selector"
+                " FROM tasks WHERE task_id=? AND task_revision=?",
+                key).fetchone()
+            if (row["project_id"], key[0]) in processed:
+                continue
+            backend = _routed_backend(
+                work, json.loads(row["account_selector"]),
+                project_id=row["project_id"], role=row["role"],
+                runners=runners, now=now)
+            if backend is not None and backend != row["backend"]:
+                work.execute(
+                    "UPDATE tasks SET backend=? WHERE task_id=?"
+                    " AND task_revision=?", (backend, *key))
         sim = scheduler.simulate_pass(work, runners, now=now,
                                       policy=policy,
                                       project_ids=list(project_ids))
@@ -725,19 +747,6 @@ def _shadow_pass(work, runners, *, now, policy, project_ids, rewritable):
         pending.sort(key=lambda item: item[:3])
         _, _, _, pid, d = pending[0]
         key = (d["task_id"], d["task_revision"])
-        if key in rewritable:
-            row = work.execute(
-                "SELECT role, backend, account_selector FROM tasks"
-                " WHERE task_id=? AND task_revision=?", key).fetchone()
-            backend = _routed_backend(
-                work, json.loads(row["account_selector"]),
-                project_id=pid, role=row["role"], runners=runners,
-                now=now)
-            if backend is not None and backend != row["backend"]:
-                work.execute(
-                    "UPDATE tasks SET backend=? WHERE task_id=?"
-                    " AND task_revision=?", (backend, *key))
-                continue
         processed.add((pid, key[0]))
         d["round"] = len(ordered)
         ordered.append((pid, d))

@@ -402,8 +402,10 @@ def test_ac_c1_golden_fixture_is_deterministic(env):
             selector={"mode": "pool", "name": "teamrun:codex"},
             projected_usd=0.25)
 
-    first = shadow_compare.compare_project(env.conn, "p1", ledger)
-    second = shadow_compare.compare_project(env.conn, "p1", ledger)
+    first = shadow_compare.compare_project(
+        env.conn, "p1", ledger, now=env.clock.now())
+    second = shadow_compare.compare_project(
+        env.conn, "p1", ledger, now=env.clock.now())
     assert shadow_compare.render_json(first["report"]) == \
         shadow_compare.render_json(second["report"])
     assert open(first["json_path"]).read() == \
@@ -415,10 +417,14 @@ def test_ac_c1_golden_fixture_is_deterministic(env):
     expected = {
         "report": "shadow-compare",
         "project_id": "p1",
+        "created_at": env.clock.now(),
         "ledger_sha256": report["ledger_sha256"],
         "ledger_schema_version": 2,
         "totals": {
             "tasks": 2, "matched": 1, "mismatched": 1,
+            # T-b's latest shadow decision waited on 'cap-workers';
+            # no row carries the 'unmapped' mismatch (D-168 counts)
+            "cap_spend_violations": 1, "unmapped": 0,
             "ledger": {"attempts": 2, "slot_seconds": 2400.0,
                        "untimed_attempts": 0, "spend_usd": None,
                        "verified": 1, "critic_passed": 0, "accepted": 1},

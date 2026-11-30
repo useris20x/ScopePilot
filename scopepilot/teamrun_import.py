@@ -27,9 +27,26 @@ Every write lands in a single ``db.tx()``: a malformed ledger, an
 unknown ``schema_version``, an unmapped field value or a bad
 dependency rolls the whole import back with no partial state. Import is
 idempotent through a ``teamrun.import`` manifest event holding each
-task's mapped-state digest — re-importing the identical ledger writes
-nothing, and a changed ledger raises a new task revision only for the
-tasks whose mapped state changed.
+task's mapped-state digest — a changed ledger raises a new task
+revision only for the tasks whose mapped state changed, and an
+identical ledger writes no task or check rows at all. But EVERY
+successful import records its manifest, identical or not: consumers
+ordering on "the last import" — the cutover compare-fresh gate —
+must see the most recent import, never a stale one. The re-written
+manifest carries the same provenance: unchanged entries re-bind the
+revision the earlier import provably wrote (F1).
+
+AC-N1: tasks keys globally on ``(task_id, task_revision)`` — there is
+no project column in the primary key — so two ledgers sharing a task
+id cannot both store it as-is. The first import to claim an id keeps
+the bare team-run id; a later import into another project stores the
+task under the deterministic ``<tid>--<project>`` name (numbered
+suffixes when even that is taken) and records the bound name in the
+manifest entry's ``task_id`` field. Manifest entries stay keyed by the
+original team-run id — provenance, dependency edges (translated to the
+stored names at write time) and re-imports all resolve through the
+recorded binding, and ``imported_revisions``/``shadow_compare`` expose
+the stored and the original ids respectively.
 """
 
 import hashlib
@@ -213,6 +230,53 @@ def _latest_task(conn, project_id, tid):
         (tid, project_id)).fetchone()
 
 
+def _candidates(tid, project_id):
+    """AC-N1 storage-name preference order: the bare team-run id, then
+    ``<tid>--<project>`` (legal everywhere a task id travels — ':'
+    would read as a cross-project dep and '~' is not a git refname
+    char), then numbered suffixes."""
+    yield tid
+    base = f"{tid}--{project_id}"
+    yield base
+    for n in range(2, 100):
+        yield f"{base}--{n}"
+
+
+def _resolve_task_ids(conn, project_id, tids, prior_tasks):
+    """tid -> the tasks-row id this import binds it to (AC-N1).
+
+    A manifest-recorded ``task_id`` binding is reused verbatim — it is
+    the provenance that keeps a re-import attached to the rows the
+    earlier import wrote. Otherwise the first candidate with no
+    FOREIGN tasks row wins: a free name stores as-is, a name this
+    project already holds is accepted (the old-row checks below decide
+    whether that is a re-import, a revision or a conflict), and a name
+    another project holds falls through to the deterministic
+    project-suffixed form, so ledgers sharing task ids coexist.
+    """
+    stored, used = {}, set()
+    for tid in tids:
+        entry = prior_tasks.get(tid)
+        bound = entry.get("task_id") if isinstance(entry, dict) else None
+        if isinstance(bound, str) and bound:
+            stored[tid] = bound
+            used.add(bound)
+            continue
+        for cand in _candidates(tid, project_id):
+            if cand in used:
+                continue
+            row = conn.execute(
+                "SELECT project_id FROM tasks WHERE task_id=? LIMIT 1",
+                (cand,)).fetchone()
+            if row is None or row["project_id"] == project_id:
+                stored[tid] = cand
+                used.add(cand)
+                break
+        else:
+            raise Conflict(f"{tid}: no free task id for import")
+    return stored
+
+
 def _write_rev_before(conn, project_id, tid, event_id):
     """The revision the last task write event for (project, tid) before
     event_id named, else None. Inside one import transaction the
@@ -235,8 +299,15 @@ def _write_rev_before(conn, project_id, tid, event_id):
 
 
 def imported_revisions(conn, project_id):
-    """task_id -> {task_revision: recorded agent}, plus task_id -> the
-    revision its latest manifest entry resolved to.
+    """stored task_id -> {task_revision: recorded agent}, plus stored
+    task_id -> the revision its latest manifest entry resolved to.
+
+    The keys are the tasks-row ids the import bound — AC-N1: a ledger
+    task id another project already held is stored under the
+    project-suffixed name its manifest entry records in ``task_id``
+    (absent in pre-namespacing manifests, where the stored id IS the
+    team-run id). Every consumer joins these keys against tasks rows,
+    so they must be the stored names, never the ledger-facing ones.
 
     Each manifest entry binds the EXACT revision the import created or
     carried — digest equality can never stand in for provenance: a
@@ -262,7 +333,9 @@ def imported_revisions(conn, project_id):
             continue
         for tid, entry in entries.items():
             entry = entry if isinstance(entry, dict) else {}
-            prev = prior.get(tid)
+            key = entry.get("task_id")
+            key = key if isinstance(key, str) and key else tid
+            prev = prior.get(key)
             if isinstance(entry.get("revision"), int):
                 rev = entry["revision"]
             elif prev is None:
@@ -270,12 +343,12 @@ def imported_revisions(conn, project_id):
             elif prev["digest"] == entry.get("digest"):
                 rev = prev["rev"]
             else:
-                rev = _write_rev_before(conn, project_id, tid,
+                rev = _write_rev_before(conn, project_id, key,
                                         ev["event_id"])
-            prior[tid] = {"digest": entry.get("digest"), "rev": rev}
-            latest[tid] = rev
+            prior[key] = {"digest": entry.get("digest"), "rev": rev}
+            latest[key] = rev
             if isinstance(rev, int):
-                proven.setdefault(tid, {})[rev] = entry.get("agent")
+                proven.setdefault(key, {})[rev] = entry.get("agent")
     return proven, latest
 
 
@@ -306,13 +379,6 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
     # onto unchanged entries below so a later manual revision is never
     # attributed to the import (F1).
     _, resolved_latest = imported_revisions(conn, project_id)
-    if prior.get("ledger_sha256") == ledger_sha:
-        return {"project_id": project_id, "ledger_sha256": ledger_sha,
-                "imported": [], "revised": [],
-                "unchanged": sorted(prior_tasks), "checks_defined": [],
-                "milestones": sorted(
-                    {t.get("team") or "default" for t in tasks.values()
-                     if isinstance(t, dict)})}
 
     mapped, argvs, meta = {}, {}, {}
     for tid, task in tasks.items():
@@ -323,8 +389,24 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
     imported, revised, unchanged, checks_defined = [], [], [], []
     bound = {}
     with tx(conn):
+        # Inside the write transaction: the bare-name/foreign checks and
+        # the rows they guard must be decided on the locked snapshot.
+        stored = _resolve_task_ids(conn, project_id, order, prior_tasks)
+        # original tid -> stored task_id for dependency translation:
+        # this import's bindings plus every prior-manifest binding, so a
+        # dep naming a team-run id resolves to the row this project
+        # holds even when the dep target is absent from this ledger
+        # version. Any other dep name is a literal tasks-row id (e.g. a
+        # manual task) or an unknown dep validate_dependencies refuses.
+        dep_map = dict(stored)
+        for otid, entry in prior_tasks.items():
+            if isinstance(entry, dict) and isinstance(
+                    entry.get("task_id"), str) and entry["task_id"]:
+                dep_map.setdefault(otid, entry["task_id"])
         for tid in order:
             m = mapped[tid]
+            s = stored[tid]
+            sdeps = [dep_map.get(d, d) for d in m["dependencies"]]
             # Definitions are ensured before the unchanged short-circuit:
             # a deleted row is restored and a foreign row fails closed on
             # every import, not only when a task's mapped state changed.
@@ -350,29 +432,30 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                         version=CHECK_VERSION, argv=argv, now=now)
                     checks_defined.append(f"{cid}@{CHECK_VERSION}")
             prev = prior_tasks.get(tid)
-            old = _latest_task(conn, project_id, tid)
+            old = _latest_task(conn, project_id, s)
             if old is not None and prev is None:
                 raise Conflict(
                     f"{tid}: task exists but was not created by an"
                     " import")
             if old is None and conn.execute(
                     "SELECT 1 FROM tasks WHERE task_id=?",
-                    (tid,)).fetchone() is not None:
-                # tasks keys globally on (task_id, revision): a same-id
-                # row in another project is unmappable, not an
-                # IntegrityError.
+                    (s,)).fetchone() is not None:
+                # tasks keys globally on (task_id, revision): _resolve_
+                # task_ids already steered around foreign rows, so a
+                # stored name that is still taken means a corrupted
+                # binding — fail closed, never an IntegrityError.
                 raise Conflict(
                     f"{tid}: task_id already exists in another project")
             if prev is not None and prev.get("digest") == m["digest"]:
                 # The entry carries the revision the import chain
                 # provably bound — not the live latest, which may be a
                 # later manual revision (F1); None when unproven.
-                bound[tid] = resolved_latest.get(tid)
+                bound[tid] = resolved_latest.get(s)
                 unchanged.append(tid)
                 continue
             if old is None:
                 contracts.add_task(
-                    conn, task_id=tid, task_revision=1,
+                    conn, task_id=s, task_revision=1,
                     project_id=project_id, goal_revision=goal_revision,
                     milestone_revision=m["milestone_revision"],
                     outcome_id=m["outcome_id"], role=m["role"],
@@ -381,20 +464,20 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                     base_sha=m["base_sha"],
                     allowed_paths=m["allowed_paths"],
                     mandatory_checks=m["mandatory_checks"],
-                    dependencies=m["dependencies"],
+                    dependencies=sdeps,
                     criterion_ids=m["criterion_ids"], now=now)
                 revision = 1
                 bound[tid] = 1
                 imported.append(tid)
             else:
                 contracts.validate_dependencies(
-                    conn, project_id, tid, m["dependencies"])
+                    conn, project_id, s, sdeps)
                 # revise_task changes are limited to scalar columns: it
                 # eagerly json.loads updated cols for the JSON list
                 # fields, so those (plus status, which it pins to
                 # 'proposed') are patched on the new revision below.
                 revision = contracts.revise_task(
-                    conn, tid, project_id=project_id, now=now,
+                    conn, s, project_id=project_id, now=now,
                     goal_revision=goal_revision,
                     milestone_revision=m["milestone_revision"],
                     outcome_id=m["outcome_id"], role=m["role"],
@@ -408,8 +491,8 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                     " AND task_revision=?",
                     (json.dumps(m["allowed_paths"]),
                      json.dumps(m["mandatory_checks"]),
-                     json.dumps(m["dependencies"]),
-                     json.dumps(m["criterion_ids"]), tid, revision))
+                     json.dumps(sdeps),
+                     json.dumps(m["criterion_ids"]), s, revision))
                 bound[tid] = revision
                 revised.append(tid)
             # add_task writes no risk and pins 'proposed'; revise_task
@@ -418,17 +501,21 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
             conn.execute(
                 "UPDATE tasks SET status=?, risk=? WHERE task_id=?"
                 " AND task_revision=?",
-                (m["status"], m["risk"], tid, revision))
+                (m["status"], m["risk"], s, revision))
         record_event(
             conn, MANIFEST_EVENT, "coordinator", project_id=project_id,
             payload=json.dumps({
                 "ledger_sha256": ledger_sha,
                 "project_id": project_id,
-                # 'revision' records the exact revision this import
+                # 'task_id' is the tasks-row id the entry is stored
+                # under (AC-N1 — differs from the original team-run id
+                # when another project already held it); 'revision'
+                # records the exact revision this import
                 # created/revised (or the carried provenance for an
                 # unchanged entry) — it is what binds provenance, not
                 # the digest (F1); absent when unprovable.
                 "tasks": {tid: {"digest": mapped[tid]["digest"],
+                                "task_id": stored[tid],
                                 **({"revision": bound[tid]}
                                    if isinstance(bound.get(tid), int)
                                    else {}),
@@ -436,6 +523,7 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
             now=now)
     return {"project_id": project_id, "ledger_sha256": ledger_sha,
             "imported": imported, "revised": revised,
-            "unchanged": unchanged, "checks_defined": checks_defined,
+            "unchanged": sorted(unchanged),
+            "checks_defined": checks_defined,
             "milestones": sorted({m["milestone_revision"]
                                   for m in mapped.values()})}

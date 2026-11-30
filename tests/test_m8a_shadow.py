@@ -891,15 +891,16 @@ def test_f1_manifest_binds_revision_not_digest(env):
                                "status": "pending",
                                "agent": "claude-2"}},
                    name="ledger-b2.json")
-    # identical ledger -> early return, no third manifest
-    assert len(_manifest_tasks(env)) == 2
+    # Identical input records another import while preserving provenance.
+    assert len(_manifest_tasks(env)) == 3
+    assert _manifest_tasks(env)[2][1]["t"]["revision"] == 3
     _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
                                "status": "pending", "agent": "claude-2"},
                          "t2": {"kind": "worker", "team": "m1",
                                 "status": "pending", "agent": "claude-2"}},
                    name="ledger-c.json")
-    assert _manifest_tasks(env)[2][1]["t"]["revision"] == 3
-    assert _manifest_tasks(env)[2][1]["t2"]["revision"] == 1
+    assert _manifest_tasks(env)[3][1]["t"]["revision"] == 3
+    assert _manifest_tasks(env)[3][1]["t2"]["revision"] == 1
 
     policy = _load(env.tmp_path)
     snap, _rewritable = autopilot._shadow_snapshot(
@@ -1196,9 +1197,13 @@ def test_f3_manual_proposed_revision_never_decided(env):
     _assert_no_side_effects(env)
 
 
-@pytest.mark.xfail(strict=True, reason="D-153 cut")
 def test_s2_f2_imported_backend_preserves_fair_priority(env):
-    """Imported real-backend contenders must follow allocator priority."""
+    """AC-F1/D-155: imported real-backend contenders follow allocator
+    priority — with every open imported revision's backend derived
+    before the pass compares candidates, the higher-priority project
+    wins the single-slot pool and the lower records the grant-path
+    wait, never a project-order 'no-runner' on the 'fake'
+    placeholder."""
     policy = _load(env.tmp_path, BASE + """
 [projects.pa]
 priority = 1
@@ -1216,5 +1221,18 @@ priority = 2
         _set_mode(env, pid)
     autopilot.tick_all(env.conn, _runners(env, "local"),
                        now=env.clock.now(), policy=policy)
-    assert [(e["project_id"], e["outcome"]) for e in _shadow_events(env)] == \
+    events = _shadow_events(env)
+    assert [(e["project_id"], e["outcome"]) for e in events] == \
         [("pb", "dispatch"), ("pa", "wait")]
+    first, second = events
+    assert first["task_id"] == "tb" and first["round"] == 0
+    assert first["account_id"] == "acct" and first["backend"] == "local"
+    assert first["priority"] == 2.0
+    assert second["task_id"] == "ta" and second["round"] == 1
+    assert second["wait_reason"] == "pool-empty"
+    assert second["backend"] == "local"
+    # the durable rows keep the importer's placeholders
+    for tid in ("ta", "tb"):
+        row = task_row(env, tid)
+        assert row["status"] == "proposed" and row["backend"] == "fake"
+    _assert_no_side_effects(env)

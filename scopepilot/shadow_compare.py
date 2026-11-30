@@ -27,18 +27,33 @@ project's recorded ``shadow.decision`` events and contract rows:
   and projected USD, and the project's recorded ScopePilot slot/spend
   rows.
 
-The report document is deterministic for a fixed ledger and event
-history: no wall-clock stamps or host paths are embedded, keys are
-sorted, and mismatched rows sort first. It is written atomically as
+The report document is deterministic for a fixed ledger, event
+history and compare clock: no host paths are embedded, keys are
+sorted, and mismatched rows sort first. ``created_at`` is the compare
+clock as a float — the single wall-clock stamp — and
+``totals.cap_spend_violations``/``totals.unmapped`` are the integer
+counts cutover's same-named gates read, computed by calling
+``cutover._cap_spend_violations``/``cutover._unmapped`` on the
+finished document so the report and the gate can never disagree on
+what was counted (D-168). It is written atomically as
 ``<data_dir>/shadow-compare/<project>.json`` plus a short markdown
 rendering at ``<project>.md``; repeat compares overwrite the same
 paths.
+
+AC-N1: report rows are keyed by the ORIGINAL team-run task id, not
+the tasks-row id. When another project already held a ledger task's
+id, the import stored it under the deterministic project-suffixed
+name recorded in the manifest entry's ``task_id``; shadow.decision
+events and tasks rows cite that stored id, so the report resolves it
+back through the manifest bindings — the row key is the ledger's own
+name and the stored name stays visible as ``scopepilot.task_id``.
 """
 
 import hashlib
 import json
 import os
 import tempfile
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -200,6 +215,46 @@ def _teamrun_agents(conn):
         "SELECT account_id, teamrun_agent FROM accounts")}
 
 
+def _teamrun_task_ids(conn, project_id):
+    """stored task_id -> original team-run id, from the project's
+    import manifests (AC-N1). A ledger task id another project already
+    held is stored under a project-suffixed name; the manifest binds
+    it in each entry's ``task_id`` — that binding, never a name
+    pattern, is what maps tasks rows and shadow.decision events back
+    to the ledger's own ids. Latest manifest wins."""
+    orig = {}
+    for ev in conn.execute(
+            "SELECT payload FROM events WHERE kind=? AND project_id=?"
+            " ORDER BY event_id", (teamrun_import.MANIFEST_EVENT,
+                                   project_id)):
+        try:
+            entries = json.loads(ev["payload"]).get("tasks") or {}
+        except (ValueError, TypeError):
+            continue
+        for tid, entry in entries.items():
+            if (isinstance(tid, str) and isinstance(entry, dict)
+                    and isinstance(entry.get("task_id"), str)
+                    and entry["task_id"]):
+                orig[entry["task_id"]] = tid
+    return orig
+
+
+def _rekey_original(items, orig):
+    """stored-keyed dict -> original-id-keyed (AC-N1). Manifest-bound
+    stored ids map to their team-run id; an unbound row whose id
+    coincides with a bound original yields to the bound entry — the
+    ledger's own task is the import's, and the report stays
+    deterministic."""
+    out = {}
+    for stored, value in sorted(items.items()):
+        if stored not in orig:
+            out[stored] = value
+    for stored, value in sorted(items.items()):
+        if stored in orig:
+            out[orig[stored]] = value
+    return out
+
+
 def _mismatches(actual, shadow, mapped_agent=None):
     """Divergence between the ledger's actuals and the allocator's
     latest shadow decision, in a fixed code order. ``mapped_agent`` is
@@ -254,7 +309,7 @@ def _scopepilot_totals(conn, project_id):
     }
 
 
-def _build_report(conn, project_id, doc, ledger_sha):
+def _build_report(conn, project_id, doc, ledger_sha, *, now=None):
     tasks = doc.get("tasks") or {}
     verifications = doc.get("verifications") or []
     critiques = doc.get("critiques") or []
@@ -268,6 +323,11 @@ def _build_report(conn, project_id, doc, ledger_sha):
         " WHERE t2.project_id=tasks.project_id"
         " AND t2.task_id=tasks.task_id)", (project_id,))}
     agent_map = _teamrun_agents(conn)
+    # AC-N1: report identity is the ORIGINAL team-run id — tasks rows
+    # and shadow decisions cite the stored id, the manifest binds it.
+    orig = _teamrun_task_ids(conn, project_id)
+    sp_tasks = _rekey_original(sp_tasks, orig)
+    shadow_latest = _rekey_original(shadow_latest, orig)
 
     rows = []
     for tid in sorted(set(tasks) | set(sp_tasks) | set(shadow_latest)):
@@ -302,7 +362,8 @@ def _build_report(conn, project_id, doc, ledger_sha):
             "actual": actual,
             "shadow": shadow,
             "teamrun_agent": mapped,
-            "scopepilot": ({"task_revision": sp["task_revision"],
+            "scopepilot": ({"task_id": sp["task_id"],
+                            "task_revision": sp["task_revision"],
                             "status": sp["status"],
                             "role": sp["role"],
                             "milestone_revision": sp["milestone_revision"]}
@@ -319,9 +380,12 @@ def _build_report(conn, project_id, doc, ledger_sha):
     spend = [a["spend_usd"] for a in
              (r["actual"] for r in rows) if a and a["spend_usd"] is not None]
     outcomes = [r["shadow"].get("outcome") for r in rows if r["shadow"]]
-    return {
+    report = {
         "report": "shadow-compare",
         "project_id": project_id,
+        # D-168: the compare clock as a float — the report's own
+        # 'when', independent of the file's mtime.
+        "created_at": float(now) if now is not None else time.time(),
         "ledger_sha256": ledger_sha,
         "ledger_schema_version": doc.get("schema_version"),
         "totals": {
@@ -363,6 +427,14 @@ def _build_report(conn, project_id, doc, ledger_sha):
                        for r in rows if not r["matched"]],
         "tasks": rows,
     }
+    # D-168: the cutover 'cap-spend'/'unmapped' gates' counts, computed
+    # by the gates' own functions on this finished document — deferred
+    # import because cutover imports this module at load time.
+    from . import cutover
+    report["totals"]["cap_spend_violations"] = len(
+        cutover._cap_spend_violations(report))
+    report["totals"]["unmapped"] = len(cutover._unmapped(report))
+    return report
 
 
 def render_json(report):
@@ -462,23 +534,26 @@ def _write(directory, name, text):
     return os.path.join(directory, name)
 
 
-def compare_project(conn, project_id, ledger_path, *, out_dir=None):
+def compare_project(conn, project_id, ledger_path, *, out_dir=None,
+                    now=None):
     """Compare one project's shadow decisions with a team-run ledger's
     actuals and write the JSON + markdown reports under the data dir.
 
     The ledger file is opened read-only once; prompt files are never
-    opened. Returns {"report": <deterministic document>, "markdown":
-    <text>, "json_path": <path|None>, "markdown_path": <path|None>}.
-    Paths are None when the connection has no file (e.g. :memory:) and
-    no out_dir override was given. Raises NotFound for a missing
-    project and Conflict for a malformed/unsupported ledger."""
+    opened. ``now`` is the compare clock stamped as the report's
+    ``created_at`` (real wall time when not given). Returns
+    {"report": <document>, "markdown": <text>, "json_path":
+    <path|None>, "markdown_path": <path|None>}. Paths are None when
+    the connection has no file (e.g. :memory:) and no out_dir override
+    was given. Raises NotFound for a missing project and Conflict for
+    a malformed/unsupported ledger."""
     if conn.execute(
             "SELECT 1 FROM projects WHERE project_id=?",
             (project_id,)).fetchone() is None:
         raise NotFound(f"project {project_id}")
     raw, _ = teamrun_import._read_ledger(ledger_path)
     report = _build_report(conn, project_id, json.loads(raw),
-                           hashlib.sha256(raw).hexdigest())
+                           hashlib.sha256(raw).hexdigest(), now=now)
     markdown = render_markdown(report)
 
     directory = out_dir or _data_dir(conn)

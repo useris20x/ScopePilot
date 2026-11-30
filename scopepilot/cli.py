@@ -6,8 +6,8 @@ import re
 import shutil
 import sys
 
-from . import accounts, ao_agent, contracts, decisions, gates, gitops
-from . import handoff, milestone, policy, promotion, readiness
+from . import accounts, ao_agent, contracts, cutover, decisions, gates
+from . import gitops, handoff, milestone, policy, promotion, readiness
 from . import scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
@@ -264,6 +264,21 @@ def main(argv=None):
     c = ssub.add_parser("compare")
     c.add_argument("project")
     c.add_argument("--ledger", required=True)
+    c = ssub.add_parser("follow")
+    c.add_argument("project")
+    c.add_argument("--ledger", required=True)
+    c.add_argument("--once", action="store_true")
+    c.add_argument("--interval", type=float,
+                   default=cutover.DEFAULT_INTERVAL_S)
+    c.add_argument("--policy", help="policy TOML (default: packaged)")
+
+    sp = sub.add_parser("cutover")
+    sp.add_argument("project")
+    sp.add_argument("--approval",
+                    help="approval evidence text; required to go live,"
+                         " optional reason on --revert")
+    sp.add_argument("--revert", action="store_true",
+                    help="return the project to shadow mode")
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -617,6 +632,23 @@ def _dispatch(args, conn, clock):
                 "mismatches": result["report"]["mismatches"],
                 "json_path": result["json_path"],
                 "markdown_path": result["markdown_path"]}
+
+    if args.cmd == "shadow" and args.sub == "follow":
+        return {"project_id": args.project,
+                "cycles": cutover.follow(
+                    conn, args.project, args.ledger, _all_runners(args),
+                    clock=clock, interval_s=args.interval, once=args.once,
+                    policy=(policy.load_policy(args.policy)
+                            if args.policy else None))}
+
+    if args.cmd == "cutover":
+        if args.revert:
+            return cutover.revert(conn, args.project,
+                                  approval=args.approval, now=now)
+        if not args.approval or not args.approval.strip():
+            raise ScopePilotError("cutover requires --approval TEXT")
+        return cutover.cutover(conn, args.project,
+                               approval=args.approval, now=now)
 
     if args.cmd == "ao":
         if args.sub == "status":

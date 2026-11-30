@@ -163,13 +163,19 @@ def test_ac_c1_cli_compare_writes_deterministic_reports(env, capsys):
     assert md.index("T-drift") < md.index("T-done")
 
     # deterministic: a second run prints the same summary and leaves
-    # byte-identical report files
+    # identical report files but for the created_at compare clock
+    # (D-168 — each compare stamps its own wall time)
     json_bytes = open(jpath, "rb").read()
     md_bytes = open(mpath, "rb").read()
     rc = cli.main(argv)
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == out
-    assert open(jpath, "rb").read() == json_bytes
+    rerun = json.loads(open(jpath).read())
+    assert isinstance(rerun["created_at"], float)
+    rerun.pop("created_at")
+    first = json.loads(json_bytes)
+    first.pop("created_at")
+    assert rerun == first
     assert open(mpath, "rb").read() == md_bytes
 
     # the source ledger is data only

@@ -127,7 +127,7 @@ def test_ac_i1_statuses_map_within_contracts(env):
 
 
 @pytest.mark.unit
-def test_ac_i1_second_import_changes_nothing(env):
+def test_ac_i1_second_import_preserves_contracts_records_event(env):
     make_project(env, "p1")
     ledger = _ledger(env.tmp_path, {
         "M1": _task(kind="lead"), "M1-a": _task(status="accepted"),
@@ -140,8 +140,13 @@ def test_ac_i1_second_import_changes_nothing(env):
         env.conn, ledger, project_id="p1", now=env.clock.now())
     assert out["unchanged"] == ["M1", "M1-a", "M1-b"]
     assert out["imported"] == [] and out["revised"] == []
-    for t in ("tasks", "check_definitions", "events"):
+    for t in ("tasks", "check_definitions"):
         assert _snapshot(env.conn, t) == before[t]
+    events = _snapshot(env.conn, "events")
+    assert events[:-1] == before["events"]
+    assert env.conn.execute(
+        "SELECT kind FROM events ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()[0] == teamrun_import.MANIFEST_EVENT
 
 
 @pytest.mark.unit
@@ -235,7 +240,7 @@ def test_ac_i1_two_projects_same_argv_keep_both_definitions(env):
         chk = verifier.get_check(env.conn, spec, pid)
         assert chk["project_id"] == pid
         assert json.loads(chk["argv"]) == CHECK_ARGV
-    # re-importing into both projects writes nothing and keeps both rows
+    # Re-importing keeps both check definitions and records each import.
     for pid, tid in (("p1", "T-a"), ("p2", "T-b")):
         out = teamrun_import.import_ledger(
             env.conn, ledgers[pid], project_id=pid, now=env.clock.now())
@@ -245,26 +250,26 @@ def test_ac_i1_two_projects_same_argv_keep_both_definitions(env):
 
 
 @pytest.mark.unit
-def test_ac_i1_task_id_in_other_project_fails_closed(env):
-    """tasks keys globally on (task_id, revision): importing a ledger
-    whose id belongs to another project is a Conflict, never an
-    IntegrityError or a stray check row."""
+def test_ac_n1_shared_task_id_preserves_project_checks(env):
+    """AC-N1 permits shared ledger IDs while keeping checks project-bound."""
     make_project(env, "p1")
     make_project(env, "p2")
     teamrun_import.import_ledger(
         env.conn, _ledger(env.tmp_path, {"T-a": _task()}),
         project_id="p1", now=env.clock.now())
-    with pytest.raises(Conflict, match="another project"):
-        teamrun_import.import_ledger(
-            env.conn,
-            _ledger(env.tmp_path, {"T-a": _task()}, name="p2.json"),
-            project_id="p2", now=env.clock.now())
-    assert env.conn.execute(
-        "SELECT COUNT(*) FROM tasks WHERE project_id='p2'"
-    ).fetchone()[0] == 0
-    assert env.conn.execute(
-        "SELECT COUNT(*) FROM check_definitions WHERE project_id='p2'"
-    ).fetchone()[0] == 0
+    teamrun_import.import_ledger(
+        env.conn, _ledger(env.tmp_path, {"T-a": _task()}, name="p2.json"),
+        project_id="p2", now=env.clock.now())
+    rows = env.conn.execute(
+        "SELECT task_id, project_id, mandatory_checks FROM tasks"
+        " WHERE project_id IN ('p1', 'p2') ORDER BY project_id").fetchall()
+    assert len(rows) == 2
+    assert rows[0]["task_id"] != rows[1]["task_id"]
+    for row in rows:
+        spec = json.loads(row["mandatory_checks"])[0]
+        check = verifier.get_check(env.conn, spec, row["project_id"])
+        assert check["project_id"] == row["project_id"]
+        assert json.loads(check["argv"]) == CHECK_ARGV
 
 
 @pytest.mark.integration
@@ -414,7 +419,7 @@ def test_ac_i1_cli_import_end_to_end(env, capsys):
     assert rows["M1"]["role"] == "pm"
     assert rows["M1-code"]["status"] == "delivered"
     assert rows["M1-critic"]["status"] == "verified"
-    # a second CLI import writes nothing new
+    # A second CLI import records a fresh import without new task revisions.
     events_before = env.conn.execute(
         "SELECT COUNT(*) FROM events").fetchone()[0]
     rc = cli.main(["--data-dir", env.data_dir, "import", "team-run",
@@ -422,7 +427,7 @@ def test_ac_i1_cli_import_end_to_end(env, capsys):
     capsys.readouterr()
     assert rc == 0
     assert env.conn.execute(
-        "SELECT COUNT(*) FROM events").fetchone()[0] == events_before
+        "SELECT COUNT(*) FROM events").fetchone()[0] == events_before + 1
 
 
 @pytest.mark.integration
