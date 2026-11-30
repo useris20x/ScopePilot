@@ -31,7 +31,7 @@ import time
 
 import pytest
 
-from scopepilot import accounts, cli, cutover, shadow_compare
+from scopepilot import accounts, autopilot, cli, cutover, shadow_compare
 from scopepilot import teamrun_import
 from scopepilot.errors import Conflict, NotFound
 from scopepilot.policy import load_policy, project_mode
@@ -498,13 +498,8 @@ def test_ac_g1_unit_report_shape_and_consistency(env):
         # sha that cannot bind an import manifest
         {**good, "ledger_sha256": "not-hex"},
         {**good, "ledger_sha256": None},
-        # created_at absent / wrong type / non-finite (D-168)
-        {k: v for k, v in good.items() if k != "created_at"},
-        {**good, "created_at": "2026-11-30T00:00:00Z"},
-        {**good, "created_at": 1700000100},
-        {**good, "created_at": True},
-        {**good, "created_at": float("nan")},
-        {**good, "created_at": float("inf")},
+        # (created_at cases moved to 'compare-fresh' — F1: the compare
+        # clock is 'newer than' evidence, not report shape)
         # totals absent / truncated / non-integer
         {k: v for k, v in good.items() if k != "totals"},
         {**good, "totals": {"tasks": 1, "matched": 1}},
@@ -1028,7 +1023,10 @@ def test_ac_g1_report_missing_required_counts_and_created_at_fails_closed(env):
     """D-168 regression: a report missing created_at, or the declared
     totals.cap_spend_violations / totals.unmapped counts, is not a
     clean bill — absent evidence is never read as zero violations.
-    Each gap fails 'compare-report' and the project stays shadow."""
+    Each gap refuses and the project stays shadow: the missing
+    declared counts fail 'compare-report', while a missing created_at
+    is a compare-clock gap — 'newer than' evidence — and so fails
+    'compare-fresh' (F1)."""
     make_project(env, "p1")
     _set_mode(env, "p1")
     ledger = _ledger(env.tmp_path, {"tw": _task(status="pending")})
@@ -1042,18 +1040,22 @@ def test_ac_g1_report_missing_required_counts_and_created_at_fails_closed(env):
                        "cap_spend_violations": 0, "unmapped": 0},
             "mismatches": [],
             "tasks": [_row("tw", shadow=None)]}
-    docs = [{k: v for k, v in base.items() if k != "created_at"}]
+    docs = [({k: v for k, v in base.items() if k != "created_at"},
+             "compare-fresh")]
     for key in ("cap_spend_violations", "unmapped"):
-        docs.append({**base, "totals": {
-            k: v for k, v in base["totals"].items() if k != key}})
-    for doc in docs:
+        docs.append(({**base, "totals": {
+            k: v for k, v in base["totals"].items() if k != key}},
+            "compare-report"))
+    for doc, gate in docs:
         _write_report(env, doc=doc)
-        with pytest.raises(cutover.GateRefused, match="compare-report"):
+        with pytest.raises(Conflict) as e:
             cutover.cutover(env.conn, "p1", approval="test",
                             now=env.clock.now())
+        assert e.value.gate == gate, doc
         assert _mode(env, "p1") == "shadow"
     refused = _events(env, "cutover.refused")
-    assert [p["gate"] for p in refused] == ["compare-report"] * 3
+    assert [p["gate"] for p in refused] == \
+        ["compare-fresh", "compare-report", "compare-report"]
     assert _events(env, "cutover.approved") == []
 
 
@@ -1161,18 +1163,129 @@ def test_ac_g1_unit_report_created_at_must_postdate_import(env):
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="D-168 cut")
 def test_ac_g1_nonfinite_last_import_timestamp_fails_closed(env):
-    """A malformed import timestamp cannot establish report freshness."""
+    """AC-F1: a malformed import timestamp cannot establish report
+    freshness — 'nan'/'inf'/'1e400' parse as floats but are not
+    finite, 'True'/'not-a-timestamp'/'' do not parse at all (record_
+    event stringifies now on write, so a bool or a missing clock
+    reaches the log exactly like this), so each reads as no usable
+    timestamp and the freshness gate fails closed. A finite numeric
+    string is indistinguishable from a float in the TEXT column —
+    see the provenance note in _last_import."""
     make_project(env, "p1")
     _set_mode(env, "p1")
     ledger = _ledger(env.tmp_path, {"tw": _task(status="pending")})
     teamrun_import.import_ledger(env.conn, ledger, project_id="p1",
                                  now=env.clock.now())
-    env.conn.execute("UPDATE events SET created_at='nan' WHERE kind=? AND project_id=?",
-                     (teamrun_import.MANIFEST_EVENT, "p1"))
-    _write_report(env, ledger=ledger, created_at=env.clock.now() + 1.0)
-    with pytest.raises(Conflict) as exc:
-        cutover.cutover(env.conn, "p1", approval="test", now=env.clock.now())
-    assert exc.value.gate == "compare-fresh"
-    assert _mode(env, "p1") == "shadow"
+    for bad in ("nan", "inf", "-inf", "1e400", "True", "",
+                "not-a-timestamp"):
+        env.conn.execute(
+            "UPDATE events SET created_at=? WHERE kind=?"
+            " AND project_id=?",
+            (bad, teamrun_import.MANIFEST_EVENT, "p1"))
+        _write_report(env, ledger=ledger,
+                      created_at=env.clock.now() + 1.0)
+        with pytest.raises(Conflict) as exc:
+            cutover.cutover(env.conn, "p1", approval="test",
+                            now=env.clock.now())
+        assert exc.value.gate == "compare-fresh", bad
+        assert _mode(env, "p1") == "shadow"
+
+
+@pytest.mark.unit
+def test_ac_f1_unit_nonfinite_report_created_at_fails_closed(env):
+    """AC-F1: the report's own compare clock must be a finite float —
+    a missing, bool, str, int or NaN/+inf/-inf created_at can never
+    establish 'newer than the last import', so each fails the
+    freshness gate 'compare-fresh' (the same gate as the no-clock
+    import case) and the project stays shadow."""
+    make_project(env, "p1")
+    _set_mode(env, "p1")
+    ledger = _ledger(env.tmp_path, {"tw": _task(status="pending")})
+    teamrun_import.import_ledger(env.conn, ledger, project_id="p1",
+                                 now=env.clock.now())
+    sha = hashlib.sha256(open(ledger, "rb").read()).hexdigest()
+    good = {"report": "shadow-compare", "project_id": "p1",
+            "created_at": env.clock.now() + 100.0,
+            "ledger_sha256": sha,
+            "totals": {"tasks": 1, "matched": 1, "mismatched": 0,
+                       "cap_spend_violations": 0, "unmapped": 0},
+            "mismatches": [],
+            "tasks": [_row("tw", shadow=None)]}
+    cases = [{k: v for k, v in good.items() if k != "created_at"}]
+    for bad in (float("nan"), float("inf"), float("-inf"), True,
+                "2026-11-30T00:00:00Z", 1700000100):
+        cases.append({**good, "created_at": bad})
+    for doc in cases:
+        _write_report(env, doc=doc)
+        with pytest.raises(Conflict) as exc:
+            cutover.cutover(env.conn, "p1", approval="test",
+                            now=env.clock.now())
+        assert exc.value.gate == "compare-fresh", doc.get("created_at")
+        assert _mode(env, "p1") == "shadow"
+    assert [p["gate"] for p in _events(env, "cutover.refused")] == \
+        ["compare-fresh"] * len(cases)
+    assert _events(env, "cutover.approved") == []
+
+
+@pytest.mark.unit
+def test_ac_f2_unit_tick_require_shadow_skips_live_project(env):
+    """AC-F2: tick(require_shadow=True) on a live-mode project is a
+    no-op — it returns an empty report marked skipped='not-shadow'
+    without reconcile, dispatch or a runner call, and without even
+    provisioning the global worker pool: starting from empty slot
+    tables, both stay at ZERO rows (a rogue live tick would insert
+    the default worker_slots rows first thing)."""
+    make_project(env, "p1")                      # live by default
+    env.conn.execute("DELETE FROM worker_slots")  # empty slots fixture
+    report = autopilot.tick(env.conn, "p1", {"fake": env.runner},
+                            now=env.clock.now(), require_shadow=True)
+    assert report.skipped == "not-shadow"
+    assert not report.did_work
+    assert env.runner._load()["handles"] == {}
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM account_slots").fetchone()[0] == 0
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0
+    assert _events(env, "shadow.decision") == []
+
+
+@pytest.mark.integration
+def test_ac_f2_follow_stops_when_cutover_flips_live_mid_cycle(
+        env, monkeypatch):
+    """AC-F2: a cutover by another process landing between a follow
+    cycle's import and its tick flips the project live — the
+    require_shadow tick reports skipped='not-shadow' instead of taking
+    the live path, and follow stops its loop and exits cleanly: no
+    runner.start, no shadow.decision, and ZERO total slot rows — with
+    the slots fixture initially empty, a rogue live tick's first act
+    (provisioning the default worker pool) would already have created
+    rows."""
+    make_project(env, "p1")
+    _set_mode(env, "p1")
+    env.conn.execute("DELETE FROM worker_slots")  # empty slots fixture
+    ledger = _ledger(env.tmp_path, {"tw-1": _task(status="pending")})
+    real_import = teamrun_import.import_ledger
+
+    def import_then_cutover(conn, path, *, project_id, now=None):
+        summary = real_import(conn, path, project_id=project_id,
+                              now=now)
+        _set_mode(env, "p1", "live")   # concurrent cutover lands here
+        return summary
+
+    monkeypatch.setattr(teamrun_import, "import_ledger",
+                        import_then_cutover)
+    cycles = cutover.follow(env.conn, "p1", ledger,
+                            {"fake": env.runner}, clock=env.clock,
+                            interval_s=0, policy=_load(env))
+    assert len(cycles) == 1
+    assert cycles[0]["shadow"] == []
+    assert env.runner._load()["handles"] == {}
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM account_slots").fetchone()[0] == 0
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0
+    assert _events(env, "shadow.decision") == []
+    # the concurrent cutover is left alone — follow exits, it does
+    # not undo another process's decision
+    assert _mode(env, "p1") == "live"

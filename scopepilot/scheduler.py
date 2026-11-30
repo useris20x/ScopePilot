@@ -2230,6 +2230,20 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 conn.execute(
                     "UPDATE attempts SET state='quarantined', updated_at=?"
                     " WHERE attempt_id=?", (str(now), att["attempt_id"]))
+                if att["backend"] == "ao":
+                    # AC-X1/D-58: a quarantined AO attempt resolves ONLY
+                    # through `ao resolve`, which authenticates the
+                    # attempt by att.fence == tasks.active_fence — our
+                    # D-146 mark persisting would orphan that check
+                    # forever. Drop the mark we wrote (CAS: a concurrent
+                    # actor's own bump is left alone); 'quarantined'
+                    # itself, not the fence, is the no-authority gate
+                    # for AO attempts. A superseded task still fails
+                    # the check: prior != the new active_fence.
+                    conn.execute(
+                        "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                        " AND fence=?",
+                        (prior, att["attempt_id"], bumped))
                 _ensure_quarantined_slots(conn, att)
                 if att["attempt_id"] not in report["quarantined"]:
                     report["quarantined"].append(att["attempt_id"])

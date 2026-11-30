@@ -857,12 +857,23 @@ def _reconcile_promotions(conn, canon, project_id, now):
 
 
 def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
-         workdirs_dir=None):
+         workdirs_dir=None, require_shadow=False):
     """One coordinator pass over the project. Idempotent: with no new
-    runner output or due deadline a second tick changes nothing."""
+    runner output or due deadline a second tick changes nothing.
+    require_shadow=True (shadow follow) re-checks the mode at tick
+    time: a project that left shadow between the caller's own check and
+    here returns an empty report marked skipped='not-shadow' instead of
+    taking the live path."""
+    mode = _project_mode(conn, project_id)
+    if require_shadow and mode != "shadow":
+        report = TickReport()
+        # plain attribute — the AC-1-pinned as_dict() field list stays
+        # unchanged
+        report.skipped = "not-shadow"
+        return report
     if policy is None:
         policy = policy_mod.load_policy()
-    if _project_mode(conn, project_id) == "shadow":
+    if mode == "shadow":
         # AC-S1: a shadow project is observed, never driven — no
         # reconcile, deadline application, collection, runner calls,
         # slots, refs, spend, notification delivery or report export;

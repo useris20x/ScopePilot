@@ -23,9 +23,8 @@ write-locked snapshot:
                   <data>/shadow-compare/<project>.json, parses as this
                   project's own document, and carries the complete,
                   internally consistent shape the cap-spend/unmapped
-                  gates need: a 64-hex ledger_sha256, a finite-float
-                  created_at (the compare clock — the report's own
-                  'when'), integer totals.tasks/matched/mismatched
+                  gates need: a 64-hex ledger_sha256, integer
+                  totals.tasks/matched/mismatched
                   plus the DECLARED totals.cap_spend_violations/
                   totals.unmapped counts — which must agree with the
                   counts the gates derive from the rows — a tasks
@@ -36,14 +35,17 @@ write-locked snapshot:
                   or counts are never read as zero violations.
   compare-fresh   the report is newer than the last teamrun.import:
                   its ledger_sha256 equals the sha the last import
-                  manifest recorded, its created_at is STRICTLY greater
-                  than that import event's timestamp AND the report
-                  file's mtime postdates the event — a compare on any
-                  other ledger state, or stamped at/before the last
-                  import, fails closed. A last import whose event
-                  carries no usable timestamp cannot establish 'newer
-                  than': fail closed rather than trusting the sha
-                  alone.
+                  manifest recorded, its created_at — the compare
+                  clock, the report's own 'when' — is a finite float
+                  STRICTLY greater than that import event's timestamp
+                  AND the report file's mtime postdates the event — a
+                  compare on any other ledger state, or stamped
+                  at/before the last import, fails closed. A last
+                  import whose event carries no usable timestamp, or
+                  a report whose created_at is missing or not a finite
+                  float (NaN, inf, bool, str — none of them can order
+                  events), cannot establish 'newer than': fail closed
+                  rather than trusting the sha alone.
   cap-spend       no task's latest shadow decision waited on a cap
                   ('cap-<bucket>') or spend ('spend-refused',
                   'project-budget') reason — 'worker-slots-full' is
@@ -118,7 +120,8 @@ def _set_mode(policy_json, mode):
 
 def _last_import(conn, project_id):
     """The latest teamrun.import manifest's ledger sha and timestamp
-    (None created_at when the event was recorded without a clock)."""
+    (None created_at when the event carries no usable timestamp —
+    recorded without a clock, unparseable, or not a finite number)."""
     row = conn.execute(
         "SELECT payload, created_at FROM events WHERE kind=?"
         " AND project_id=? ORDER BY event_id DESC LIMIT 1",
@@ -131,6 +134,17 @@ def _last_import(conn, project_id):
         payload = {}
     try:
         created_at = float(row["created_at"])
+        # 'nan'/'inf' parse as floats but cannot order events —
+        # unusable, fail closed like the no-clock case (F1). Bools
+        # never survive the write path: record_event does
+        # str(now or "") so True -> 'True', None/False/0 -> '' — both
+        # unparseable.
+        # shortcut: events.created_at is TEXT, so a finite numeric
+        # string ('1234.5') reads back byte-identical to a real float
+        # timestamp — provenance cannot be enforced at read time
+        # without a schema/type column; only finiteness can.
+        if not math.isfinite(created_at):
+            created_at = None
     except (TypeError, ValueError):
         created_at = None
     return {"ledger_sha256": payload.get("ledger_sha256"),
@@ -193,9 +207,6 @@ def _validate_report(doc, path):
 
     if not _is_sha256(doc.get("ledger_sha256")):
         raise bad("ledger_sha256 is not a sha256 hex digest")
-    created = doc.get("created_at")
-    if not isinstance(created, float) or not math.isfinite(created):
-        raise bad("created_at is missing or not a finite float")
     totals = doc.get("totals")
     if not isinstance(totals, dict):
         raise bad("totals is missing or not an object")
@@ -268,7 +279,9 @@ def _check_fresh(conn, project_id, doc, path):
     older between distinct digests, so any difference is unverifiable
     staleness) AND was produced after that import event — proven by
     BOTH the report's own compare clock (created_at, strictly greater)
-    and its file mtime."""
+    and its file mtime. Both clocks must be usable first: an import
+    with no readable timestamp or a report created_at that is not a
+    finite float can never establish 'newer than'."""
     last = _last_import(conn, project_id)
     if last is None:
         raise GateRefused(
@@ -287,13 +300,23 @@ def _check_fresh(conn, project_id, doc, path):
             "compare-fresh",
             f"the last teamrun.import for {project_id} carries no"
             " usable timestamp — cannot prove the report is newer")
-    if doc["created_at"] <= last["created_at"]:
+    created = doc.get("created_at")
+    if not isinstance(created, float) or not math.isfinite(created):
+        # F1: the report's OWN compare clock must be a finite float —
+        # missing, bool, str, int or NaN/+inf/-inf cannot order it
+        # against the import, so 'newer than' can never be proven
+        # (the same failure as the no-clock import case above).
+        raise GateRefused(
+            "compare-fresh",
+            f"report created_at {created!r} is not a finite float —"
+            " cannot prove it is newer than the last import")
+    if created <= last["created_at"]:
         # D-168: the report's OWN compare clock must strictly postdate
         # the last import — a compare stamped at the same instant (or
         # before it) cannot have seen that import's ledger state.
         raise GateRefused(
             "compare-fresh",
-            f"report created_at {doc['created_at']} is not strictly"
+            f"report created_at {created} is not strictly"
             f" newer than the last import at {last['created_at']}")
     mtime = os.stat(path).st_mtime
     if mtime <= last["created_at"]:
@@ -463,7 +486,7 @@ def follow(conn, project_id, ledger_path, runners, *, clock=None,
             summary = teamrun_import.import_ledger(
                 conn, ledger_path, project_id=project_id, now=now)
             report = autopilot.tick(conn, project_id, runners, now=now,
-                                    policy=policy)
+                                    policy=policy, require_shadow=True)
             cycles.append({
                 "project_id": project_id,
                 "ledger_sha256": summary["ledger_sha256"],
@@ -472,7 +495,7 @@ def follow(conn, project_id, ledger_path, runners, *, clock=None,
                 "unchanged": summary["unchanged"],
                 "shadow": report.get("shadow", []),
             })
-            if (once or stop["flag"]
+            if (report.get("skipped") or once or stop["flag"]
                     or (max_cycles and len(cycles) >= max_cycles)):
                 break
             deadline = time.time() + interval_s
