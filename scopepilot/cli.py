@@ -8,7 +8,7 @@ import sys
 
 from . import accounts, ao_agent, contracts, decisions, gates, gitops
 from . import handoff, milestone, policy, promotion, readiness
-from . import scheduler, verifier
+from . import scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -250,6 +250,18 @@ def main(argv=None):
     g.add_argument("--none", action="store_true",
                    help="the spawn produced no session — verify the "
                         "listing is clean, then stop and release")
+
+    sp = sub.add_parser("import")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("team-run")
+    c.add_argument("ledger")
+    c.add_argument("--project", required=True)
+
+    sp = sub.add_parser("shadow")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("compare")
+    c.add_argument("project")
+    c.add_argument("--ledger", required=True)
 
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
@@ -588,6 +600,20 @@ def _dispatch(args, conn, clock):
         report = scheduler.reconcile(conn, _all_runners(args), now=now)
         report["ao_unaccounted"] = _ao_detect_all(conn, now)
         return report
+
+    if args.cmd == "import" and args.sub == "team-run":
+        return teamrun_import.import_ledger(
+            conn, args.ledger, project_id=args.project, now=now)
+
+    if args.cmd == "shadow" and args.sub == "compare":
+        result = shadow_compare.compare_project(conn, args.project,
+                                                args.ledger)
+        return {"project_id": result["report"]["project_id"],
+                "ledger_sha256": result["report"]["ledger_sha256"],
+                "totals": result["report"]["totals"],
+                "mismatches": result["report"]["mismatches"],
+                "json_path": result["json_path"],
+                "markdown_path": result["markdown_path"]}
 
     if args.cmd == "ao":
         if args.sub == "status":

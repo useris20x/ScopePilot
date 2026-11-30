@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import uuid
@@ -1136,8 +1137,77 @@ def _static_gate(conn, pid, task, runners, now):
     return None
 
 
+def _snapshot_db(src):
+    """Isolated in-memory copy of the coordinator DB for M8A shadow
+    simulation (AC-S2). sqlite's backup API copies committed pages, so
+    the source connection is only ever READ — no statement runs on it,
+    no write, no write lock, no BEGIN IMMEDIATE — and a live dispatch
+    pass is never blocked, while every allocator write lands on this
+    disposable copy. The copy gets the same treatment as db.connect
+    minus the file-only pragmas: row_factory and foreign_keys/busy_
+    timeout match production (journal_mode is always 'memory' here).
+    The caller closes it; a failed copy leaks no connection. Note the
+    copy's database_list has no file, so _data_dir() resolves None —
+    task-spec text that live would read from the canonical repo
+    digests as '' on the copy; a sot_path checkout still reads the
+    real files. Advisory digests only — gating is unaffected."""
+    dst = sqlite3.connect(":memory:", isolation_level=None)
+    dst.row_factory = sqlite3.Row
+    try:
+        src.backup(dst)
+        dst.execute("PRAGMA foreign_keys=ON")
+        dst.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        dst.close()
+        raise
+    return dst
+
+
+def _sim_decision(pid, task, policy, *, round_no, grant=None,
+                  wait_reason=None):
+    """One advisory dispatch decision (M8A AC-S2): what the real
+    allocator DID on the isolated snapshot — enough for the caller's
+    evidence layer to record the outcome without re-deriving any
+    gate. Carries the task, the selector it was evaluated under,
+    the account/model/projected USD the virtual grant authorized, the
+    authorized attempt deadline, and the raw inputs the caller maps
+    itself (risk -> critic tier, priority)."""
+    attempt = grant["attempt"] if grant else None
+    return {
+        "project_id": pid,
+        "round": round_no,
+        "task_id": task["task_id"],
+        "task_revision": task["task_revision"],
+        "role": task["role"],
+        "risk": task["risk"],
+        "backend": task["backend"],
+        "selector": json.loads(task["account_selector"]),
+        "outcome": "dispatch" if attempt is not None else "wait",
+        "wait_reason": (grant["reason"] if grant is not None
+                        else wait_reason),
+        "account_id": attempt["account_id"] if attempt else None,
+        "attempt_id": attempt["attempt_id"] if attempt else None,
+        "model": grant["model"] if grant else None,
+        "projected_usd": (grant.get("projected") or 0.0) if grant else 0.0,
+        "deadline_at": attempt["deadline_at"] if attempt else None,
+        "priority": (policy_mod.project_priority(policy, pid)
+                     if policy is not None else 1.0),
+    }
+
+
+def simulate_pass(conn, runners: dict, *, now=None, policy=None,
+                  project_ids=None):
+    """M8A AC-S2: dispatch_pass_all evaluated side-effect-free — see
+    the simulate parameter. Returns {project_id: {"decisions":
+    [_sim_decision...]}} in allocator order. No writes, locks or
+    statements of any kind reach the source DB, no runner calls, no
+    notification delivery, no event rows."""
+    return dispatch_pass_all(conn, runners, now=now, policy=policy,
+                             project_ids=project_ids, simulate=True)
+
+
 def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
-                      project_ids=None):
+                      project_ids=None, simulate=False):
     """One weighted-fair-share dispatch round across active projects
     (M5 AC-4/AC-5).
 
@@ -1157,144 +1227,219 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
     inside the reservation transaction, so the classification the
     spend gate authorized commits atomically with the attempt and
     survives a crash or launch failure; dispatch.round's
-    authorized_models below is only the per-project summary."""
-    if project_ids is None:
-        project_ids = [r[0] for r in conn.execute(
-            "SELECT project_id FROM projects ORDER BY project_id")]
-    reports = {pid: {"launched": [], "waiting": []}
-               for pid in project_ids}
-    if policy is None:
-        # M6C-SPEND/F1 (D-92): an omitted policy is NOT a spend-gate
-        # bypass — it resolves to the packaged default policy, the
-        # same default `run start` loads and autopilot.tick applies,
-        # so every supported dispatch entry enforces the M5 model
-        # classification/caps and the owner-facing project limit.
-        policy = policy_mod.load_policy()
-    authorized = {}                 # pid -> {attempt_id: authorized model}
-    seen_wait = set()               # (project_id, task_id) — static gates
-    capped = set()                  # (project_id, cap bucket)
-    blocked = set()                 # task_ids already tried this pass
-    while True:
-        grant = {}
-        try:
-            with tx(conn):
-                _ensure_fair_table(conn)
-                queues = {}
-                for pid in project_ids:
-                    queue = []
-                    # Only the task's current revision is a dispatch
-                    # candidate (D-118/D-131): a superseded revision can
-                    # keep 'eligible' status after a pre-supersession
-                    # release but is never queued, reserved or gated on.
-                    for task in conn.execute(
-                            "SELECT * FROM tasks WHERE project_id=?"
-                            " AND status='eligible'"
-                            " AND task_revision = (SELECT max(task_revision)"
-                            " FROM tasks t2"
-                            " WHERE t2.task_id = tasks.task_id)"
-                            " ORDER BY task_id",
-                            (pid,)).fetchall():
-                        if ((pid, _cap_bucket(task["role"])) in capped
-                                or task["task_id"] in blocked):
-                            continue
-                        reason = _static_gate(conn, pid, task, runners, now)
-                        if reason is None:
-                            queue.append(task)
-                        elif (pid, task["task_id"]) not in seen_wait:
-                            seen_wait.add((pid, task["task_id"]))
-                            reports[pid]["waiting"].append(
-                                (task["task_id"], reason))
-                    queues[pid] = queue
-                contended = _contended_pools(conn, queues)
-                choice = None
-                for pid in project_ids:
-                    for task in queues[pid]:
-                        key = _fair_key(conn, policy, pid, task, contended)
-                        if choice is None or key < choice[0]:
-                            choice = (key, pid, task)
-                if choice is not None:
-                    _, pid, task = choice
-                    runner = runners.get(task["backend"])
-                    grant = {"pid": pid, "task": task, "runner": runner,
-                             "queues": queues, "attempt": None,
-                             "reason": None, "model": None,
-                             "notify_ids": ()}
-                    (attempt, reason, model,
-                     grant["notify_ids"]) = _reserve_gated(
-                        conn, policy, task, _cap_bucket(task["role"]),
-                        now, runner.name)
-                    grant["attempt"], grant["reason"] = attempt, reason
-                    grant["model"] = model
-                    if attempt is not None:
-                        # M5M/F3: charge the pools the grant ACTUALLY
-                        # drew from — the granted account plus the
-                        # worker-slot pool for worker tasks — never
-                        # every member a named pool demanded
-                        _charge_fair_service(
-                            conn, pid,
-                            _drawn_pools(task, attempt) & contended)
-        except policy_mod.SpendRefused:
-            grant["attempt"], grant["reason"] = None, "spend-refused"
-        except Conflict as e:
-            grant["attempt"], grant["reason"] = None, str(e)
-        if not grant:
-            break
-        pid, task = grant["pid"], grant["task"]
-        if grant.get("notify_ids"):
-            # M6C-F1: deliver the escalation questions the refusal
-            # queued inside the just-committed grant transaction —
-            # scoped to only these identities, like decisions.ask, so
-            # an in-tick refusal notifies now while no external IO
-            # ever runs under the write lock.
-            notify.retry(conn, now=now, project_id=pid,
-                         notification_ids=set(grant["notify_ids"]))
-        if grant["attempt"] is None:
-            blocked.add(task["task_id"])
-            reports[pid]["waiting"].append((task["task_id"], grant["reason"]))
-            bucket = _cap_bucket(task["role"])
-            if grant["reason"] == f"cap-{bucket}":
-                # cap observed inside the reservation transaction:
-                # park every remaining task in this bucket for the
-                # rest of the pass — the cap can never be overrun
-                capped.add((pid, bucket))
-                for t in grant["queues"][pid]:
-                    if (t["task_id"] != task["task_id"]
-                            and _cap_bucket(t["role"]) == bucket):
-                        blocked.add(t["task_id"])
-                        reports[pid]["waiting"].append(
-                            (t["task_id"], grant["reason"]))
-            continue
-        # At most one reservation/launch attempt per task per pass
-        # (D-46): a failed launch recycles the task to 'eligible', and
-        # re-selecting it here would spin this tick into a retry loop.
-        blocked.add(task["task_id"])
-        if launch(conn, grant["runner"], grant["attempt"], now=now):
-            att_id = grant["attempt"]["attempt_id"]
-            reports[pid]["launched"].append(att_id)
-            # M5M/F7 audit: the model classification the spend gate
-            # authorized is recorded per launch — for a pinned
-            # selector/routed model it equals packet["model"]; for a
-            # model-less dispatch it is DEFAULT_DISPATCH_MODEL, the
-            # account default the runner will actually use
-            if grant["model"] is not None:
-                authorized.setdefault(pid, {})[att_id] = grant["model"]
-        else:
-            reports[pid]["waiting"].append(
-                (task["task_id"], "launch-failed"))
+    authorized_models below is only the per-project summary.
 
-    for pid in project_ids:
-        rep = reports[pid]
-        if rep["launched"] or rep["waiting"]:
-            record_event(
-                conn, "dispatch.round", "coordinator", project_id=pid,
-                payload=json.dumps({
-                    "launched": rep["launched"],
-                    "waiting": rep["waiting"],
-                    "authorized_models": authorized.get(pid, {}),
-                    "priority": (
-                        policy_mod.project_priority(policy, pid)
-                        if policy is not None else 1.0)}),
-                now=now)
+    simulate=True (M8A AC-S2) evaluates the SAME round on an isolated
+    in-memory snapshot (_snapshot_db): sqlite's backup API reads the
+    source once — no statement, write or write lock ever reaches it,
+    so a live pass is never blocked — and the whole allocator then
+    runs unmodified on the copy: identical candidate selection, static
+    gates, contended-pool demand, weighted-fair keys, cap/spend gates
+    and the reserve() grant itself, each iteration committing inside
+    its own tx() exactly as live. Virtual state is therefore COMMITTED
+    snapshot state: attempts, slot claims, fences, fair-share service
+    and projected-spend rows are real to every later gate, and the
+    copy is closed on return — nothing reaches the durable DB (no
+    attempt/slot/service/spend/event/decision rows), no notification
+    is delivered and no runner is started: a granted reservation is
+    reported as outcome 'dispatch', gates and capacity refusals as
+    'wait' with the live reason. Returns {project_id: {"decisions":
+    [...]}} instead — one _sim_decision per evaluated candidate in
+    allocator order. Advisory only: unlike a live pass a simulation
+    does not serialize with a concurrent live pass — it reflects the
+    committed snapshot taken at call time. Like the live pass, it must
+    be called with no transaction open on conn."""
+    snap = None
+    if simulate:
+        conn = snap = _snapshot_db(conn)
+    try:
+        if project_ids is None:
+            project_ids = [r[0] for r in conn.execute(
+                "SELECT project_id FROM projects ORDER BY project_id")]
+        reports = ({pid: {"decisions": []} for pid in project_ids}
+                   if simulate else
+                   {pid: {"launched": [], "waiting": []}
+                    for pid in project_ids})
+        if policy is None:
+            # M6C-SPEND/F1 (D-92): an omitted policy is NOT a
+            # spend-gate bypass — it resolves to the packaged default
+            # policy, the same default `run start` loads and
+            # autopilot.tick applies, so every supported dispatch
+            # entry enforces the M5 model classification/caps and the
+            # owner-facing project limit.
+            policy = policy_mod.load_policy()
+        authorized = {}             # pid -> {attempt_id: authorized model}
+        seen_wait = set()           # (project_id, task_id) — static gates
+        capped = set()              # (project_id, cap bucket)
+        blocked = set()             # task_ids already tried this pass
+        round_no = 0
+        while True:
+            grant = {}
+            try:
+                with tx(conn):
+                    _ensure_fair_table(conn)
+                    queues = {}
+                    for pid in project_ids:
+                        queue = []
+                        # Only the task's current revision is a dispatch
+                        # candidate (D-118/D-131): a superseded revision
+                        # can keep 'eligible' status after a
+                        # pre-supersession release but is never queued,
+                        # reserved or gated on.
+                        for task in conn.execute(
+                                "SELECT * FROM tasks WHERE project_id=?"
+                                " AND status='eligible'"
+                                " AND task_revision = (SELECT"
+                                " max(task_revision) FROM tasks t2"
+                                " WHERE t2.task_id = tasks.task_id)"
+                                " ORDER BY task_id",
+                                (pid,)).fetchall():
+                            if ((pid, _cap_bucket(task["role"])) in capped
+                                    or task["task_id"] in blocked):
+                                continue
+                            reason = _static_gate(conn, pid, task, runners,
+                                                  now)
+                            if reason is None:
+                                queue.append(task)
+                            elif (pid, task["task_id"]) not in seen_wait:
+                                seen_wait.add((pid, task["task_id"]))
+                                if simulate:
+                                    reports[pid]["decisions"].append(
+                                        _sim_decision(
+                                            pid, task, policy,
+                                            round_no=round_no,
+                                            wait_reason=reason))
+                                else:
+                                    reports[pid]["waiting"].append(
+                                        (task["task_id"], reason))
+                        queues[pid] = queue
+                    contended = _contended_pools(conn, queues)
+                    choice = None
+                    for pid in project_ids:
+                        for task in queues[pid]:
+                            key = _fair_key(conn, policy, pid, task,
+                                            contended)
+                            if choice is None or key < choice[0]:
+                                choice = (key, pid, task)
+                    if choice is not None:
+                        _, pid, task = choice
+                        runner = runners.get(task["backend"])
+                        grant = {"pid": pid, "task": task, "runner": runner,
+                                 "queues": queues, "attempt": None,
+                                 "reason": None, "model": None,
+                                 "projected": 0.0, "notify_ids": ()}
+                        (attempt, reason, model,
+                         grant["notify_ids"]) = _reserve_gated(
+                            conn, policy, task, _cap_bucket(task["role"]),
+                            now, runner.name)
+                        grant["attempt"], grant["reason"] = attempt, reason
+                        grant["model"] = model
+                        if simulate and model is not None:
+                            # the authorized projected_usd for the
+                            # decision record — the same resolution
+                            # _check_dispatch_spend applied (read-only;
+                            # a model is only non-None when the gate
+                            # passed, so this never refuses)
+                            grant["projected"] = _dispatch_cost(
+                                policy, task)[1]
+                        if attempt is not None:
+                            # M5M/F3: charge the pools the grant ACTUALLY
+                            # drew from — the granted account plus the
+                            # worker-slot pool for worker tasks — never
+                            # every member a named pool demanded
+                            _charge_fair_service(
+                                conn, pid,
+                                _drawn_pools(task, attempt) & contended)
+            except policy_mod.SpendRefused:
+                grant["attempt"], grant["reason"] = None, "spend-refused"
+            except Conflict as e:
+                grant["attempt"], grant["reason"] = None, str(e)
+            if not grant:
+                break
+            pid, task = grant["pid"], grant["task"]
+            if grant.get("notify_ids") and not simulate:
+                # M6C-F1: deliver the escalation questions the refusal
+                # queued inside the just-committed grant transaction —
+                # scoped to only these identities, like decisions.ask, so
+                # an in-tick refusal notifies now while no external IO
+                # ever runs under the write lock.
+                notify.retry(conn, now=now, project_id=pid,
+                             notification_ids=set(grant["notify_ids"]))
+            if grant["attempt"] is None:
+                blocked.add(task["task_id"])
+                if simulate:
+                    reports[pid]["decisions"].append(
+                        _sim_decision(pid, task, policy, round_no=round_no,
+                                      grant=grant))
+                else:
+                    reports[pid]["waiting"].append(
+                        (task["task_id"], grant["reason"]))
+                bucket = _cap_bucket(task["role"])
+                if grant["reason"] == f"cap-{bucket}":
+                    # cap observed inside the reservation transaction:
+                    # park every remaining task in this bucket for the
+                    # rest of the pass — the cap can never be overrun
+                    capped.add((pid, bucket))
+                    for t in grant["queues"][pid]:
+                        if (t["task_id"] != task["task_id"]
+                                and _cap_bucket(t["role"]) == bucket):
+                            blocked.add(t["task_id"])
+                            if simulate:
+                                reports[pid]["decisions"].append(
+                                    _sim_decision(
+                                        pid, t, policy, round_no=round_no,
+                                        wait_reason=grant["reason"]))
+                            else:
+                                reports[pid]["waiting"].append(
+                                    (t["task_id"], grant["reason"]))
+                round_no += 1
+                continue
+            # At most one reservation/launch attempt per task per pass
+            # (D-46): a failed launch recycles the task to 'eligible',
+            # and re-selecting it here would spin this tick into a
+            # retry loop.
+            blocked.add(task["task_id"])
+            if simulate:
+                reports[pid]["decisions"].append(
+                    _sim_decision(pid, task, policy, round_no=round_no,
+                                  grant=grant))
+                round_no += 1
+                continue
+            if launch(conn, grant["runner"], grant["attempt"], now=now):
+                att_id = grant["attempt"]["attempt_id"]
+                reports[pid]["launched"].append(att_id)
+                # M5M/F7 audit: the model classification the spend gate
+                # authorized is recorded per launch — for a pinned
+                # selector/routed model it equals packet["model"]; for a
+                # model-less dispatch it is DEFAULT_DISPATCH_MODEL, the
+                # account default the runner will actually use
+                if grant["model"] is not None:
+                    authorized.setdefault(pid, {})[att_id] = grant["model"]
+            else:
+                reports[pid]["waiting"].append(
+                    (task["task_id"], "launch-failed"))
+            round_no += 1
+
+        if not simulate:
+            for pid in project_ids:
+                rep = reports[pid]
+                if rep["launched"] or rep["waiting"]:
+                    record_event(
+                        conn, "dispatch.round", "coordinator",
+                        project_id=pid,
+                        payload=json.dumps({
+                            "launched": rep["launched"],
+                            "waiting": rep["waiting"],
+                            "authorized_models": authorized.get(pid, {}),
+                            "priority": (
+                                policy_mod.project_priority(policy, pid)
+                                if policy is not None else 1.0)}),
+                        now=now)
+    finally:
+        if snap is not None:
+            # discard every virtual grant, charge, task-claim and event
+            # with the copy — the live DB is byte-identical to before
+            snap.close()
     return reports
 
 

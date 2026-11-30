@@ -14,6 +14,7 @@ critics buckets and an optional per-project spend_limit_usd override.
 
 from __future__ import annotations
 
+import json
 import math
 import tomllib
 from dataclasses import dataclass, field
@@ -293,6 +294,24 @@ def load_policy(path=None):
         models=_parse_models(data["models"]),
         projects=_parse_projects(data.get("projects", {})),
     )
+
+
+_PROJECT_MODES = frozenset({"live", "shadow"})
+
+
+def project_mode(raw):
+    """A project's dispatch mode — the projects.policy JSON "mode" key
+    (AC-S1). 'live' (the default when the key or policy is unset) runs
+    the real dispatch pipeline; 'shadow' is observe-only: the tick
+    records shadow.decision evidence instead of dispatching — no
+    slots, runner calls, refs or spend. Unknown values fail closed."""
+    cfg = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    if not isinstance(cfg, dict):
+        raise PolicyError("projects.policy: must be a JSON object")
+    mode = cfg.get("mode", "live")
+    if mode not in _PROJECT_MODES:
+        raise PolicyError(f"policy.mode: unknown project mode {mode!r}")
+    return mode
 
 
 def route(policy, role):

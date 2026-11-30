@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 from . import accounts, contracts, decisions, gates, gitops, outputs
 from . import policy as policy_mod
-from . import promotion, scheduler
+from . import promotion, scheduler, teamrun_import
 from .clock import Clock
 from .db import connect, migrate, record_event, tx
 from .errors import Conflict, ScopePilotError
@@ -382,6 +382,216 @@ def _project_ids(conn):
         "SELECT project_id FROM projects ORDER BY project_id")]
 
 
+def _project_mode(conn, project_id):
+    row = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    return policy_mod.project_mode(row["policy"] if row else None)
+
+
+def _shadow_deadline_actions(conn, project_id, now):
+    """AC-S1: the deadline-default actions the tick WOULD apply to this
+    project — reported inside shadow.decision, never applied. Mirrors
+    decisions.apply_due_defaults' queries and extend/close rules
+    read-only: a shadow tick writes no decisions, attempts or task
+    state (a demoted project's stale attempts get the same reporting).
+    """
+    actions = []
+    for q in conn.execute(
+            "SELECT question_id, default_action, default_authorized"
+            " FROM decisions WHERE status='open' AND answered_at IS NULL"
+            " AND decision_class NOT IN ('design_flaw','spend_over_limit')"
+            " AND deadline IS NOT NULL AND deadline <= ?"
+            " AND project_id=?", (now, project_id)).fetchall():
+        actions.append({
+            "question_id": q["question_id"],
+            "action": (q["default_action"]
+                       if q["default_authorized"] and q["default_action"]
+                       else "hold")})
+    for a in conn.execute(
+            "SELECT a.* FROM attempts a JOIN tasks t"
+            " ON t.task_id=a.task_id AND t.task_revision=a.task_revision"
+            " AND t.active_fence=a.fence"
+            " WHERE a.project_id=? AND a.deadline_at IS NOT NULL"
+            " AND a.deadline_at <= ?"
+            " AND a.state IN ('reserved','running')",
+            (project_id, now)).fetchall():
+        if conn.execute(
+                "SELECT 1 FROM decisions WHERE authority_ref=?",
+                (f"deadline-close:{a['task_id']}:{a['attempt_id']}",)
+                ).fetchone() is not None:
+            continue
+        first = conn.execute(
+            "SELECT 1 FROM decisions WHERE authority_ref=?",
+            (f"deadline-extend:{a['task_id']}",)).fetchone()
+        extended = decisions._extended_deadline(a, float(now or 0))
+        actions.append({
+            "attempt_id": a["attempt_id"], "task_id": a["task_id"],
+            "action": ("extend" if first is None
+                       and extended > float(now or 0) else "close")})
+    return actions
+
+
+def _record_shadow_decision(conn, pid, decision, policy, deadline_actions,
+                            *, now=None):
+    """The shadow tick's only durable output: a shadow.decision event
+    binding what the allocator decided on the isolated snapshot — the
+    task, the selector it was evaluated under, the policy route for the
+    role, the critic tier, the deadline action and the gates' verdict.
+    decision is one scheduler.simulate_pass decision, or None for the
+    bare idle record."""
+    routed = None
+    if decision is not None and policy is not None:
+        try:
+            routed = policy_mod.route(policy, decision["role"])
+        except ScopePilotError:
+            routed = None
+    payload = {
+        "mode": "shadow",
+        "round": decision["round"] if decision else 0,
+        "task_id": decision["task_id"] if decision else None,
+        "task_revision": decision["task_revision"] if decision else None,
+        "role": decision["role"] if decision else None,
+        # the selector the allocator evaluated — the task's stored
+        # selector, never the policy route substituted for it
+        "selector": decision["selector"] if decision else None,
+        "routed_selector": routed,
+        "critic_tier": (_tier(decision["risk"], policy)
+                        if decision is not None and policy is not None
+                        else None),
+        "outcome": decision["outcome"] if decision else "idle",
+        "wait_reason": decision["wait_reason"] if decision else None,
+        "account_id": decision["account_id"] if decision else None,
+        "model": decision["model"] if decision else None,
+        "projected_usd": (decision["projected_usd"] if decision else 0.0),
+        "deadline_at": decision["deadline_at"] if decision else None,
+        "deadline_actions": deadline_actions,
+        "priority": (decision["priority"] if decision else
+                     (policy_mod.project_priority(policy, pid)
+                      if policy is not None else 1.0)),
+    }
+    record_event(conn, "shadow.decision", "coordinator", project_id=pid,
+                 payload=json.dumps(payload), now=now)
+    return payload
+
+
+def _imported_pool_names(snap, project_ids):
+    """task_id -> the pool names a team-run import actually wrote for it.
+
+    Provenance is the teamrun.import manifest, never the 'teamrun:'
+    prefix — pool names are unrestricted, so an operator-configured
+    teamrun:* pool is an explicit selector that must not be rewritten.
+    Every manifest event contributes: a re-import that changes a task's
+    agent revises it, and each revision's recorded name is
+    import-written."""
+    marks = ",".join("?" for _ in project_ids)
+    names = {}
+    for ev in snap.execute(
+            "SELECT payload FROM events WHERE kind=?"
+            f" AND project_id IN ({marks})",
+            (teamrun_import.MANIFEST_EVENT, *project_ids)):
+        for tid, meta in (json.loads(ev["payload"]).get("tasks")
+                          or {}).items():
+            names.setdefault(tid, set()).add(
+                f"teamrun:{(meta or {}).get('agent') or 'none'}")
+    return names
+
+
+def _shadow_snapshot(conn, policy, project_ids):
+    """AC-S2: the isolated in-memory copy the shadow round evaluates.
+
+    The copy mirrors the two things a live dispatch pass would see but
+    the durable DB must never gain for shadow — writes land on this
+    disposable snapshot only:
+
+    - a live tick provisions the default global worker pool before the
+      dispatch round (_ensure_worker_slots), so a source with no
+      worker_slots rows gets the same default rows here — otherwise an
+      all-shadow deployment would report 'worker-slots-full' for
+      dispatches a live pass would grant;
+    - imported team-run tasks carry artificial 'teamrun:<agent>' pool
+      selectors (teamrun_import) — placeholders that predict nothing
+      about a real dispatch, which goes through policy routing — so
+      the copy's selector is replaced by the role's routed selector
+      and the simulation evaluates what a live task of that role
+      would. Which selectors are import-written comes from the
+      import manifest (_imported_pool_names): an explicit non-import
+      selector keeps the stored value even when its pool name starts
+      with 'teamrun:', and roles the policy cannot route (e.g. 'pm')
+      keep it too — no route is ever fabricated. The source rows stay
+      byte-identical either way.
+
+    The caller closes the snapshot."""
+    snap = scheduler._snapshot_db(conn)
+    try:
+        if snap.execute(
+                "SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
+            scheduler.ensure_worker_slots(snap)
+        if policy is not None and project_ids:
+            imported = _imported_pool_names(snap, project_ids)
+            marks = ",".join("?" for _ in project_ids)
+            for t in snap.execute(
+                    "SELECT task_id, task_revision, role,"
+                    " account_selector FROM tasks"
+                    f" WHERE project_id IN ({marks})",
+                    tuple(project_ids)).fetchall():
+                sel = json.loads(t["account_selector"])
+                if sel.get("mode") != "pool" or sel.get("name") not in \
+                        imported.get(t["task_id"], ()):
+                    continue
+                try:
+                    routed = policy_mod.route(policy, t["role"])
+                except ScopePilotError:
+                    continue
+                snap.execute(
+                    "UPDATE tasks SET account_selector=? WHERE task_id=?"
+                    " AND task_revision=?",
+                    (json.dumps(routed), t["task_id"],
+                     t["task_revision"]))
+        return snap
+    except Exception:
+        snap.close()
+        raise
+
+
+def _shadow_round(conn, runners, *, now, policy, project_ids):
+    """AC-S1/S2: the M5 weighted-fair-share dispatch round evaluated
+    read-only for shadow-mode projects.
+
+    The round is the allocator's own — scheduler.simulate_pass runs
+    the identical candidate selection, static gates, contended-pool
+    demand, weighted-fair ordering, cap/spend gates and reserve()
+    grant on an isolated in-memory snapshot of the DB, so contending
+    shadows observe caps, capacity and spend exactly as the real pass
+    would while absolutely nothing reaches slot rows, runners, refs,
+    the spend ledger or the source DB. Each returned decision is then
+    recorded on the real DB as a shadow.decision event — the only
+    durable output a shadow tick produces — in allocator round order.
+    Returns {pid: [decision payloads]}."""
+    deadline_actions = {pid: _shadow_deadline_actions(conn, pid, now)
+                        for pid in project_ids}
+    snap = _shadow_snapshot(conn, policy, project_ids)
+    try:
+        sim = scheduler.simulate_pass(snap, runners, now=now,
+                                      policy=policy,
+                                      project_ids=list(project_ids))
+    finally:
+        snap.close()
+    ordered = sorted(
+        ((d["round"], pid, d) for pid in project_ids
+         for d in sim[pid]["decisions"]),
+        key=lambda item: item[0])
+    results = {pid: [] for pid in project_ids}
+    for _, pid, decision in ordered:
+        results[pid].append(_record_shadow_decision(
+            conn, pid, decision, policy, deadline_actions[pid], now=now))
+    for pid in project_ids:
+        if not results[pid] and deadline_actions[pid]:
+            results[pid].append(_record_shadow_decision(
+                conn, pid, None, policy, deadline_actions[pid], now=now))
+    return results
+
+
 def _ensure_worker_slots(conn):
     if conn.execute("SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
         scheduler.ensure_worker_slots(conn)
@@ -443,6 +653,19 @@ def tick(conn, project_id, runners, *, now, policy=None, canonical_repo=None,
     runner output or due deadline a second tick changes nothing."""
     if policy is None:
         policy = policy_mod.load_policy()
+    if _project_mode(conn, project_id) == "shadow":
+        # AC-S1: a shadow project is observed, never driven — no
+        # reconcile, deadline application, collection, runner calls,
+        # slots, refs, spend, notification delivery or report export;
+        # the shadow.decision events the simulated round records are
+        # the tick's only output for it.
+        report = TickReport()
+        # plain attribute — the AC-1-pinned as_dict() field list stays
+        # unchanged; the shadow.decision events are the durable record
+        report.shadow = _shadow_round(
+            conn, runners, now=now, policy=policy,
+            project_ids=[project_id])[project_id]
+        return report
     data_dir = _data_dir(conn)
     if canonical_repo is None:
         canonical_repo = _canonical_repo(
@@ -737,14 +960,22 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
     data_dir = _data_dir(conn)
     if workdirs_dir is None:
         workdirs_dir = os.path.join(data_dir, "workdirs")
-    _ensure_worker_slots(conn)
     project_ids = _project_ids(conn)
+    # AC-S1: shadow-mode projects are observed, never driven — they are
+    # excluded from every mutating step (reconcile, deadline
+    # application, collection, integration) and from the real dispatch
+    # round; the shared worker slots exist only for live projects.
+    shadow_pids = [pid for pid in project_ids
+                   if _project_mode(conn, pid) == "shadow"]
+    live_pids = [pid for pid in project_ids if pid not in shadow_pids]
+    if live_pids:
+        _ensure_worker_slots(conn)
     reports = {pid: TickReport() for pid in project_ids}
     from . import notify, reports as owner_reports
     notify.retry(conn, now=now)
 
     canons = {}
-    for pid in project_ids:
+    for pid in live_pids:
         report = reports[pid]
         # 1. reconcile-on-restart FIRST, scoped to this project: resolve
         # launch ambiguity on runner evidence before the deadline
@@ -773,21 +1004,30 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
             _reconcile_promotions(conn, canonical_repo, pid, now)
             if canon_ok else dict(_EMPTY_PROMO))
 
-    for pid in project_ids:
+    for pid in live_pids:
         owner_reports.transitions(conn, pid, now=now)
 
     # 2. deadline defaults (global): attribute each applied decision to
-    # its owning project's report
-    for qid in decisions.apply_due_defaults(conn, now=now):
-        row = conn.execute(
-            "SELECT project_id FROM decisions WHERE question_id=?",
-            (qid,)).fetchone()
-        if row is not None and row["project_id"] in reports:
-            project_report = reports[row["project_id"]]
-            project_report.defaults_applied = _merge_report_ids(
-                project_report.defaults_applied, [qid])
+    # its owning project's report. With shadow projects enrolled the
+    # same pass is scoped per live project instead — a shadow project's
+    # due defaults are only REPORTED (shadow.decision), never applied.
+    if shadow_pids:
+        for pid in live_pids:
+            for qid in decisions.apply_due_defaults(
+                    conn, now=now, project_id=pid):
+                reports[pid].defaults_applied = _merge_report_ids(
+                    reports[pid].defaults_applied, [qid])
+    else:
+        for qid in decisions.apply_due_defaults(conn, now=now):
+            row = conn.execute(
+                "SELECT project_id FROM decisions WHERE question_id=?",
+                (qid,)).fetchone()
+            if row is not None and row["project_id"] in reports:
+                project_report = reports[row["project_id"]]
+                project_report.defaults_applied = _merge_report_ids(
+                    project_report.defaults_applied, [qid])
 
-    for pid in project_ids:
+    for pid in live_pids:
         report = reports[pid]
         canonical_repo, canon_ok = canons[pid]
         # 3-8. collect, submit, verify, critics, verdicts, integration
@@ -795,13 +1035,20 @@ def tick_all(conn, runners, *, now, policy=None, workdirs_dir=None):
                        policy=policy, canonical_repo=canonical_repo,
                        canon_ok=canon_ok, workdirs_dir=workdirs_dir)
 
-    # 9. one shared weighted-fair-share dispatch round (AC-5)
+    # 9. one shared weighted-fair-share dispatch round (AC-5) over the
+    # live projects, then the same allocator evaluated read-only for
+    # the shadow projects (AC-S1/S2): shadow candidates never enter the
+    # real round and the shadow round never touches live state
     for pid, res in scheduler.dispatch_pass_all(
-            conn, runners, now=now, policy=policy).items():
-        if pid not in reports:
-            reports[pid] = TickReport()
+            conn, runners, now=now, policy=policy,
+            project_ids=live_pids).items():
         reports[pid].dispatched = res
-    for pid in project_ids:
+    if shadow_pids:
+        for pid, res in _shadow_round(
+                conn, runners, now=now, policy=policy,
+                project_ids=shadow_pids).items():
+            reports[pid].shadow = res   # see tick(): not a dataclass field
+    for pid in live_pids:
         owner_reports.transitions(conn, pid, now=now)
     return reports
 
