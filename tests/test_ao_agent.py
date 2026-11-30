@@ -3241,7 +3241,7 @@ def test_ac5_cli_ao_contract_is_d161_adapter(fake_ao, tmp_path,
         capsys.readouterr().err
     assert json.loads(
         (Path(d) / "ao-adapter" / "p1.json").read_text()) == {
-        "agent": "other-orch", "agentConfig": {"x": 1}}
+        "orchestrator": {"agent": "other-orch", "agentConfig": {"x": 1}}}
     assert not (Path(d) / "scopepilot.db").exists()
 
     # `ao sessions` is the runtime command: it connects + migrates and
