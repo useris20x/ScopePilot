@@ -313,14 +313,18 @@ def start_in_flight(attempt_id) -> bool:
 
 
 def _start_activity(attempt_id):
-    """(live start-call count, finished start-call count) for
-    `attempt_id`. The probe-staleness signal (AC-S3/F2): a 'never'
-    sampled while a start was live, or while either count changed
-    across the sample/decision window, is untrusted evidence — a spawn
-    may have landed inside the window even when no marker survives."""
+    """(finished start-call count, live start-call count) for
+    `attempt_id`. The probe-staleness signal (AC-S3/F2 + D-156): a
+    'never' sampled while a start was live — element [1] nonzero at
+    either edge — or while either count changed across the
+    sample/decision window, is untrusted evidence — a spawn may have
+    landed inside the window even when no marker survives. A bare
+    finished count alone does NOT veto: a start that already ended is
+    covered by the durable launch-intent chain, and the registry only
+    ever vetoes, never authorizes."""
     with _start_lock:
-        return (_starts_in_flight.get(attempt_id, 0),
-                _starts_completed.get(attempt_id, 0))
+        return (_starts_completed.get(attempt_id, 0),
+                _starts_in_flight.get(attempt_id, 0))
 
 
 # inspect() statuses that prove the child is dead (AC-S3/F11):
@@ -586,30 +590,64 @@ def settle_launch_intent(data_dir, attempt_id):
         pass
 
 
-def _launch_intent_unsettled(conn, attempt_id):
-    """Whether a surviving launch intent still means 'a start for this
-    attempt may be in flight' — the residue of a coordinator killed
-    mid-launch, or of a live launch whose detached start has not
-    joined. Only UNSETTLED residue downgrades a 'never' probe to
-    'unknown': a settled mark is the owner's durable record that its
-    start call completed, after which the runner's own probe evidence
-    stands on its own (M5P-F1/D-151)."""
+# D-156 fail-closed launch-intent sample: only actual ENOENT is
+# absence — a record that cannot be cleanly read (any other stat
+# error, an open/parse failure, non-dict content) maps to this
+# sentinel, which vetoes a 'never' even when identical at every
+# sample edge.
+_LAUNCH_INTENT_ERROR = ("error", None, None)
+
+
+def _launch_intent_sample(conn, attempt_id):
+    """Identity snapshot of the scheduler-side launch intent for
+    probe-sample staleness (D-156): None when no intent exists, or
+    (settled-state, st_mtime_ns, st_ino) for a present record —
+    settled-state True only for a proven 'settled' mark, False for a
+    present-but-unsettled residue (the owner's start call has not
+    durably finished: a coordinator killed mid-launch or a live
+    detached start — a surviving UNSETTLED residue keeps 'never'
+    untrusted). A 'never' sample that straddles ANY change to this
+    record — the intent appearing, being settled, or merely being
+    rewritten — predates the launch decision that change records, so
+    the sample is untrusted: the foreign start behind it is
+    settled-ambiguous and must quarantine, not release."""
     path = _launch_intent_path(conn, attempt_id)
-    if path is None or not os.path.exists(path):
-        return False
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None                      # only ENOENT is absence
+    except OSError:
+        return _LAUNCH_INTENT_ERROR
     try:
         with open(path) as f:
             rec = json.load(f)
     except (OSError, ValueError):
-        return True                      # unreadable: fail closed
-    return not rec.get("settled")
+        return _LAUNCH_INTENT_ERROR      # unreadable: fail closed
+    if not isinstance(rec, dict):
+        return _LAUNCH_INTENT_ERROR      # malformed: fail closed
+    return (rec.get("settled") is True, st.st_mtime_ns, st.st_ino)
 
 
-def _probe_start_evidence(runner, attempt_id):
-    """Sample the start-activity registry around runner.probe() so the
-    'never' corroboration can bind the evidence to the sample window
-    (AC-S3/F2): a start live at either edge, or one that began AND
-    finished inside it, makes 'never' untrusted."""
+def _launch_intent_releasable(sample):
+    """Whether a launch-intent sample lets a corroborated 'never'
+    stand (D-151/D-156): no intent at all, or a proven-SETTLED
+    record — the owner's durable record that its start call
+    completed, after which the runner's own probe evidence stands on
+    its own. An UNSETTLED residue means a start for this attempt may
+    still be in flight, and an error sample fails closed — both veto
+    even when identical at every edge."""
+    return sample is None or sample[0] is True
+
+
+def _probe_start_evidence(conn, runner, attempt_id):
+    """Sample the start-activity registry AND the durable launch-intent
+    identity around runner.probe() so 'never' corroboration can bind
+    the evidence to the sample window (AC-S3/F2 + D-156): a start live
+    at either edge, one that began AND finished inside it, or any
+    launch-intent write inside the window makes 'never' untrusted."""
+    intent_before = _launch_intent_sample(conn, attempt_id)
     before = _start_activity(attempt_id)
     probe = "unknown"
     if runner is not None and hasattr(runner, "probe"):
@@ -617,17 +655,25 @@ def _probe_start_evidence(runner, attempt_id):
             probe = runner.probe(attempt_id)
         except Exception:
             probe = "unknown"
-    return probe, before, _start_activity(attempt_id)
+    return (probe, before, _start_activity(attempt_id),
+            intent_before, _launch_intent_sample(conn, attempt_id))
 
 
-def _corroborate_never(conn, runner, attempt_id, probe, before, after):
+def _corroborate_never(conn, runner, attempt_id, probe, before, after,
+                       intent_before, intent_after):
     """D-146: 'never' is release evidence ONLY when corroborated —
     a durable handle outranks it ('launched': the spawn landed), and a
     surviving UNSETTLED scheduler-side launch intent or any start
     activity inside the sample/decision window makes it 'unknown'
     (D-151: a SETTLED residue is the owner's durable record that its
     start call completed — the runner's probe then stands on its own).
-    The runner's own intent is already folded into probe(): a residue
+    D-156: the residue's settledness is trusted only when the intent
+    is IDENTICAL at both probe edges AND at a decision-time re-sample
+    — an intent that appeared, settled or was rewritten inside that
+    whole window (including a foreign settlement landing between the
+    post-probe edge and the decision read) makes the 'never' stale
+    ('unknown'); an unreadable record vetoes even when stable. The
+    runner's own intent is already folded into probe(): a residue
     there returns 'unknown', never 'never'."""
     if probe != "never":
         return probe
@@ -638,9 +684,12 @@ def _corroborate_never(conn, runner, attempt_id, probe, before, after):
                 return "launched"
         except Exception:
             pass
-    if _launch_intent_unsettled(conn, attempt_id):
+    intent_decision = _launch_intent_sample(conn, attempt_id)
+    if (intent_decision != intent_after
+            or intent_after != intent_before
+            or not _launch_intent_releasable(intent_decision)):
         return "unknown"
-    if (before[0] or after != before
+    if (before[1] or after != before
             or _start_activity(attempt_id) != after):
         return "unknown"
     return "never"
@@ -661,25 +710,30 @@ def _handle_persisted(runner, attempt_id) -> bool:
         return False
 
 
-def _start_settled_never(runner, attempt_id) -> bool:
+def _start_settled_never(conn, runner, attempt_id) -> bool:
     """Proven non-spawn for a start call that already returned or
     raised (D-151): durable evidence only — runner.probe() answers
-    'never' inside a quiet start-activity window, so a detached spawn
-    cannot still be landing mid-sample. The registry sample only ever
-    VETOES: a start live at either edge, or one that began and
-    finished inside the window, makes the 'never' untrusted — the
-    residue stays and the in-flight start's owner discharges it after
-    join on durable proof."""
-    probe = getattr(runner, "probe", None)
-    if probe is None:
+    'never' inside a quiet start-activity AND launch-intent window
+    that stays quiet through the decision-time re-sample, so a
+    detached spawn cannot still be landing mid-sample. The registry
+    and intent samples only ever VETO: a start live at either edge,
+    one that began and finished inside the window, a persisted handle
+    the 'never' contradicts, or any intent write — including a stable
+    error sample — inside the window (D-156) makes the 'never'
+    untrusted — the residue stays and the in-flight start's owner
+    discharges it after join on durable proof."""
+    if getattr(runner, "probe", None) is None:
         return False
-    before = _start_activity(attempt_id)
-    try:
-        verdict = probe(attempt_id)
-    except Exception:
-        return False
-    after = _start_activity(attempt_id)
-    return verdict == "never" and before[0] == 0 and after == before
+    probe, before, after, intent_before, intent_after = \
+        _probe_start_evidence(conn, runner, attempt_id)
+    return (probe == "never"
+            and not _handle_persisted(runner, attempt_id)
+            and before[1] == 0 and after == before
+            and _start_activity(attempt_id) == after
+            and intent_after == intent_before
+            and intent_after != _LAUNCH_INTENT_ERROR
+            and _launch_intent_sample(conn, attempt_id)
+                == intent_after)
 
 
 def launch(conn, runner, attempt, *, now=None):
@@ -769,7 +823,8 @@ def launch(conn, runner, attempt, *, now=None):
             if (not started
                     or _handle_persisted(runner, attempt_id)
                     or (start_error is not None
-                        and _start_settled_never(runner, attempt_id))):
+                        and _start_settled_never(conn, runner,
+                                                 attempt_id))):
                 _clear_launch_intent(conn, attempt_id)
             elif start_error is not None:
                 _settle_launch_intent(conn, attempt_id)
@@ -847,13 +902,16 @@ def _resolve_start_error(conn, runner, attempt, err, now):
     quarantine anything else — the slots stay held until the child's
     fate is known."""
     attempt_id = attempt["attempt_id"]
-    # AC-S3/F2 + D-146: bind the start-activity marker to the probe
-    # SAMPLE, then corroborate 'never' at decision time — a spawn that
-    # landed leaves a durable handle, a surviving launch intent or any
+    # AC-S3/F2 + D-146/D-156: bind the start-activity marker AND the
+    # launch-intent identity to the probe SAMPLE, then corroborate
+    # 'never' at decision time — a spawn that landed leaves a durable
+    # handle, a surviving or mid-sample-changed launch intent or any
     # start activity inside the window means the spawn may still land.
-    probe, before, after = _probe_start_evidence(runner, attempt_id)
+    probe, before, after, intent_before, intent_after = \
+        _probe_start_evidence(conn, runner, attempt_id)
     probe = _corroborate_never(conn, runner, attempt_id, probe,
-                               before, after)
+                               before, after, intent_before,
+                               intent_after)
     if probe == "launched":
         handle_for = getattr(runner, "handle_for", None)
         handle = None
@@ -891,7 +949,7 @@ def _resolve_start_error(conn, runner, attempt, err, now):
                 project_id=attempt["project_id"], attempt_id=attempt_id,
                 payload=json.dumps(
                     {"error": str(err), "probe": probe,
-                     "start_in_flight": bool(before[0])}),
+                     "start_in_flight": bool(before[1])}),
                 now=now)
     # D-147/D-148/D-151: the quarantine holds the reservation — the
     # launch intent is NOT discharged here. launch()'s finally already
@@ -1878,8 +1936,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 prior, marked = att0["fence"], True
         if not marked:
             continue                          # resolved concurrently
-        probe, before, after = _probe_start_evidence(
-            runner, row["attempt_id"])
+        probe, before, after, intent_before, intent_after = \
+            _probe_start_evidence(conn, runner, row["attempt_id"])
         with tx(conn):
             att = _attempt(conn, row["attempt_id"])
             # INTEG-F9: pull any refs a sandboxed worker pushed into its
@@ -1906,13 +1964,15 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     "UPDATE attempts SET fence=? WHERE attempt_id=?"
                     " AND fence=?", (prior, att["attempt_id"], bumped))
                 continue
-            # AC-S3/F2 + D-146: corroborate 'never' at decision time —
-            # a durable handle means the spawn landed ('launched'), a
-            # surviving scheduler-side launch intent or any start
-            # activity inside the sample/decision window means the
-            # spawn may still land ('unknown').
+            # AC-S3/F2 + D-146/D-156: corroborate 'never' at decision
+            # time — a durable handle means the spawn landed
+            # ('launched'), a surviving or mid-sample-changed
+            # scheduler-side launch intent or any start activity
+            # inside the sample/decision window means the spawn may
+            # still land ('unknown').
             probe = _corroborate_never(
-                conn, runner, att["attempt_id"], probe, before, after)
+                conn, runner, att["attempt_id"], probe, before, after,
+                intent_before, intent_after)
             if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
