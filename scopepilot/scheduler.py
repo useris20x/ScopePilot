@@ -559,6 +559,52 @@ def clear_launch_intent(data_dir, attempt_id):
         pass
 
 
+def _settle_launch_intent(conn, attempt_id):
+    settle_launch_intent(_data_dir(conn), attempt_id)
+
+
+def settle_launch_intent(data_dir, attempt_id):
+    """Mark a RETAINED launch intent 'settled' (D-151): the launch's
+    own start call has completed — returned or raised — so no detached
+    spawn for this attempt can still land, and a corroborated 'never'
+    probe is trustworthy evidence again (the only open question is
+    what the runner's durable state records). Written by the owning
+    coordinator only, with the same durability as the intent itself;
+    never raises — a missed mark leaves the residue UNSETTLED, which
+    corroboration reads as 'unknown' (fail closed). An intent that was
+    never settled — a coordinator killed mid-launch, or a detached
+    start still in flight — keeps its 'never' untrusted."""
+    if data_dir is None:
+        return
+    path = os.path.join(data_dir, "launch-intents", f"{attempt_id}.json")
+    try:
+        if os.path.exists(path):
+            _write_durable(path, json.dumps(
+                {"attempt_id": attempt_id, "kind": "launch",
+                 "settled": True}))
+    except OSError:
+        pass
+
+
+def _launch_intent_unsettled(conn, attempt_id):
+    """Whether a surviving launch intent still means 'a start for this
+    attempt may be in flight' — the residue of a coordinator killed
+    mid-launch, or of a live launch whose detached start has not
+    joined. Only UNSETTLED residue downgrades a 'never' probe to
+    'unknown': a settled mark is the owner's durable record that its
+    start call completed, after which the runner's own probe evidence
+    stands on its own (M5P-F1/D-151)."""
+    path = _launch_intent_path(conn, attempt_id)
+    if path is None or not os.path.exists(path):
+        return False
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return True                      # unreadable: fail closed
+    return not rec.get("settled")
+
+
 def _probe_start_evidence(runner, attempt_id):
     """Sample the start-activity registry around runner.probe() so the
     'never' corroboration can bind the evidence to the sample window
@@ -577,10 +623,12 @@ def _probe_start_evidence(runner, attempt_id):
 def _corroborate_never(conn, runner, attempt_id, probe, before, after):
     """D-146: 'never' is release evidence ONLY when corroborated —
     a durable handle outranks it ('launched': the spawn landed), and a
-    surviving scheduler-side launch intent or any start activity inside
-    the sample/decision window makes it 'unknown'. The runner's own
-    intent is already folded into probe(): a residue there returns
-    'unknown', never 'never'."""
+    surviving UNSETTLED scheduler-side launch intent or any start
+    activity inside the sample/decision window makes it 'unknown'
+    (D-151: a SETTLED residue is the owner's durable record that its
+    start call completed — the runner's probe then stands on its own).
+    The runner's own intent is already folded into probe(): a residue
+    there returns 'unknown', never 'never'."""
     if probe != "never":
         return probe
     handle_for = getattr(runner, "handle_for", None)
@@ -590,12 +638,48 @@ def _corroborate_never(conn, runner, attempt_id, probe, before, after):
                 return "launched"
         except Exception:
             pass
-    if _launch_intent_exists(conn, attempt_id):
+    if _launch_intent_unsettled(conn, attempt_id):
         return "unknown"
     if (before[0] or after != before
             or _start_activity(attempt_id) != after):
         return "unknown"
     return "never"
+
+
+def _handle_persisted(runner, attempt_id) -> bool:
+    """Durable corroboration that the runner recorded a handle for this
+    attempt (D-147): a returned handle on its own is not a verified
+    start — only the durable record (what probe()/handle_for() read)
+    makes it one, so a returned-but-unpersisted handle must keep the
+    scheduler-side launch intent as 'unknown' residue."""
+    handle_for = getattr(runner, "handle_for", None)
+    if handle_for is None:
+        return False
+    try:
+        return handle_for(attempt_id) is not None
+    except Exception:
+        return False
+
+
+def _start_settled_never(runner, attempt_id) -> bool:
+    """Proven non-spawn for a start call that already returned or
+    raised (D-151): durable evidence only — runner.probe() answers
+    'never' inside a quiet start-activity window, so a detached spawn
+    cannot still be landing mid-sample. The registry sample only ever
+    VETOES: a start live at either edge, or one that began and
+    finished inside the window, makes the 'never' untrusted — the
+    residue stays and the in-flight start's owner discharges it after
+    join on durable proof."""
+    probe = getattr(runner, "probe", None)
+    if probe is None:
+        return False
+    before = _start_activity(attempt_id)
+    try:
+        verdict = probe(attempt_id)
+    except Exception:
+        return False
+    after = _start_activity(attempt_id)
+    return verdict == "never" and before[0] == 0 and after == before
 
 
 def launch(conn, runner, attempt, *, now=None):
@@ -616,6 +700,9 @@ def launch(conn, runner, attempt, *, now=None):
     except Exception as e:
         _fail_launch(conn, attempt, str(e), now)
         return None
+    handle = None
+    start_error = None
+    started = False
     try:
         try:
             packet = _launch_packet(conn, attempt)
@@ -647,23 +734,45 @@ def launch(conn, runner, attempt, *, now=None):
         # still land). The flag ends the moment runner.start returns or
         # raises: post-spawn resolution relies on real probe evidence.
         with track_start(attempt_id):
+            started = True
             try:
                 handle = runner.start(packet)
             except Exception as e:
                 start_error = e
-            else:
-                start_error = None
     finally:
-        # D-146: discharge the durable intent only once this launch's
-        # spawn outcome is settled — a verified start (returned or
-        # raised with nothing left in flight) or a proven never. An
-        # outer timeout on a bounded wrapper leaves a detached start
-        # that can still spawn pre-outcome: the residue must survive so
-        # a foreign reconcile reads 'unknown', never 'never'. The
-        # abandoned start's owner (the planner's reaper) discharges it
-        # when the outcome lands.
-        if not _start_activity(attempt_id)[0]:
-            _clear_launch_intent(conn, attempt_id)
+        # D-147/D-148/D-151: discharge the durable intent only once
+        # this launch's spawn outcome is settled on durable evidence —
+        #  * the runner was never invoked (no spawn possible), or
+        #  * runner.start's spawn is corroborated by durable state: a
+        #    persisted handle (handle_for). A returned-but-unpersisted
+        #    handle keeps the cover — a successful claim below binds it
+        #    into attempts.external_handle as equivalent corroboration,
+        #    and a declined claim leaves the residue degrading a later
+        #    'never' to 'unknown' (fail closed), or
+        #  * the call raised AND the runner's durable probe PROVES
+        #    non-spawn ('never' inside a quiet start-activity window):
+        #    a synchronous raise with an UNKNOWN outcome — 'unknown',
+        #    a raised probe, a missing durable store — retains the
+        #    intent; the quarantine below holds both slots (M5P-F1).
+        # A retained residue of a COMPLETED start is marked 'settled':
+        # the start call is durably finished, so a later corroborated
+        # 'never' is trustworthy — the spawn question is then only what
+        # the runner's durable state records. While any start for this
+        # attempt is still in flight in this process — an outer timeout
+        # on a bounded wrapper leaves a detached start that can still
+        # spawn — the residue stays UNSETTLED, a 'never' probe is
+        # untrusted evidence, and the detached start's owner (the
+        # planner's reaper) discharges or settles it after join on
+        # durable proof. The process-local registry only ever RETAINS
+        # or delays settlement; discharge needs durable proof (D-151).
+        if not start_in_flight(attempt_id):
+            if (not started
+                    or _handle_persisted(runner, attempt_id)
+                    or (start_error is not None
+                        and _start_settled_never(runner, attempt_id))):
+                _clear_launch_intent(conn, attempt_id)
+            elif start_error is not None:
+                _settle_launch_intent(conn, attempt_id)
     if start_error is not None:
         _resolve_start_error(conn, runner, attempt, start_error, now)
         return None
@@ -692,6 +801,11 @@ def launch(conn, runner, attempt, *, now=None):
         else:
             claimed = False
     if claimed:
+        # external_handle is now durable corroboration for the
+        # spawn — discharge the cover even when the runner itself
+        # never persisted a handle record (equivalent corroboration,
+        # D-147)
+        _clear_launch_intent(conn, attempt_id)
         return handle
     _resolve_orphan(conn, runner, attempt, handle, now)
     return None
@@ -779,6 +893,15 @@ def _resolve_start_error(conn, runner, attempt, err, now):
                     {"error": str(err), "probe": probe,
                      "start_in_flight": bool(before[0])}),
                 now=now)
+    # D-147/D-148/D-151: the quarantine holds the reservation — the
+    # launch intent is NOT discharged here. launch()'s finally already
+    # dropped it when the raise left durable proof of non-spawn
+    # (probe 'never'); an 'unknown' raise keeps it marked 'settled' —
+    # a missing _intents attribute is not proof of non-spawn — and
+    # when a detached start can still spawn the residue stays
+    # UNSETTLED until the detached start's owner (the planner's
+    # reaper) discharges or settles it after join on durable evidence:
+    # persisted handle or 'never' (M5P-F1).
 
 
 def _resolve_orphan(conn, runner, attempt, handle, now):

@@ -22,7 +22,9 @@ worktree and inbox are the only writable trees). After a 'completed'
 outcome the planner resolves the pushed sha from the attempt ref in
 the per-attempt INBOX — the only place the workdir can push, so its
 ref is the latest candidate while a canonical copy is only a mirror
-a sandboxed push can leave stale — and accepts it through
+a sandboxed push can leave stale; a missing inbox is a missing push
+target and canonical refs are never a fallback (D-148) — and accepts
+it through
 scheduler.submit_candidate under the CURRENT fence, which mirrors
 the inbox into canonical and fails closed when the sha is absent.
 Only then is the file read from canonical via `git show` under a
@@ -540,26 +542,23 @@ def _candidate_sha(canon, inbox, ref):
     sha. The per-attempt inbox is AUTHORITATIVE — the workdir's fetch
     and push URLs both point there, so its ref is exactly what the
     agent last pushed; canonical only ever receives attempt refs as
-    mirror copies, which a sandboxed push leaves stale. Fail closed on
-    inconsistency: an inbox missing a ref canonical still holds means
-    the mirror is stale (e.g. the ref was deleted sandbox-side) — never
-    resurrect it."""
-    inbox_has = os.path.isdir(inbox)
-    inbox_sha = (gitops.rev_parse_or_none(inbox, ref)
-                 if inbox_has else None)
+    mirror copies, which a sandboxed push leaves stale. A missing
+    inbox dir is a missing push target (D-148): canonical refs are
+    NEVER a fallback, not even a surviving mirror. Fail closed on
+    inconsistency too: an inbox missing a ref canonical still holds
+    means the mirror is stale (e.g. the ref was deleted
+    sandbox-side) — never resurrect it."""
+    if not os.path.isdir(inbox):
+        return None, "candidate inbox missing"
+    inbox_sha = gitops.rev_parse_or_none(inbox, ref)
+    if inbox_sha is not None:
+        return inbox_sha, None
     canon_sha = (gitops.rev_parse_or_none(canon, ref)
                  if os.path.isdir(canon) else None)
-    if inbox_has:
-        if inbox_sha is not None:
-            return inbox_sha, None
-        if canon_sha is not None:
-            return None, (f"candidate ref inconsistent: canonical holds"
-                          f" {ref} the attempt inbox does not")
-        return None, f"candidate ref missing: nothing pushed to {ref}"
-    # no inbox bound: a host-side push already mirrored to canonical
-    if canon_sha is None:
-        return None, f"candidate ref missing: nothing pushed to {ref}"
-    return canon_sha, None
+    if canon_sha is not None:
+        return None, (f"candidate ref inconsistent: canonical holds"
+                      f" {ref} the attempt inbox does not")
+    return None, f"candidate ref missing: nothing pushed to {ref}"
 
 
 def _result_blob(repo, sha, name):
@@ -865,27 +864,75 @@ class _PlanRunner:
         return box.get("v")
 
     def _reap_start(self, box, t, attempt_id):
-        """Join the abandoned start thread; when it produced a handle,
-        cancel-verify the child so it cannot run untracked. Once the
-        thread has finished the start's outcome is durable — a verified
-        start or a proven never — so the scheduler-side launch intent
-        it kept alive is discharged here (D-146: an outer timeout never
-        discharges it); the runner's own evidence — the durable handle
-        or a clean residue — then governs probe()."""
+        """Join the abandoned start thread and settle its outcome on
+        durable evidence only (D-147/D-148). A PERSISTED handle — the
+        record handle_for() can read after the join — is a verified
+        start: the child is cancel-verified so it cannot run
+        untracked, and the scheduler-side launch intent the outer
+        timeout kept is discharged (D-146: an outer timeout never
+        discharges it). A 'never' probe — read only after the thread
+        has joined, so a detached spawn can no longer land mid-sample
+        — is proven non-spawn and also discharges. Everything else
+        keeps the intent so the next reconcile reads 'unknown' and
+        quarantines retaining both slots: a raised thread, 'unknown',
+        a raised probe, no probe at all — and a RETURNED-BUT-
+        UNPERSISTED handle, whose bare return value is not durable
+        corroboration and may still point at a live unrecorded child
+        (D-148/M5P-F1). The process-local start registry is never
+        consulted."""
         t.join()
         handle = box.get("v")
-        if handle is not None:
+        persisted = (self._persisted_handle(attempt_id)
+                     if attempt_id is not None else None)
+        for h in dict.fromkeys(h for h in (handle, persisted)
+                               if h is not None):
             try:
-                self._inner.cancel(handle)
-                dead = scheduler._termination_verified(self._inner,
-                                                       handle)
+                self._inner.cancel(h)
+                dead = scheduler._termination_verified(self._inner, h)
             except Exception:
                 dead = False
             # unverifiable: the attempt's quarantine stays the standing
             # guard — no further in-process action is possible
             _ = dead
-        if attempt_id is not None:
+        if attempt_id is None:
+            return
+        settled = (persisted is not None
+                   or (handle is None and self._probe_never(attempt_id)))
+        if settled:
             scheduler.clear_launch_intent(self._data_dir, attempt_id)
+        elif handle is None:
+            # D-151: the detached start COMPLETED (joined) with no
+            # durable settlement — record 'settled' on the retained
+            # residue so a later corroborated 'never' is real evidence
+            # again; the spawn question is then only what the runner's
+            # durable state says. A returned-but-unpersisted handle
+            # stays UNSETTLED — positive spawn evidence a live
+            # unrecorded child may exist.
+            scheduler.settle_launch_intent(self._data_dir, attempt_id)
+
+    def _persisted_handle(self, attempt_id):
+        """The durable handle the finished start left behind, if any —
+        a thread that raised after persisting it is still a verified
+        start."""
+        handle_for = getattr(self._inner, "handle_for", None)
+        if handle_for is None:
+            return None
+        try:
+            return handle_for(attempt_id)
+        except Exception:
+            return None
+
+    def _probe_never(self, attempt_id):
+        """Proven non-spawn: the runner's durable probe answers 'never'
+        — no intent and no handle — read only after the start thread
+        has joined."""
+        probe = getattr(self._inner, "probe", None)
+        if probe is None:
+            return False
+        try:
+            return probe(attempt_id) == "never"
+        except Exception:
+            return False
 
     def collect(self, handle):
         return self._bound(lambda: self._inner.collect(handle))

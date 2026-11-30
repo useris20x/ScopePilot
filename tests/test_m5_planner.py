@@ -539,11 +539,13 @@ def test_ac_r3_wrong_ref_name_is_missing(env, tmp_path):
 
 
 def test_ac_r1_candidate_sha_inbox_is_authoritative(tmp_path):
-    """AC-R1 unit: _candidate_sha resolves the attempt's candidate from
-    the per-attempt INBOX — canonical only holds mirror copies, so a
-    stale canonical sha never wins; an inbox that lost a ref canonical
-    still holds is inconsistent and fails closed; nothing pushed fails
-    closed."""
+    """AC-R1/D-148 unit: _candidate_sha resolves the attempt's
+    candidate from the per-attempt INBOX — canonical only holds mirror
+    copies, so a stale canonical sha never wins; an inbox that lost a
+    ref canonical still holds is inconsistent and fails closed;
+    nothing pushed fails closed; and a MISSING inbox dir fails closed
+    even when the canonical mirror still holds the ref — canonical is
+    never a fallback."""
     canon, _, seed = helpers.make_repo(tmp_path)
     ref = gitops.attempt_ref("att-1")
     inbox = str(tmp_path / "inbox.git")
@@ -572,15 +574,15 @@ def test_ac_r1_candidate_sha_inbox_is_authoritative(tmp_path):
     sha, bad = planner._candidate_sha(canon, inbox, ref)
     assert sha is None and "candidate ref missing" in bad
 
-    # no inbox bound at all: a host-side push already mirrored to
-    # canonical is the only evidence — accept it
-    sha, bad = planner._candidate_sha(
-        canon, str(tmp_path / "absent-inbox.git"), ref)
-    assert sha is None and "candidate ref missing" in bad
+    # D-148: the inbox dir itself is gone — the attempt's only push
+    # target is missing, so canonical is NEVER a fallback, not even
+    # when its mirror still holds the ref
+    absent = str(tmp_path / "absent-inbox.git")
+    sha, bad = planner._candidate_sha(canon, absent, ref)
+    assert sha is None and "inbox missing" in bad
     gitops.git("push", canon, f"{new}:{ref}", cwd=seed)
-    sha, bad = planner._candidate_sha(
-        canon, str(tmp_path / "absent-inbox.git"), ref)
-    assert (sha, bad) == (new, None)
+    sha, bad = planner._candidate_sha(canon, absent, ref)
+    assert sha is None and "inbox missing" in bad
 
 
 def test_ac_r1_latest_inbox_candidate_used_over_stale_canonical(
@@ -654,6 +656,43 @@ def test_ac_r3_stale_canonical_candidate_is_not_resurrected(
     att = helpers.attempt_row(env, out["architect_attempt"])
     assert att["state"] == "failed"
     assert helpers.free_account_slots(env, "arch-1") == 1
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM submissions").fetchone()[0] == 0
+
+
+def test_ac_r3_missing_inbox_never_falls_back_to_canonical(
+        env, tmp_path):
+    """AC-R3/D-148 integration: the pushed candidate already mirrored
+    into canonical, but the per-attempt inbox — the only authoritative
+    provenance — is gone. The canonical ref is NOT a fallback: the
+    round fails closed as no_structured_output, the attempt fails
+    through the scheduler's own stop path and nothing is created."""
+    _setup(env)
+    plan = _plan_doc([_task("T-1")])
+    files = _result_files(env)
+
+    def collect(handle):
+        attempt_id = _handles(env)[handle]["attempt_id"]
+        _push_result(env, files, handle, json.dumps(plan))
+        # the host-side push already mirrored ref -> canonical; the
+        # attempt's inbox — the workdir's ONLY push target — is then
+        # lost: provenance is gone, the mirror is not evidence
+        canon = os.path.join(env.data_dir, "repos", "p1.git")
+        ref = gitops.attempt_ref(attempt_id)
+        assert gitops.rev_parse_or_none(canon, ref) is not None
+        shutil.rmtree(os.path.join(env.data_dir, "inbox",
+                                 f"{attempt_id}.git"))
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "failed" and out["stage"] == "architect"
+    assert out["error"] == "no_structured_output"
+    assert "inbox missing" in out["detail"]
+    assert helpers.task_row(env, "T-1") is None
+    att = helpers.attempt_row(env, out["architect_attempt"])
+    assert att["state"] == "failed"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
     assert env.conn.execute(
         "SELECT COUNT(*) FROM submissions").fetchone()[0] == 0
 
