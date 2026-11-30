@@ -455,6 +455,7 @@ def _record_shadow_decision(conn, pid, decision, policy, deadline_actions,
         # the selector the allocator evaluated — the task's stored
         # selector, never the policy route substituted for it
         "selector": decision["selector"] if decision else None,
+        "backend": decision["backend"] if decision else None,
         "routed_selector": routed,
         "critic_tier": (_tier(decision["risk"], policy)
                         if decision is not None and policy is not None
@@ -475,33 +476,76 @@ def _record_shadow_decision(conn, pid, decision, policy, deadline_actions,
     return payload
 
 
-def _imported_pool_names(snap, project_ids):
-    """task_id -> the pool names a team-run import actually wrote for it.
+def _imported_revision_pools(snap, project_ids):
+    """task_id -> {task_revision: the pool name an import wrote for it}.
 
     Provenance is the teamrun.import manifest, never the 'teamrun:'
     prefix — pool names are unrestricted, so an operator-configured
     teamrun:* pool is an explicit selector that must not be rewritten.
-    Every manifest event contributes: a re-import that changes a task's
-    agent revises it, and each revision's recorded name is
-    import-written."""
-    marks = ",".join("?" for _ in project_ids)
+    Each manifest binds the EXACT revision the import created or
+    carried (teamrun_import.imported_revisions): a manual later
+    revision — even one cloning the imported selector, or one whose
+    mapped content happens to match a manifest digest — is not
+    attributed (F1)."""
     names = {}
-    for ev in snap.execute(
-            "SELECT payload FROM events WHERE kind=?"
-            f" AND project_id IN ({marks})",
-            (teamrun_import.MANIFEST_EVENT, *project_ids)):
-        for tid, meta in (json.loads(ev["payload"]).get("tasks")
-                          or {}).items():
-            names.setdefault(tid, set()).add(
-                f"teamrun:{(meta or {}).get('agent') or 'none'}")
+    for pid in project_ids:
+        proven, _ = teamrun_import.imported_revisions(snap, pid)
+        for tid, revs in proven.items():
+            dst = names.setdefault(tid, {})
+            for rev, agent in revs.items():
+                dst[rev] = f"teamrun:{agent or 'none'}"
     return names
 
 
-def _shadow_snapshot(conn, policy, project_ids):
+def _routed_backend(snap, routed, *, project_id, role, runners, now):
+    """The enrolled backend of the account normal routing selects for
+    this task, evaluated on snap's CURRENT state (F2): the importer's
+    'fake' placeholder says nothing about a real dispatch — each
+    (member, backend) grant the routed selector reaches is a
+    candidate, checked through the same eligibility() the allocator's
+    select_account applies and ranked runner-backed first, then by the
+    allocator's own (load, account_id) pick order. It is derived per
+    task inside the simulated pass — after the earlier virtual
+    reservations have landed on the snapshot — so a mixed-backend pool
+    re-derives the backend the next grant would actually run instead
+    of reusing a pick computed before any grant (which selects only
+    fake-granted members or reports pool-empty for a pool with none).
+    None when no member holds a grant for (project, role) under any
+    backend."""
+    if routed.get("mode") == "exact":
+        members = [routed.get("id") or routed.get("account")]
+    elif routed.get("mode") == "pool":
+        members = [r[0] for r in snap.execute(
+            "SELECT account_id FROM pools WHERE pool_name=?",
+            (routed.get("name"),))]
+    else:
+        return None
+    best_key = best = None
+    for acct in members:
+        if acct is None:
+            continue
+        for row in snap.execute(
+                "SELECT DISTINCT backend FROM account_grants"
+                " WHERE account_id=? AND project_id=? AND role=?",
+                (acct, project_id, role)):
+            b = row["backend"]
+            eligible = accounts.eligibility(
+                snap, acct, project_id=project_id, role=role,
+                backend=b, now=now or 0) is None
+            load = snap.execute(
+                "SELECT COUNT(*) FROM account_slots WHERE account_id=?"
+                " AND attempt_id IS NOT NULL", (acct,)).fetchone()[0]
+            key = (b not in (runners or {}), not eligible, load, acct, b)
+            if best_key is None or key < best_key:
+                best_key, best = key, b
+    return best
+
+
+def _shadow_snapshot(conn, policy, project_ids, *, now=None):
     """AC-S2: the isolated in-memory copy the shadow round evaluates.
 
-    The copy mirrors the two things a live dispatch pass would see but
-    the durable DB must never gain for shadow — writes land on this
+    The copy mirrors the things a live dispatch pass would see but the
+    durable DB must never gain for shadow — writes land on this
     disposable snapshot only:
 
     - a live tick provisions the default global worker pool before the
@@ -510,25 +554,38 @@ def _shadow_snapshot(conn, policy, project_ids):
       all-shadow deployment would report 'worker-slots-full' for
       dispatches a live pass would grant;
     - imported team-run tasks carry artificial 'teamrun:<agent>' pool
-      selectors (teamrun_import) — placeholders that predict nothing
-      about a real dispatch, which goes through policy routing — so
-      the copy's selector is replaced by the role's routed selector
-      and the simulation evaluates what a live task of that role
-      would. Which selectors are import-written comes from the
-      import manifest (_imported_pool_names): an explicit non-import
-      selector keeps the stored value even when its pool name starts
-      with 'teamrun:', and roles the policy cannot route (e.g. 'pm')
-      keep it too — no route is ever fabricated. The source rows stay
-      byte-identical either way.
+      selectors and 'fake' backends (teamrun_import) — placeholders
+      that predict nothing about a real dispatch, which goes through
+      policy routing — so a proven import-written revision has its
+      selector replaced by the role's routed selector; its backend is
+      derived later, inside the simulated pass (_shadow_pass). Which
+      (task_id, task_revision) pairs are import-written comes from the
+      import manifest (_imported_revision_pools): a manual revision —
+      even one whose content or selector matches a manifest digest —
+      keeps the stored value, an explicit non-import selector keeps it
+      too even when its pool name starts with 'teamrun:', and roles
+      the policy cannot route (e.g. 'pm') keep it — no route is ever
+      fabricated. The source rows stay byte-identical either way;
+    - imported 'proposed' revisions are promoted to 'eligible' exactly
+      as contracts.approve_plan would (its dependency gate included),
+      so the ledger's pending tasks are decided like a live pass
+      after plan approval — but ONLY the proven imported revisions:
+      every other row approve_plan moved is restored to 'proposed',
+      including manual revisions of imported task ids, which a
+      task-id-keyed approval would wrongly decide (F3).
 
-    The caller closes the snapshot."""
+    Returns (snapshot, rewritable) — rewritable is the set of
+    (task_id, task_revision) whose selector was rewritten here, the
+    revisions the pass may also derive a real backend for. The caller
+    closes the snapshot."""
     snap = scheduler._snapshot_db(conn)
     try:
+        rewritable = set()
         if snap.execute(
                 "SELECT COUNT(*) FROM worker_slots").fetchone()[0] == 0:
             scheduler.ensure_worker_slots(snap)
         if policy is not None and project_ids:
-            imported = _imported_pool_names(snap, project_ids)
+            imported = _imported_revision_pools(snap, project_ids)
             marks = ",".join("?" for _ in project_ids)
             for t in snap.execute(
                     "SELECT task_id, task_revision, role,"
@@ -536,8 +593,9 @@ def _shadow_snapshot(conn, policy, project_ids):
                     f" WHERE project_id IN ({marks})",
                     tuple(project_ids)).fetchall():
                 sel = json.loads(t["account_selector"])
-                if sel.get("mode") != "pool" or sel.get("name") not in \
-                        imported.get(t["task_id"], ()):
+                if sel.get("mode") != "pool" or sel.get("name") != \
+                        imported.get(t["task_id"], {}).get(
+                            t["task_revision"]):
                     continue
                 try:
                     routed = policy_mod.route(policy, t["role"])
@@ -548,10 +606,155 @@ def _shadow_snapshot(conn, policy, project_ids):
                     " AND task_revision=?",
                     (json.dumps(routed), t["task_id"],
                      t["task_revision"]))
-        return snap
+                rewritable.add((t["task_id"], t["task_revision"]))
+            proposed = {(r["task_id"], r["task_revision"]) for r in
+                        snap.execute(
+                            "SELECT task_id, task_revision FROM tasks"
+                            f" WHERE project_id IN ({marks})"
+                            " AND status='proposed'",
+                            tuple(project_ids))}
+            proven = {(tid, rev) for tid, revs in imported.items()
+                      for rev in revs}
+            for pid in project_ids:
+                contracts.approve_plan(snap, pid,
+                                       milestone_revision="shadow",
+                                       now=now)
+            for tid, rev in proposed - proven:
+                snap.execute(
+                    "UPDATE tasks SET status='proposed' WHERE task_id=?"
+                    " AND task_revision=? AND status='eligible'",
+                    (tid, rev))
+        return snap, rewritable
     except Exception:
         snap.close()
         raise
+
+
+def _shadow_queues(work, runners, project_ids, *, now, blocked, capped):
+    """The candidate queues dispatch_pass_all would build on this
+    snapshot state — the same latest-revision eligibility, parked
+    cap-bucket and already-tried exclusions and static gates — used to
+    compute the contended-pool demand a committed virtual grant is
+    charged against."""
+    queues = {}
+    for pid in project_ids:
+        queue = []
+        for task in work.execute(
+                "SELECT * FROM tasks WHERE project_id=?"
+                " AND status='eligible'"
+                " AND task_revision = (SELECT max(task_revision)"
+                " FROM tasks t2 WHERE t2.task_id = tasks.task_id)"
+                " ORDER BY task_id", (pid,)).fetchall():
+            if ((pid, scheduler._cap_bucket(task["role"])) in capped
+                    or task["task_id"] in blocked):
+                continue
+            if scheduler._static_gate(work, pid, task, runners,
+                                      now) is None:
+                queue.append(task)
+        queues[pid] = queue
+    return queues
+
+
+def _shadow_commit_grant(work, runners, *, policy, project_ids, pid,
+                         task_id, task_revision, now, blocked, capped):
+    """Commit one accepted virtual dispatch onto the snapshot — the
+    same writes the simulated pass just made on its private copy:
+    _reserve_gated (cap + spend gates, reserve()'s account/task/slot/
+    fence/attempt claims and the authorized-spend charge) then the
+    fair-service charge on the pools the grant drew from among THIS
+    pre-grant state's contended pools. Later pass steps observe the
+    grant exactly as the pass's own next iteration would, so a
+    mixed-backend pool re-derives the next task's backend against the
+    remaining capacity (F2)."""
+    with tx(work):
+        scheduler._ensure_fair_table(work)
+        contended = scheduler._contended_pools(
+            work, _shadow_queues(work, runners, project_ids, now=now,
+                                 blocked=blocked, capped=capped))
+        task = work.execute(
+            "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
+            (task_id, task_revision)).fetchone()
+        attempt, reason, _model, _notify = scheduler._reserve_gated(
+            work, policy, task, scheduler._cap_bucket(task["role"]),
+            now, runners[task["backend"]].name)
+        if attempt is None:
+            raise Conflict(f"shadow grant diverged: {reason}")
+        scheduler._charge_fair_service(
+            work, pid,
+            scheduler._drawn_pools(task, attempt) & contended)
+
+
+_STATIC_WAIT_PREFIXES = ("project-budget", "no-runner",
+                       "dependency-unstaged")
+
+
+def _shadow_pass(work, runners, *, now, policy, project_ids, rewritable):
+    """The simulated dispatch round, driven one accepted decision at a
+    time so a proven import-written revision's backend is chosen
+    INSIDE the pass — after the virtual reservations that precede it
+    — never precomputed once for the whole pass (F2).
+
+    Each step re-runs scheduler.simulate_pass on the evolving
+    snapshot; accepted dispatches are committed back through the same
+    _reserve_gated/_charge_fair_service calls the pass itself makes
+    (_shadow_commit_grant), so the allocator reads the state its own
+    next iteration would see. When the allocator's next pick is a
+    rewritable revision whose stored backend is not the enrolled one,
+    the backend normal routing would dispatch under is derived NOW —
+    _routed_backend over the routed selector on this post-reservation
+    state — the row is corrected and the pass re-runs: the account it
+    then grants IS the allocator's pick for the real enrolled
+    backend. Waits need no commit (the pass re-derives them each run;
+    `processed` keeps them single-recorded). Returns [(pid, decision)]
+    in pass order with sequential round numbers."""
+    processed = set()           # (pid, task_id) already accepted
+    blocked = set()             # task_ids the grant path consumed
+    capped = set()              # (pid, bucket) — a cap was observed
+    ordered = []
+    while True:
+        sim = scheduler.simulate_pass(work, runners, now=now,
+                                      policy=policy,
+                                      project_ids=list(project_ids))
+        pending = []
+        for pos, pid in enumerate(project_ids):
+            for idx, d in enumerate(sim[pid]["decisions"]):
+                if (pid, d["task_id"]) not in processed:
+                    pending.append((d["round"], pos, idx, pid, d))
+        if not pending:
+            return ordered
+        pending.sort(key=lambda item: item[:3])
+        _, _, _, pid, d = pending[0]
+        key = (d["task_id"], d["task_revision"])
+        if key in rewritable:
+            row = work.execute(
+                "SELECT role, backend, account_selector FROM tasks"
+                " WHERE task_id=? AND task_revision=?", key).fetchone()
+            backend = _routed_backend(
+                work, json.loads(row["account_selector"]),
+                project_id=pid, role=row["role"], runners=runners,
+                now=now)
+            if backend is not None and backend != row["backend"]:
+                work.execute(
+                    "UPDATE tasks SET backend=? WHERE task_id=?"
+                    " AND task_revision=?", (backend, *key))
+                continue
+        processed.add((pid, key[0]))
+        d["round"] = len(ordered)
+        ordered.append((pid, d))
+        if d["outcome"] == "dispatch":
+            _shadow_commit_grant(
+                work, runners, policy=policy, project_ids=project_ids,
+                pid=pid, task_id=key[0], task_revision=key[1], now=now,
+                blocked=blocked, capped=capped)
+            blocked.add(key[0])
+        elif not (d["wait_reason"] or "").startswith(
+                _STATIC_WAIT_PREFIXES):
+            # a grant-path refusal consumes the task for the rest of
+            # the pass exactly like the allocator's blocked set —
+            # static waits stay re-evaluable (and re-reported) instead
+            blocked.add(key[0])
+            if (d["wait_reason"] or "").startswith("cap-"):
+                capped.add((pid, d["wait_reason"][len("cap-"):]))
 
 
 def _shadow_round(conn, runners, *, now, policy, project_ids):
@@ -570,19 +773,16 @@ def _shadow_round(conn, runners, *, now, policy, project_ids):
     Returns {pid: [decision payloads]}."""
     deadline_actions = {pid: _shadow_deadline_actions(conn, pid, now)
                         for pid in project_ids}
-    snap = _shadow_snapshot(conn, policy, project_ids)
+    snap, rewritable = _shadow_snapshot(conn, policy, project_ids,
+                                        now=now)
     try:
-        sim = scheduler.simulate_pass(snap, runners, now=now,
-                                      policy=policy,
-                                      project_ids=list(project_ids))
+        ordered = _shadow_pass(snap, runners, now=now, policy=policy,
+                               project_ids=project_ids,
+                               rewritable=rewritable)
     finally:
         snap.close()
-    ordered = sorted(
-        ((d["round"], pid, d) for pid in project_ids
-         for d in sim[pid]["decisions"]),
-        key=lambda item: item[0])
     results = {pid: [] for pid in project_ids}
-    for _, pid, decision in ordered:
+    for pid, decision in ordered:
         results[pid].append(_record_shadow_decision(
             conn, pid, decision, policy, deadline_actions[pid], now=now))
     for pid in project_ids:

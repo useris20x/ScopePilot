@@ -213,6 +213,72 @@ def _latest_task(conn, project_id, tid):
         (tid, project_id)).fetchone()
 
 
+def _write_rev_before(conn, project_id, tid, event_id):
+    """The revision the last task write event for (project, tid) before
+    event_id named, else None. Inside one import transaction the
+    manifest event is written last, so for a digest-CHANGED manifest
+    entry this is the import's own revise — no write for the task can
+    sit between the import's and the manifest. For anything else it is
+    not evidence of import provenance."""
+    for row in conn.execute(
+            "SELECT payload FROM events WHERE project_id=? AND kind IN"
+            " ('task.proposed','task.revised') AND event_id<?"
+            " ORDER BY event_id DESC", (project_id, event_id)):
+        try:
+            payload = json.loads(row["payload"])
+        except ValueError:
+            continue
+        if payload.get("task_id") == tid:
+            rev = payload.get("revision")
+            return rev if isinstance(rev, int) else None
+    return None
+
+
+def imported_revisions(conn, project_id):
+    """task_id -> {task_revision: recorded agent}, plus task_id -> the
+    revision its latest manifest entry resolved to.
+
+    Each manifest entry binds the EXACT revision the import created or
+    carried — digest equality can never stand in for provenance: a
+    manual revision cloning a future import's mapped state matches the
+    digest without being import-written (F1). An explicit 'revision'
+    recorded by the manifest is authoritative. For older digest-only
+    entries the bound revision is resolved from durable write evidence:
+    a task's first manifest appearance proves revision 1 (importing
+    over a task the import did not create is a Conflict, so the first
+    imported revision is always the import's own); an entry unchanged
+    from its prior manifest carries the prior resolved revision —
+    never a later manual one; a changed entry is proven by the last
+    task.proposed/task.revised event for the task before the manifest
+    event. Anything unproven binds no revision — fail closed."""
+    proven, latest, prior = {}, {}, {}
+    for ev in conn.execute(
+            "SELECT event_id, payload FROM events WHERE kind=?"
+            " AND project_id=? ORDER BY event_id",
+            (MANIFEST_EVENT, project_id)):
+        try:
+            entries = json.loads(ev["payload"]).get("tasks") or {}
+        except ValueError:
+            continue
+        for tid, entry in entries.items():
+            entry = entry if isinstance(entry, dict) else {}
+            prev = prior.get(tid)
+            if isinstance(entry.get("revision"), int):
+                rev = entry["revision"]
+            elif prev is None:
+                rev = 1
+            elif prev["digest"] == entry.get("digest"):
+                rev = prev["rev"]
+            else:
+                rev = _write_rev_before(conn, project_id, tid,
+                                        ev["event_id"])
+            prior[tid] = {"digest": entry.get("digest"), "rev": rev}
+            latest[tid] = rev
+            if isinstance(rev, int):
+                proven.setdefault(tid, {})[rev] = entry.get("agent")
+    return proven, latest
+
+
 def _prior_manifest(conn, project_id):
     row = conn.execute(
         "SELECT payload FROM events WHERE kind=? AND project_id=?"
@@ -236,6 +302,10 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
     ledger_sha = _sha256(raw)
     prior = _prior_manifest(conn, project_id)
     prior_tasks = prior.get("tasks") or {}
+    # The revision each prior manifest entry provably bound — carried
+    # onto unchanged entries below so a later manual revision is never
+    # attributed to the import (F1).
+    _, resolved_latest = imported_revisions(conn, project_id)
     if prior.get("ledger_sha256") == ledger_sha:
         return {"project_id": project_id, "ledger_sha256": ledger_sha,
                 "imported": [], "revised": [],
@@ -251,6 +321,7 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
     order = _topo_order(mapped)
 
     imported, revised, unchanged, checks_defined = [], [], [], []
+    bound = {}
     with tx(conn):
         for tid in order:
             m = mapped[tid]
@@ -293,6 +364,10 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                 raise Conflict(
                     f"{tid}: task_id already exists in another project")
             if prev is not None and prev.get("digest") == m["digest"]:
+                # The entry carries the revision the import chain
+                # provably bound — not the live latest, which may be a
+                # later manual revision (F1); None when unproven.
+                bound[tid] = resolved_latest.get(tid)
                 unchanged.append(tid)
                 continue
             if old is None:
@@ -309,6 +384,7 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                     dependencies=m["dependencies"],
                     criterion_ids=m["criterion_ids"], now=now)
                 revision = 1
+                bound[tid] = 1
                 imported.append(tid)
             else:
                 contracts.validate_dependencies(
@@ -334,6 +410,7 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
                      json.dumps(m["mandatory_checks"]),
                      json.dumps(m["dependencies"]),
                      json.dumps(m["criterion_ids"]), tid, revision))
+                bound[tid] = revision
                 revised.append(tid)
             # add_task writes no risk and pins 'proposed'; revise_task
             # pins 'proposed' too — the mapped ledger state is applied
@@ -347,7 +424,14 @@ def import_ledger(conn, ledger_path, *, project_id, now=None):
             payload=json.dumps({
                 "ledger_sha256": ledger_sha,
                 "project_id": project_id,
+                # 'revision' records the exact revision this import
+                # created/revised (or the carried provenance for an
+                # unchanged entry) — it is what binds provenance, not
+                # the digest (F1); absent when unprovable.
                 "tasks": {tid: {"digest": mapped[tid]["digest"],
+                                **({"revision": bound[tid]}
+                                   if isinstance(bound.get(tid), int)
+                                   else {}),
                                 **meta[tid]} for tid in order}}),
             now=now)
     return {"project_id": project_id, "ledger_sha256": ledger_sha,

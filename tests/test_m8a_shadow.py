@@ -22,8 +22,9 @@ import json
 
 import pytest
 
-from scopepilot import autopilot, scheduler, teamrun_import
+from scopepilot import autopilot, contracts, scheduler, teamrun_import
 from scopepilot.policy import PolicyError, load_policy, project_mode
+from scopepilot.runners import FakeRunner
 from helpers import (attempt_row, exact, make_account, make_project,
                      make_repo, make_task, pool, task_row)
 
@@ -142,6 +143,7 @@ def test_unit_shadow_decision_record_fields(env):
     decision = {"round": 3, "task_id": "t0", "task_revision": 1,
                 "role": "worker", "risk": "A",
                 "selector": {"mode": "exact", "id": "acctA"},
+                "backend": "fake",
                 "outcome": "dispatch", "wait_reason": None,
                 "account_id": "acctA", "model": "free-1",
                 "projected_usd": 0.25, "deadline_at": 99.5,
@@ -151,6 +153,7 @@ def test_unit_shadow_decision_record_fields(env):
         [{"question_id": "Q1", "action": "hold"}], now=env.clock.now())
     assert payload["mode"] == "shadow" and payload["round"] == 3
     assert payload["task_id"] == "t0" and payload["task_revision"] == 1
+    assert payload["backend"] == "fake"
     assert payload["selector"] == {"mode": "exact", "id": "acctA"}
     assert payload["routed_selector"] == {"mode": "pool",
                                           "name": "workers"}
@@ -207,7 +210,8 @@ def test_unit_shadow_snapshot_provisions_and_routes(env):
                                  now=env.clock.now())
     env.conn.commit()
 
-    snap = autopilot._shadow_snapshot(env.conn, policy, ["p1"])
+    snap, _rewritable = autopilot._shadow_snapshot(
+        env.conn, policy, ["p1"])
     try:
         assert snap.execute(
             "SELECT COUNT(*) FROM worker_slots").fetchone()[0] == \
@@ -816,3 +820,401 @@ def test_s2_nonimport_teamrun_pool_selects_own_member(env):
     assert json.loads(task_row(env, "t-imp")["account_selector"]) == \
         {"mode": "pool", "name": "teamrun:claude-1"}
     _assert_no_side_effects(env)
+
+
+# ------------------------------------------------- F1: revision provenance
+
+
+def _import_ledger(env, tasks, pid="p1", name="ledger.json"):
+    ledger = env.tmp_path / name
+    ledger.write_text(json.dumps({"schema_version": 2, "tasks": tasks}))
+    return teamrun_import.import_ledger(
+        env.conn, str(ledger), project_id=pid, now=env.clock.now())
+
+
+def _manifest_tasks(env, pid="p1"):
+    """[(event_id, tasks dict)] for the project's import manifests."""
+    out = []
+    for r in env.conn.execute(
+            "SELECT event_id, payload FROM events"
+            " WHERE kind='teamrun.import' AND project_id=?"
+            " ORDER BY event_id", (pid,)):
+        out.append((r["event_id"], json.loads(r["payload"])["tasks"]))
+    return out
+
+
+def _strip_manifest_revisions(env):
+    """Drop the recorded 'revision' from every stored manifest — the
+    digest-only shape old manifests carry (F1)."""
+    for r in env.conn.execute(
+            "SELECT event_id, payload FROM events"
+            " WHERE kind='teamrun.import'"):
+        payload = json.loads(r["payload"])
+        for entry in (payload.get("tasks") or {}).values():
+            if isinstance(entry, dict):
+                entry.pop("revision", None)
+        env.conn.execute("UPDATE events SET payload=? WHERE event_id=?",
+                         (json.dumps(payload), r["event_id"]))
+    env.conn.commit()
+
+
+def test_f1_manifest_binds_revision_not_digest(env):
+    """F1: the manifest records the EXACT revision the import created —
+    a manual revision whose content clones a future import's mapped
+    state (a greedy digest scan's false positive) is never attributed,
+    and an unchanged re-import carries the proven revision, not the
+    later manual one."""
+    make_project(env, "p1")
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending",
+                               "agent": "claude-1"}})
+    # operator's manual rev2 — byte-equal to what import B will write
+    # (same mapped state, incl. the teamrun:claude-2 selector)
+    rev2 = contracts.revise_task(
+        env.conn, "t", project_id="p1", now=env.clock.now())
+    assert rev2 == 2
+    env.conn.execute(
+        "UPDATE tasks SET account_selector=? WHERE task_id='t'"
+        " AND task_revision=2",
+        (json.dumps({"mode": "pool", "name": "teamrun:claude-2"}),))
+    env.conn.commit()
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending",
+                               "agent": "claude-2"}},
+                   name="ledger-b.json")
+    man = _manifest_tasks(env)
+    assert man[0][1]["t"]["revision"] == 1
+    assert man[1][1]["t"]["revision"] == 3   # the rev B created — not 2
+    # an unchanged re-import carries the proven revision even though
+    # the live latest row is the manual rev2
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending",
+                               "agent": "claude-2"}},
+                   name="ledger-b2.json")
+    # identical ledger -> early return, no third manifest
+    assert len(_manifest_tasks(env)) == 2
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending", "agent": "claude-2"},
+                         "t2": {"kind": "worker", "team": "m1",
+                                "status": "pending", "agent": "claude-2"}},
+                   name="ledger-c.json")
+    assert _manifest_tasks(env)[2][1]["t"]["revision"] == 3
+    assert _manifest_tasks(env)[2][1]["t2"]["revision"] == 1
+
+    policy = _load(env.tmp_path)
+    snap, _rewritable = autopilot._shadow_snapshot(
+        env.conn, policy, ["p1"])
+    try:
+        sel = {r["task_revision"]: json.loads(r["account_selector"])
+               for r in snap.execute(
+                   "SELECT task_revision, account_selector FROM tasks"
+                   " WHERE task_id='t'")}
+        # the proven import-written revisions are routed; the manual
+        # clone rev2 is never rewritten despite matching B's content
+        assert sel[1] == {"mode": "pool", "name": "workers"}
+        assert sel[2] == {"mode": "pool", "name": "teamrun:claude-2"}
+        assert sel[3] == {"mode": "pool", "name": "workers"}
+    finally:
+        snap.close()
+    src = {r["task_revision"]: json.loads(r["account_selector"])
+           for r in env.conn.execute(
+               "SELECT task_revision, account_selector FROM tasks"
+               " WHERE task_id='t'")}
+    assert src[1] == {"mode": "pool", "name": "teamrun:claude-1"}
+    assert src[2] == {"mode": "pool", "name": "teamrun:claude-2"}
+    assert src[3] == {"mode": "pool", "name": "teamrun:claude-2"}
+
+
+def test_f1_old_manifest_resolves_proven_revisions(env):
+    """F1: digest-only manifests (no recorded 'revision') resolve the
+    bound revision from durable evidence — first appearance proves
+    revision 1, a digest change is proven by the import's own task
+    write in the same transaction — while a manual revision is never
+    attributed. The snapshot rewrite stays revision-exact."""
+    make_project(env, "p1")
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending",
+                               "agent": "claude-1"}})
+    # a manual rev2 interleaves, then import B revises to rev3
+    contracts.revise_task(
+        env.conn, "t", project_id="p1", now=env.clock.now())
+    _import_ledger(env, {"t": {"kind": "worker", "team": "m1",
+                               "status": "pending",
+                               "agent": "claude-2"}},
+                   name="ledger-b.json")
+    _strip_manifest_revisions(env)
+
+    proven, latest = teamrun_import.imported_revisions(env.conn, "p1")
+    # rev1: first appearance; rev3: the last task write before B's
+    # manifest — the import's own revise inside its transaction; the
+    # manual rev2 is never bound
+    assert proven["t"] == {1: "claude-1", 3: "claude-2"}
+    assert latest["t"] == 3
+
+    policy = _load(env.tmp_path)
+    snap, _rewritable = autopilot._shadow_snapshot(
+        env.conn, policy, ["p1"])
+    try:
+        sel = {r["task_revision"]: json.loads(r["account_selector"])
+               for r in snap.execute(
+                   "SELECT task_revision, account_selector FROM tasks"
+                   " WHERE task_id='t'")}
+        assert sel[1] == {"mode": "pool", "name": "workers"}
+        # the manual rev2 inherited teamrun:claude-1 via revise_task's
+        # column copy — still not import-written, never rewritten
+        assert sel[2] == {"mode": "pool", "name": "teamrun:claude-1"}
+        assert sel[3] == {"mode": "pool", "name": "workers"}
+    finally:
+        snap.close()
+
+
+# ------------------------------------------ F2: enrolled-backend derivation
+
+
+def _named_runner(tmp_path, name):
+    r = FakeRunner(str(tmp_path / f"{name}-runner.json"))
+    r.name = name
+    return r
+
+
+def _runners(env, *names):
+    out = {}
+    for name in names:
+        out[name] = env.runner if name == "fake" else _named_runner(
+            env.tmp_path, name)
+    return out
+
+
+def _import_pending(env, tasks):
+    make_project(env, "p1")
+    _import_ledger(env, tasks)
+    _set_mode(env, "p1")
+
+
+def test_f2_mixed_backend_pool_derives_enrolled_backend(env):
+    """F2: a routed pool mixing 'local' and 'acpx' grants derives the
+    task's backend from the account normal routing picks — never the
+    importer's 'fake' placeholder: the least-loaded eligible member
+    wins the way reserve() ranks it, and when that member's slot is
+    full the pick follows normal routing to the acpx member."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctL", pools=("workers",),
+                 grants=(("p1", "worker", "local"),))
+    make_account(env, "acctX", pools=("workers",),
+                 grants=(("p1", "worker", "acpx"),))
+    _import_pending(env, {"t": {"kind": "worker", "team": "m1",
+                                "status": "pending",
+                                "agent": "claude-1"}})
+    runners = _runners(env, "fake", "local", "acpx")
+
+    # rev1 (imported pending -> proposed) is promoted on the snapshot
+    # and dispatched under the derived backend — the allocator's pick
+    # among eligible members: equal load -> lowest account_id
+    autopilot.tick(env.conn, "p1", runners, now=env.clock.now(),
+                   policy=policy)
+    (ev,) = _shadow_events(env, "p1")
+    assert ev["task_id"] == "t"
+    assert ev["outcome"] == "dispatch" and ev["account_id"] == "acctL"
+    assert ev["backend"] == "local"
+    assert ev["selector"] == {"mode": "pool", "name": "workers"}
+    _assert_no_side_effects(env)
+
+    # fill acctL's only slot with a live-looking attempt: normal
+    # routing now lands on the acpx member — still no fake fallback
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id,"
+        " task_revision, role, backend, account_id, state, created_at,"
+        " updated_at) VALUES ('ax', 'p1', 't', 1, 'worker', 'local',"
+        " 'acctL', 'running', '1', '1')")
+    env.conn.execute(
+        "UPDATE account_slots SET attempt_id='ax'"
+        " WHERE account_id='acctL'")
+    env.conn.commit()
+    autopilot.tick(env.conn, "p1", runners, now=env.clock.now(),
+                   policy=policy)
+    ev = _shadow_events(env, "p1")[-1]
+    assert ev["outcome"] == "dispatch" and ev["account_id"] == "acctX"
+    assert ev["backend"] == "acpx"
+    # the seeded attempt is the only one — no virtual write escaped
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM attempts").fetchone()[0] == 1
+
+
+def test_f2_multiple_grants_prefers_runner_backed_backend(env):
+    """F2: one account enrolled for BOTH 'local' and 'acpx' derives the
+    runner-backed backend; with both runnable the pick is
+    deterministic — either way it is the account's real enrolled
+    backend, never 'fake'."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctA", pools=("workers",),
+                 grants=(("p1", "worker", "local"),
+                         ("p1", "worker", "acpx")))
+    _import_pending(env, {"t": {"kind": "worker", "team": "m1",
+                                "status": "pending",
+                                "agent": "claude-1"}})
+
+    # no acpx runner: 'local' is the runnable enrolled backend
+    autopilot.tick(env.conn, "p1", _runners(env, "fake", "local"),
+                   now=env.clock.now(), policy=policy)
+    (ev,) = _shadow_events(env, "p1")
+    assert ev["outcome"] == "dispatch" and ev["backend"] == "local"
+    assert ev["account_id"] == "acctA"
+
+    # with both runnable the same (load, account) ranking picks
+    # deterministically — 'acpx' first — still an enrolled backend
+    autopilot.tick(env.conn, "p1", _runners(env, "fake", "local",
+                                            "acpx"),
+                   now=env.clock.now(), policy=policy)
+    ev = _shadow_events(env, "p1")[-1]
+    assert ev["outcome"] == "dispatch" and ev["account_id"] == "acctA"
+    assert ev["backend"] == "acpx"
+    _assert_no_side_effects(env)
+
+
+def test_f2_single_local_grant_derives_local(env):
+    """F2: the single-local case — a routed pool whose only member is
+    granted 'local' dispatches under backend 'local', proving the
+    importer's 'fake' is fully replaced, not retained."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctL", pools=("workers",),
+                 grants=(("p1", "worker", "local"),))
+    _import_pending(env, {"t": {"kind": "worker", "team": "m1",
+                                "status": "pending",
+                                "agent": "claude-1"}})
+
+    autopilot.tick(env.conn, "p1", _runners(env, "fake", "local"),
+                   now=env.clock.now(), policy=policy)
+    (ev,) = _shadow_events(env, "p1")
+    assert ev["outcome"] == "dispatch" and ev["account_id"] == "acctL"
+    assert ev["backend"] == "local"
+    assert ev["model"] == "backend-default"
+    # the durable row keeps the importer's placeholders
+    row = task_row(env, "t")
+    assert row["backend"] == "fake"
+    assert json.loads(row["account_selector"]) == \
+        {"mode": "pool", "name": "teamrun:claude-1"}
+    _assert_no_side_effects(env)
+
+
+def test_f2_no_runnable_backend_waits_no_runner(env):
+    """F2: enrolled backends exist in the routed pool but none has a
+    registered runner — derivation still picks the best-ranked
+    enrolled backend (the one a live pass would dispatch under) and
+    the allocator's own static gate reports 'no-runner' for it."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctL", pools=("workers",),
+                 grants=(("p1", "worker", "local"),))
+    make_account(env, "acctX", pools=("workers",),
+                 grants=(("p1", "worker", "acpx"),))
+    _import_pending(env, {"t": {"kind": "worker", "team": "m1",
+                                "status": "pending",
+                                "agent": "claude-1"}})
+    # only the fake runner is registered: 'local' is the best-ranked
+    # enrolled backend (lowest account_id) but cannot run
+    autopilot.tick(env.conn, "p1", _runners(env, "fake"),
+                   now=env.clock.now(), policy=policy)
+    (ev,) = _shadow_events(env, "p1")
+    assert ev["outcome"] == "wait"
+    assert ev["wait_reason"] == "no-runner"
+    assert ev["backend"] == "local"
+    assert ev["account_id"] is None
+    _assert_no_side_effects(env)
+
+
+def test_s1_f2_backend_reselected_after_virtual_reservation(env):
+    """AC-S1/F2: two imported tasks in one shadow tick contend for a
+    mixed-backend pool — each task's backend is chosen INSIDE the
+    simulated pass, after earlier virtual reservations, through the
+    normal allocator's account pick: the first grant takes the
+    least-loaded member's 'local' enrollment and exhausts its slot, so
+    the second task's backend is re-derived as the next member's
+    'acpx' — never a backend precomputed once for the whole pass and
+    never the importer's 'fake' placeholder."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctL", pools=("workers",),
+                 grants=(("p1", "worker", "local"),))
+    make_account(env, "acctX", pools=("workers",),
+                 grants=(("p1", "worker", "acpx"),))
+    _import_pending(env, {
+        x: {"kind": "worker", "team": "m1", "status": "pending",
+            "agent": "devin"} for x in ("t1", "t2")})
+    autopilot.tick(env.conn, "p1",
+                   _runners(env, "fake", "local", "acpx"),
+                   now=env.clock.now(), policy=policy)
+    events = _shadow_events(env, "p1")
+    assert [(e["outcome"], e["account_id"], e["backend"])
+            for e in events] == [("dispatch", "acctL", "local"),
+                                 ("dispatch", "acctX", "acpx")]
+    _assert_no_side_effects(env)
+
+
+# ------------------------------ F3: proven proposed revisions only
+
+
+def test_f3_manual_proposed_revision_never_decided(env):
+    """F3 end to end: snapshot promotion binds the proven imported
+    proposed revision only — a manual later proposed revision of an
+    imported task id is NOT promoted or decided, while a task whose
+    latest revision is import-proposed is evaluated; every durable row
+    stays untouched."""
+    policy = _load(env.tmp_path)
+    make_account(env, "acctA", pools=("workers",),
+                 grants=(("p1", "worker", "fake"),))
+    make_project(env, "p1")
+    _import_ledger(env, {
+        "t-imp": {"kind": "worker", "team": "m1", "status": "pending",
+                  "agent": "claude-1"},
+        "t-new": {"kind": "worker", "team": "m1", "status": "pending",
+                  "agent": "claude-2"}})
+    # a manual later proposed revision of the imported id — it even
+    # inherits the artificial teamrun: selector via revise_task's copy
+    contracts.revise_task(
+        env.conn, "t-imp", project_id="p1", now=env.clock.now())
+    _set_mode(env, "p1")
+
+    autopilot.tick(env.conn, "p1", {"fake": env.runner},
+                   now=env.clock.now(), policy=policy)
+
+    by_task = {e["task_id"]: e for e in _shadow_events(env, "p1")}
+    # the imported proposed revision is promoted and evaluated…
+    assert by_task["t-new"]["outcome"] == "dispatch"
+    assert by_task["t-new"]["account_id"] == "acctA"
+    assert by_task["t-new"]["task_revision"] == 1
+    # …but t-imp's latest is a manual proposed revision: it is never
+    # decided — no shadow decision names t-imp at all
+    assert "t-imp" not in by_task
+    # the source rows never moved: rev2 stays proposed with the copied
+    # artificial selector, rev1 stays proposed too
+    rows = {r["task_revision"]: r for r in env.conn.execute(
+        "SELECT task_revision, status, account_selector FROM tasks"
+        " WHERE task_id='t-imp'")}
+    assert rows[1]["status"] == "proposed"
+    assert rows[2]["status"] == "proposed"
+    assert json.loads(rows[2]["account_selector"]) == \
+        {"mode": "pool", "name": "teamrun:claude-1"}
+    assert task_row(env, "t-new")["status"] == "proposed"
+    _assert_no_side_effects(env)
+
+
+@pytest.mark.xfail(strict=True, reason="D-153 cut")
+def test_s2_f2_imported_backend_preserves_fair_priority(env):
+    """Imported real-backend contenders must follow allocator priority."""
+    policy = _load(env.tmp_path, BASE + """
+[projects.pa]
+priority = 1
+[projects.pb]
+priority = 2
+""")
+    make_account(env, "acct", pools=("workers",), capacity=1,
+                 grants=(("pa", "worker", "local"),
+                         ("pb", "worker", "local")))
+    for pid, task in (("pa", "ta"), ("pb", "tb")):
+        make_project(env, pid)
+        _import_ledger(env, {task: {"kind": "worker", "team": "m1",
+                                    "status": "pending", "agent": "devin"}},
+                       pid, pid + ".json")
+        _set_mode(env, pid)
+    autopilot.tick_all(env.conn, _runners(env, "local"),
+                       now=env.clock.now(), policy=policy)
+    assert [(e["project_id"], e["outcome"]) for e in _shadow_events(env)] == \
+        [("pb", "dispatch"), ("pa", "wait")]
