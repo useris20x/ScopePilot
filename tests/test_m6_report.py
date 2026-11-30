@@ -670,3 +670,35 @@ def test_caller_owned_rollback_leaves_no_new_file_and_prior_intact(tmp_path):
     names = sorted(p.name for p in (tmp_path / 'reports').iterdir())
     assert names == sorted([os.path.basename(first['path']),
                             os.path.basename(listed[1]['path'])])
+
+
+@pytest.mark.parametrize('role', ['critic', 'pm'])
+def test_migrated_reask_report_for_all_roles_and_superseded_revision(tmp_path, monkeypatch, role):
+    from scopepilot import db, decisions, reports
+    conn = connect(str(tmp_path))
+    monkeypatch.setattr(db, 'MIGRATIONS', {v: s for v, s in db.MIGRATIONS.items() if v <= 8})
+    assert migrate(conn) == list(range(1, 9))
+    monkeypatch.undo()
+    conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
+    for rev, status in [(1, 'waiting'), (2, 'waiting')]:
+        conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',?,'p','g','M1','o',?,'fake','{}',?,'1')", (rev, role, status))
+    assert migrate(conn) == [9]
+    reports.transitions(conn, 'p', now=2)
+    reports.transitions(conn, 'p', now=3)
+    rows = reports.list_reports(conn, project_id='p')
+    assert len(rows) == 1
+    assert 't-r1: superseded' in rows[-1]['text']
+    assert 't-r1: held; needs a re-ask' not in rows[-1]['text']
+    assert 't-r2: held; needs a re-ask' in rows[-1]['text']
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw', owner='o', affected_tasks=['t'], now=4)
+    reports.transitions(conn, 'p', now=5)
+    assert len(reports.list_reports(conn, project_id='p')) == 2
+    decisions.answer(conn, q, text='resume', answered_by='o', now=6)
+    reports.transitions(conn, 'p', now=7)
+    reports.transitions(conn, 'p', now=8)
+    rows = reports.list_reports(conn, project_id='p')
+    assert len(rows) == 3
+    assert 't-r2: held; needs a re-ask' not in rows[-1]['text']
+    assert 't-r2: eligible' in rows[-1]['text']
+    assert 't-r1: superseded' in rows[-1]['text']
+    assert conn.execute("SELECT status FROM tasks WHERE task_id='t' AND task_revision=1").fetchone()[0] != 'eligible'

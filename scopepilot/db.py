@@ -390,6 +390,17 @@ ORDER BY event_id
 # which code path (or manual update) moved it. Trigger-ended holds record
 # wall-clock time; coordinator-ended holds record the logical clock.
 # Statements are a list because trigger bodies contain semicolons.
+HOLDS_END_ON_SUPERSESSION = """CREATE TRIGGER IF NOT EXISTS holds_end_on_supersession
+    AFTER INSERT ON tasks
+    FOR EACH ROW
+    BEGIN
+        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        WHERE project_id = NEW.project_id AND task_id = NEW.task_id
+          AND task_revision < NEW.task_revision
+          AND released_at IS NULL AND ended_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM decisions d
+                          WHERE d.hold_id = holds.hold_id);
+    END"""
 SCHEMA_V9 = [
     """CREATE TABLE holds (
         hold_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -427,6 +438,7 @@ SCHEMA_V9 = [
           AND task_revision = OLD.task_revision
           AND released_at IS NULL AND ended_at IS NULL;
     END""",
+    HOLDS_END_ON_SUPERSESSION,
     # D-113/D-115: the ONLY legacy adoption path is this migration —
     # exactly one generation-1 hold for each revision already waiting
     # when it runs, in the same transaction.
@@ -531,6 +543,21 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
                 (version, now),
             )
             ran.append(version)
+        if 9 in applied or 9 in ran:
+            # Also repair databases that applied the original migration 9.
+            # This trigger is idempotent and covers future supersession.
+            conn.execute(HOLDS_END_ON_SUPERSESSION)
+            # Older zero-bound holds cannot be re-asked: questions bind
+            # only the current revision. End without marking as released.
+            conn.execute(
+                "UPDATE holds SET ended_at=unixepoch('now', 'subsec')"
+                " WHERE released_at IS NULL AND ended_at IS NULL"
+                " AND EXISTS (SELECT 1 FROM tasks t"
+                " WHERE t.project_id=holds.project_id"
+                " AND t.task_id=holds.task_id"
+                " AND t.task_revision>holds.task_revision)"
+                " AND NOT EXISTS (SELECT 1 FROM decisions d"
+                " WHERE d.hold_id=holds.hold_id)")
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")

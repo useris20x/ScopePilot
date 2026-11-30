@@ -27,12 +27,12 @@ def ask(db, cls, **kwargs):
 
 
 def _task_rev(conn, task_id, rev, status, *, project='p', fence=None,
-              created='0'):
+              created='0', role='worker'):
     conn.execute(
         "INSERT INTO tasks (task_id,task_revision,project_id,goal_revision,"
         "milestone_revision,outcome_id,role,backend,account_selector,status,"
-        "active_fence,created_at) VALUES (?,?,?,'1','1','x','worker','fake',"
-        "'x',?,?,?)", (task_id, rev, project, status, fence, created))
+        "active_fence,created_at) VALUES (?,?,?,'1','1','x',?,'fake',"
+        "'x',?,?,?)", (task_id, rev, project, role, status, fence, created))
 
 
 def _rev_status(conn, task_id, project='p'):
@@ -162,6 +162,78 @@ def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
         ).fetchone()["status"] == 'answered'
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize('role', ['worker', 'critic', 'pm', 'architect'])
+def test_migrated_superseded_zero_bound_hold_ends_and_current_releases(
+        tmp_path, monkeypatch, role):
+    conn = connect(str(tmp_path))
+    monkeypatch.setattr(dbmod, 'MIGRATIONS',
+                        {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8})
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'waiting', role=role)
+    _task_rev(conn, 't', 2, 'eligible', role=role)
+    monkeypatch.undo()
+    assert migrate(conn) == [9]
+    assert migrate(conn) == []
+    old = _holds(conn, rev=1)[0]
+    assert old['ended_at'] is not None and old['released_at'] is None
+    assert _rev_status(conn, 't') == {1: 'waiting', 2: 'eligible'}
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw',
+                      owner='o', affected_tasks=['t'], now=3)
+    assert _rev_status(conn, 't') == {1: 'waiting', 2: 'waiting'}
+    assert _hold_of(conn, q) == _holds(conn, rev=2)[0]['hold_id']
+    decisions.answer(conn, q, text='ok', answered_by='o', now=4)
+    assert _rev_status(conn, 't') == {1: 'waiting', 2: 'eligible'}
+    assert _holds(conn, rev=1)[0]['released_at'] is None
+    assert _holds(conn, rev=2)[0]['released_at'] is not None
+    conn.close()
+
+
+@pytest.mark.parametrize('role', ['critic', 'pm', 'architect'])
+def test_migrated_current_zero_bound_hold_reask_for_every_role(
+        tmp_path, monkeypatch, role):
+    conn = connect(str(tmp_path))
+    monkeypatch.setattr(dbmod, 'MIGRATIONS',
+                        {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8})
+    migrate(conn)
+    conn.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('p','o','1','0')")
+    _task_rev(conn, 't', 1, 'waiting', role=role)
+    monkeypatch.undo()
+    migrate(conn)
+    hold = _live_hold(conn, 't', 1)
+    q = decisions.ask(conn, project_id='p', decision_class='design_flaw',
+                      owner='o', affected_tasks=['t'], now=2)
+    assert _hold_of(conn, q) == hold['hold_id']
+    decisions.answer(conn, q, text='ok', answered_by='o', now=3)
+    assert _rev_status(conn, 't') == {1: 'eligible'}
+    conn.close()
+
+
+def test_superseding_revision_ends_unbound_hold(db):
+    _task_rev(db, 't', 1, 'waiting')
+    db.execute("INSERT INTO holds (project_id,task_id,task_revision,revision_id,"
+               "generation,created_at) VALUES ('p','t',1,'t:1',1,'0')")
+    _task_rev(db, 't', 2, 'eligible')
+    old = _holds(db, rev=1)[0]
+    assert old['ended_at'] is not None and old['released_at'] is None
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='ok', answered_by='o', now=2)
+    assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
+
+
+def test_existing_v9_database_reconciles_superseded_hold(db):
+    db.execute('DROP TRIGGER holds_end_on_supersession')
+    _task_rev(db, 't', 1, 'waiting')
+    db.execute("INSERT INTO holds (project_id,task_id,task_revision,revision_id,"
+               "generation,created_at) VALUES ('p','t',1,'t:1',1,'0')")
+    _task_rev(db, 't', 2, 'eligible')
+    assert migrate(db) == []
+    old = _holds(db, rev=1)[0]
+    assert old['ended_at'] is not None and old['released_at'] is None
+    assert db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'"
+                      " AND name='holds_end_on_supersession'").fetchone()
 
 
 def test_leave_waiting_trigger_ends_live_hold(db):

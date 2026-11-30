@@ -140,7 +140,8 @@ def _reask_holds(conn, project_id):
             "SELECT t.milestone_revision,h.task_id,h.task_revision FROM holds h"
             " JOIN tasks t ON t.project_id=h.project_id AND t.task_id=h.task_id"
             " AND t.task_revision=h.task_revision"
-            " WHERE h.project_id=? AND t.role='worker'"
+            " WHERE h.project_id=? AND t.task_revision=(SELECT MAX(t2.task_revision)"
+            " FROM tasks t2 WHERE t2.project_id=t.project_id AND t2.task_id=t.task_id)"
             " AND h.released_at IS NULL AND h.ended_at IS NULL"
             " AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.hold_id=h.hold_id"
             " AND d.status != 'cancelled')", (project_id,)):
@@ -176,7 +177,10 @@ def _transitions_locked(conn, project_id, *, now):
                               'accepted:' + row['milestone_revision'], now=now)
         if nid is not None:
             emitted.append(nid)
-    tasks = conn.execute("SELECT task_id,milestone_revision,status FROM tasks WHERE project_id=? AND role='worker'", (project_id,)).fetchall()
+    tasks = conn.execute("SELECT t.task_id,t.task_revision,t.milestone_revision,t.status,"
+                         " (t.task_revision < (SELECT MAX(t2.task_revision) FROM tasks t2"
+                         " WHERE t2.project_id=t.project_id AND t2.task_id=t.task_id)) AS superseded"
+                         " FROM tasks t WHERE t.project_id=?", (project_id,)).fetchall()
     overdue = set()
     for row in conn.execute("SELECT affected_tasks FROM decisions WHERE project_id=? AND status='open' AND deadline IS NOT NULL AND CAST(deadline AS REAL)<=?", (project_id, float(now))):
         overdue.update(json.loads(row['affected_tasks']))
@@ -192,6 +196,9 @@ def _transitions_locked(conn, project_id, *, now):
     reask = _reask_holds(conn, project_id)
     for task in tasks:
         state = states.setdefault(task['milestone_revision'], {'blocked': [], 'overdue': []})
+        if task['superseded']:
+            state.setdefault('superseded', []).append(f'{task["task_id"]}-r{task["task_revision"]}')
+            continue
         if task['status'] == 'waiting' or (task['task_id'] in quarantined and task['status'] in ('reserved', 'in_progress')):
             state['blocked'].append(task['task_id'])
         if task['task_id'] in overdue:
@@ -267,8 +274,11 @@ def _write(conn, project_id, milestone_revision, key, *, now, state=None):
     project = conn.execute('SELECT outcome FROM projects WHERE project_id=?', (project_id,)).fetchone()
     if project is None:
         raise ValueError('project not found')
-    tasks = conn.execute('SELECT task_id,task_revision,status FROM tasks WHERE project_id=? AND milestone_revision=? AND role=? ORDER BY task_id,task_revision',
-                         (project_id, milestone_revision, 'worker')).fetchall()
+    tasks = conn.execute('SELECT t.task_id,t.task_revision,t.status,'
+                         ' (t.task_revision < (SELECT MAX(t2.task_revision) FROM tasks t2'
+                         ' WHERE t2.project_id=t.project_id AND t2.task_id=t.task_id)) AS superseded'
+                         ' FROM tasks t WHERE t.project_id=? AND t.milestone_revision=? ORDER BY t.task_id,t.task_revision',
+                         (project_id, milestone_revision)).fetchall()
     subjects = {milestone_revision} | {f'{r["task_id"]}-r{r["task_revision"]}' for r in tasks}
     verdicts = [r for r in conn.execute('SELECT gate,subject_revision,verdict,candidate_sha FROM verdicts WHERE project_id=? ORDER BY created_at,verdict_id', (project_id,)) if r['subject_revision'] in subjects]
     seen = {qid for report in previous for qid in report.get('decision_ids', [])}
@@ -283,7 +293,7 @@ def _write(conn, project_id, milestone_revision, key, *, now, state=None):
     def lines(items):
         return '\n'.join('- ' + item for item in items) if items else '- None'
     text = (f'# {project_id}: {milestone_revision}\n\n## Delivered\n{project["outcome"]}\n' +
-            lines([f'{r["task_id"]}-r{r["task_revision"]}: {r["status"]}' for r in tasks]) +
+            lines([f'{r["task_id"]}-r{r["task_revision"]}: {"superseded" if r["superseded"] else r["status"]}' for r in tasks]) +
             '\n\n## Checks\n' + lines([f'{r["check_id"]}@{r["check_version"]}: exit {r["exit_status"]}' for r in checks]) +
             '\n\n## Review rounds\n' + lines([f'{r["gate"]} {r["subject_revision"]}: {r["verdict"]}' for r in verdicts]) +
             '\n\n## Automatic decisions since last report\n' + lines([f'{r["question_id"]}: {r["answer"]} ({r["reason"] or r["answered_by"]})' for r in decisions]) +
