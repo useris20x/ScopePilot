@@ -398,7 +398,7 @@ HOLDS_END_ON_SUPERSESSION = """CREATE TRIGGER IF NOT EXISTS holds_end_on_superse
     AFTER INSERT ON tasks
     FOR EACH ROW
     BEGIN
-        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        UPDATE holds SET ended_at = (julianday('now') - 2440587.5) * 86400.0
         WHERE project_id = NEW.project_id AND task_id = NEW.task_id
           AND task_revision < NEW.task_revision
           AND released_at IS NULL AND ended_at IS NULL
@@ -409,7 +409,7 @@ HOLDS_END_ON_CANCELLATION = """CREATE TRIGGER IF NOT EXISTS holds_end_on_cancell
     AFTER UPDATE OF status ON decisions
     WHEN NEW.status = 'cancelled' AND NEW.hold_id IS NOT NULL
     BEGIN
-        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        UPDATE holds SET ended_at = (julianday('now') - 2440587.5) * 86400.0
         WHERE hold_id = NEW.hold_id AND released_at IS NULL AND ended_at IS NULL
           AND EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = holds.project_id
                       AND t.task_id = holds.task_id AND t.task_revision > holds.task_revision)
@@ -437,7 +437,7 @@ SCHEMA_V9 = [
     FOR EACH ROW
     WHEN OLD.status = 'waiting' AND NEW.status <> 'waiting'
     BEGIN
-        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        UPDATE holds SET ended_at = (julianday('now') - 2440587.5) * 86400.0
         WHERE project_id = OLD.project_id
           AND task_id = OLD.task_id
           AND task_revision = OLD.task_revision
@@ -448,7 +448,7 @@ SCHEMA_V9 = [
     FOR EACH ROW
     WHEN OLD.status = 'waiting'
     BEGIN
-        UPDATE holds SET ended_at = unixepoch('now', 'subsec')
+        UPDATE holds SET ended_at = (julianday('now') - 2440587.5) * 86400.0
         WHERE project_id = OLD.project_id
           AND task_id = OLD.task_id
           AND task_revision = OLD.task_revision
@@ -463,7 +463,7 @@ SCHEMA_V9 = [
                          released_at, ended_at)
        SELECT project_id, task_id, task_revision,
               task_id || ':' || task_revision, 1,
-              unixepoch('now', 'subsec'), NULL, NULL
+              (julianday('now') - 2440587.5) * 86400.0, NULL, NULL
        FROM tasks WHERE status = 'waiting'""",
 
 ]
@@ -565,11 +565,18 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
             conn.execute(LIVE_BOUND_QUESTIONS)
             conn.execute("DROP TRIGGER IF EXISTS holds_end_on_supersession")
             conn.execute(HOLDS_END_ON_SUPERSESSION)
+            conn.execute("DROP TRIGGER IF EXISTS holds_end_on_cancellation")
             conn.execute(HOLDS_END_ON_CANCELLATION)
+            # Replace the original v9 triggers as well, including on existing
+            # databases created with an SQLite-specific clock expression.
+            for name, stmt in (("holds_end_on_leave_waiting", SCHEMA_V9[5]),
+                               ("holds_end_on_drop_waiting", SCHEMA_V9[6])):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                conn.execute(stmt)
             # Older zero-bound holds cannot be re-asked: questions bind
             # only the current revision. End without marking as released.
             conn.execute(
-                "UPDATE holds SET ended_at=unixepoch('now', 'subsec')"
+                "UPDATE holds SET ended_at=(julianday('now') - 2440587.5) * 86400.0"
                 " WHERE released_at IS NULL AND ended_at IS NULL"
                 " AND EXISTS (SELECT 1 FROM tasks t"
                 " WHERE t.project_id=holds.project_id"

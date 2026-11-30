@@ -768,8 +768,7 @@ def _evaluate_hold(conn, hold_id, now):
     episode ended another way carries ended_at and can never be
     released: its bound questions' answers arrive too late to arm
     anything, including a later unrelated wait of the same revision.
-    A hold that finds its revision superseded or already out of
-    'waiting' is still released: the wait episode is over either way.
+    A superseded revision's hold ends without being released.
     The bound answer only triggers the check; release authority is the
     hold row itself — historical answers to questions bound to other
     (or no) holds are never in the set."""
@@ -783,6 +782,17 @@ def _evaluate_hold(conn, hold_id, now):
         "SELECT 1 FROM live_bound_questions WHERE hold_id=?",
         (hold_id,)).fetchone()
     if not bound or pending is not None:
+        return
+    # The answer and this current-revision check share the caller's write
+    # transaction, so inserting a successor cannot race the disposition.
+    current = conn.execute(
+        "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?"
+        " AND project_id=?", (hold["task_id"], hold["project_id"])
+    ).fetchone()["r"]
+    if current != hold["task_revision"]:
+        conn.execute(
+            "UPDATE holds SET ended_at=? WHERE hold_id=?"
+            " AND released_at IS NULL AND ended_at IS NULL", (now, hold_id))
         return
     cur = conn.execute(
         "UPDATE holds SET released_at=? WHERE hold_id=?"

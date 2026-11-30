@@ -1,8 +1,9 @@
 import json
+import time
 
 import pytest
 
-from scopepilot import decisions, reports
+from scopepilot import decisions, reports, scheduler
 from scopepilot import db as dbmod
 from scopepilot.db import connect, migrate
 from scopepilot.errors import Conflict
@@ -241,7 +242,7 @@ def test_cancelled_superseded_hold_and_report_agree(db, case):
         assert reports._reask_holds(db, 'p') == {}
         decisions.answer(db, q2, text='ok', answered_by='o', now=4)
         old = _holds(db, rev=1)[0]
-        assert old['released_at'] is not None
+        assert old['ended_at'] is not None and old['released_at'] is None
         assert reports._reask_holds(db, 'p') == {}
         assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
         return
@@ -251,28 +252,73 @@ def test_cancelled_superseded_hold_and_report_agree(db, case):
     assert _rev_status(db, 't') == {1: 'waiting', 2: 'eligible'}
 
 
-def test_cancelled_superseded_v8_hold_is_ended(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_cancelled_superseded_v8_hold_is_ended(tmp_path, monkeypatch, mixed):
     conn = connect(str(tmp_path))
     monkeypatch.setattr(dbmod, 'MIGRATIONS',
                         {k: v for k, v in dbmod.MIGRATIONS.items() if k <= 8})
     migrate(conn)
     conn.execute("INSERT INTO projects (project_id,owner,goal_revision,created_at) VALUES ('p','o','1','0')")
     _task_rev(conn, 't', 1, 'waiting')
-    _insert_open_decision(conn, 'old')
-    _asked_event(conn, 'old', {'t': [1]})
+    _insert_open_decision(conn, 'cancelled')
+    _asked_event(conn, 'cancelled', {'t': [1]})
+    conn.execute("UPDATE decisions SET status='cancelled' WHERE question_id='cancelled'")
+    if mixed:
+        _insert_open_decision(conn, 'live')
+        _asked_event(conn, 'live', {'t': [1]})
+    _task_rev(conn, 't', 2, 'eligible')
     monkeypatch.undo()
     assert migrate(conn) == [9]
-    assert _hold_of(conn, 'old') == _holds(conn, rev=1)[0]['hold_id']
-    conn.execute("UPDATE decisions SET status='cancelled' WHERE question_id='old'")
-    _task_rev(conn, 't', 2, 'eligible')
+    old = _holds(conn, rev=1)[0]
+    assert _hold_of(conn, 'cancelled') is None
+    assert old['released_at'] is None
+    if mixed:
+        assert _hold_of(conn, 'live') == old['hold_id']
+        assert old['ended_at'] is None
+        decisions.answer(conn, 'live', text='ok', answered_by='o', now=4)
     old = _holds(conn, rev=1)[0]
     assert old['ended_at'] is not None and old['released_at'] is None
     assert migrate(conn) == []
-    old = _holds(conn, rev=1)[0]
-    assert old['ended_at'] is not None and old['released_at'] is None
     assert reports._reask_holds(conn, 'p') == {}
     assert _rev_status(conn, 't') == {1: 'waiting', 2: 'eligible'}
+    assert [r['task_revision'] for r in conn.execute(
+        "SELECT task_revision FROM tasks WHERE task_id='t' AND status='eligible'")] == [2]
+    conn.execute("UPDATE tasks SET account_selector='{}' WHERE task_id='t'")
+    monkeypatch.setattr(scheduler.accounts, 'select_account',
+                        lambda *args, **kwargs: ('account', None))
+    old_task = conn.execute(
+        "SELECT * FROM tasks WHERE task_id='t' AND task_revision=1").fetchone()
+    with dbmod.tx(conn), pytest.raises(Conflict, match='task-not-eligible'):
+        scheduler.reserve(conn, old_task, now=5)
+    reports.transitions(conn, project_id='p', now=5)
+    state = json.loads(conn.execute(
+        "SELECT payload FROM events WHERE kind='owner.report_state' ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()['payload'])
+    assert 't-r1' in state['state']['superseded']
+    assert not state['state'].get('held_needing_reask')
     conn.close()
+
+
+def test_mixed_answer_before_supersession_releases_current_hold(db):
+    _task_rev(db, 't', 1, 'eligible')
+    cancelled = ask(db, 'design_flaw', affected_tasks=['t'])
+    live = ask(db, 'design_flaw', affected_tasks=['t'])
+    db.execute("UPDATE decisions SET status='cancelled' WHERE question_id=?", (cancelled,))
+    decisions.answer(db, live, text='ok', answered_by='o', now=4)
+    old = _holds(db, rev=1)[0]
+    assert old['released_at'] == 4 and old['ended_at'] is None
+    _task_rev(db, 't', 2, 'eligible')
+    assert _rev_status(db, 't') == {1: 'eligible', 2: 'eligible'}
+
+
+def test_hold_trigger_timestamp_uses_epoch_seconds(db):
+    _task_rev(db, 't', 1, 'eligible')
+    ask(db, 'design_flaw', affected_tasks=['t'])
+    before = time.time()
+    db.execute("UPDATE tasks SET status='closed' WHERE task_id='t' AND task_revision=1")
+    after = time.time()
+    ended = _holds(db, rev=1)[0]['ended_at']
+    assert before - 1 <= ended <= after + 1
 
 
 def test_v9_reconciliation_repairs_cancelled_binding(db):
@@ -756,15 +802,14 @@ def test_cancel_default_closes_task_holds(db):
 
 
 def test_superseded_bound_revision_stays_parked(db):
-    """A hold bound to a superseded revision releases the hold row but
-    never the revision — dispatch has no revision filter, so reviving
-    it would create a reservable zombie (M6C-F2)."""
+    """A superseded revision's bound hold ends without release."""
     _task_rev(db, 't', 1, 'in_progress', fence=101)
     q = ask(db, 'design_flaw', affected_tasks=['t'])
     _task_rev(db, 't', 2, 'waiting', created='5')
     decisions.answer(db, q, text='x', answered_by='owner', now=6)
     assert _rev_status(db, 't') == {1: 'waiting', 2: 'waiting'}
-    assert _holds(db)[0]["released_at"] is not None
+    assert _holds(db)[0]["released_at"] is None
+    assert _holds(db)[0]["ended_at"] is not None
 
 
 def test_answered_other_task_question_leaves_hold(db):
