@@ -69,11 +69,14 @@ duplicated.
 Verified AO 0.15.6 CLI surface (binary: ~/.local/bin/ao, version 0.15.6
 commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
 
-- ``ao spawn --project <p> --kind worker --harness <h> --branch <b>
-  --base <branch> --name <n> --prompt <text> --account <id>`` — the
-  documented spawn contract is the ``ao spawn --help`` flag list:
-  ``--project`` selects the registered project, ``--kind`` the session
-  role (worker|orchestrator), ``--harness`` the agent, ``--branch``
+- ``ao spawn --project <p> --kind worker --harness <h> --model <m>
+  --branch <b> --base <branch> --name <n> --prompt <text>
+  --account <id>`` — the documented spawn contract is the
+  ``ao spawn --help`` flag list: ``--project`` selects the registered
+  project, ``--kind`` the session role (worker|orchestrator),
+  ``--harness`` the agent, ``--model`` the agent model override for
+  this session only (``--help`` 2026-11-28; AC-M1': the model the
+  spend gate authorized and reserve() pinned), ``--branch``
   must be a new branch, ``--base`` starts that branch from the named
   branch, ``--name`` is required (max 100 chars), ``--prompt`` is the
   initial prompt, ``--account`` selects a Claude Code/Codex
@@ -632,6 +635,25 @@ def _normalize_credential_ref(ref):
     return (ref or "").strip()
 
 
+def _reserved_model(conn, attempt_id):
+    """The model the spend gate authorized and reserve() pinned for
+    this attempt (AC-M1', D-43/F7): read from the durable
+    ``attempt.reserved`` record reserve() wrote inside the reservation
+    transaction — the same value the packet digest bound. It is NEVER
+    re-read from ``tasks.account_selector`` at launch, so a post-reserve
+    selector edit cannot substitute a different model."""
+    row = conn.execute(
+        "SELECT payload FROM events WHERE kind='attempt.reserved'"
+        " AND attempt_id=? ORDER BY event_id DESC LIMIT 1",
+        (attempt_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["payload"]).get("model")
+    except ValueError:
+        return None
+
+
 def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                  account_id=None, ao_account=None, now=None):
     """Launch `ao spawn` for a RESERVED ScopePilot attempt whose fence is
@@ -665,15 +687,24 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
        eligibility + fence recheck runs in its own transaction — an
        account disabled or a fence bumped before or during the claim
        rolls the claim back instead of launching (F10).
-    5. Immediately before `ao spawn` runs, the live session ids are
+    5. Immediately before `ao spawn` runs, the reserve-pinned model is
+       validated: packet["model"] comes from the durable
+       ``attempt.reserved`` record (the value the spend gate
+       authorized and the packet digest bound, D-43/F7) — NEVER
+       re-read from the task's account_selector at launch (AC-M1'). A
+       missing/blank pin fails closed through _undo_claim BEFORE the
+       session snapshot: no model-less spawn and no silent fallback to
+       AO's default (AC-M2'). The live session ids are then
        snapshotted with the documented read-only ``ao session ls``
        (D-44). A snapshot failure launches nothing — the claim is
-       undone like a pre-exec failure. `ao spawn` then runs: a
+       undone like a pre-exec failure. `ao spawn` then runs with the
+       pinned model as ``--model``: a
        pre-exec failure provably launched nothing → the claim is
        undone and the reservation restored. Every post-exec failure
        (non-zero exit, timeout) is AMBIGUOUS — a session may exist —
        so the attempt is quarantined, keeping its slots until
-       evidence resolves it (AC-2).
+       evidence resolves it (AC-2, AC-M2'); it is never undone
+       because a listing happens to be empty.
     6. AO 0.15.6 documents NO spawn stdout schema — stdout is never
        parsed. The session id is bound only from the documented
        ``ao session ls`` row on this attempt's dedicated --branch
@@ -766,6 +797,11 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     branch = _worker_branch(target_id, starting_sha)
     name = f"scopepilot-{att['task_id']}-{target_id}"[:100]
 
+    # AC-M1' (D-43/F7): the launched model is the value the spend gate
+    # authorized and reserve() pinned — read from the durable
+    # attempt.reserved record, never re-read from task.account_selector.
+    model = _reserved_model(conn, target_id)
+
     packet = {
         "attempt_id": target_id,
         "project_id": att["project_id"],
@@ -775,6 +811,7 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         "fence": att["fence"],
         "account_id": acct,
         "harness": chosen_harness,
+        "model": model,
         "ao_account": ao_acct,
         "credential_binding": ao_acct,
         "allowed_paths": json.loads(task["allowed_paths"]),
@@ -866,8 +903,26 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                         "post-claim eligibility failed", now)
             raise
 
+        # AC-M1'/M2' (D-43/F7): packet["model"] must be present — the
+        # model the spend gate authorized and reserve() pinned (read
+        # from the durable attempt.reserved record, never re-read from
+        # task.account_selector). A missing/blank pin fails closed
+        # through _undo_claim BEFORE the session snapshot and before
+        # `ao spawn` ever runs: no model-less spawn and no silent
+        # fallback to AO's default. Post-exec failures stay on the
+        # D-44 ambiguous→quarantine path.
+        if (not isinstance(packet["model"], str)
+                or not packet["model"].strip()):
+            _undo_claim(conn, att, target_id,
+                        "attempt pins no model at reserve time "
+                        "(D-43/F7); refusing a model-less spawn", now)
+            raise Conflict(
+                f"attempt {target_id} has no reserve-pinned model; "
+                "refusing to spawn without --model")
+
         spawn_argv = ["spawn", "--project", ao_project, "--kind", "worker",
-                      "--harness", chosen_harness, "--branch", branch,
+                      "--harness", chosen_harness, "--model",
+                      packet["model"], "--branch", branch,
                       "--name", name, "--prompt", prompt,
                       "--base", base_branch,
                       "--account", ao_acct]

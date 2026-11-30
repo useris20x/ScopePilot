@@ -192,6 +192,12 @@ if args[0] == "spawn":
         st.setdefault("live_sessions", []).append(spawned_session())
         save()
         fail("spawn rejected: no capacity", 7)
+    if mode == "fail_clean":
+        # post-exec non-zero exit with NO session ever registered — the
+        # listing afterwards is provably empty, yet the outcome is
+        # still ambiguous for the launcher (AC-M2': never undone on an
+        # empty listing)
+        fail("spawn rejected: model unavailable", 7)
     if mode == "sleep":
         time.sleep(float(st.get("sleep_seconds", 5)))
     if mode == "silent":
@@ -238,6 +244,14 @@ FAKE_ACCOUNTS = [
 # map to.
 _SPAWNABLE_HARNESS_ACCOUNTS = {"claude-code": "device-claude",
                                "codex": "device-codex"}
+
+# The model make_ao_task's selector carries by default: reserve() pins
+# it into the durable attempt.reserved record (D-43/F7) and spawn_worker
+# passes it as `ao spawn --model` (AC-M1'). It is a model DECLARED free
+# in the packaged default policy.toml — sibling suites dispatching
+# through dispatch_pass must clear the spend gate's fail-closed
+# [models] check.
+_TEST_MODEL = "swe-2-high"
 
 # fake-daemon AO project id -> repository path, mirrored into
 # projects.policy['ao_repo_path'] by _sync_ao_repos (fixture glue: a
@@ -406,9 +420,16 @@ def make_account(env, account_id, *, harness="claude-code",
 
 
 def make_ao_task(env, task_id="t1", account="a1", *, backend="ao",
-                 base_sha=None):
-    helpers.make_task(env, task_id, selector=helpers.exact(account),
-                      backend=backend, base_sha=base_sha)
+                 base_sha=None, model=_TEST_MODEL, project_id="p1"):
+    """AO-bound task whose selector carries a model — the value
+    reserve() pins into the durable attempt.reserved record
+    (AC-M1'). model=None leaves the selector model-less, the
+    missing-pin refusal shape AC-M2' exercises."""
+    selector = helpers.exact(account)
+    if model is not None:
+        selector = {**selector, "model": model}
+    helpers.make_task(env, task_id, selector=selector, backend=backend,
+                      base_sha=base_sha, project_id=project_id)
 
 
 def insert_ao_attempt(env, attempt_id, *, task_id="t1", state="reserved",
@@ -449,6 +470,20 @@ def insert_ao_attempt(env, attempt_id, *, task_id="t1", state="reserved",
         env.conn.execute(
             "UPDATE tasks SET status='reserved' WHERE task_id=?"
             " AND task_revision=1", (task_id,))
+    # Every attempt went through reserve() conceptually — record the
+    # same attempt.reserved pin (AC-M1': spawn_worker reads the bound
+    # model from this durable record, never the selector at launch).
+    sel = env.conn.execute(
+        "SELECT account_selector FROM tasks WHERE task_id=?"
+        " AND task_revision=1", (task_id,)).fetchone()
+    record_event(
+        env.conn, "attempt.reserved", "coordinator",
+        project_id="p1", attempt_id=attempt_id,
+        payload=json.dumps(
+            {"account_id": account_id, "fence": fence,
+             "model": (json.loads(sel["account_selector"]).get("model")
+                       if sel is not None else None)}),
+        now=env.clock.now())
 
 
 def reserve_attempt(env, task_id="t1"):
@@ -1282,6 +1317,141 @@ def test_ac1_eligibility_blocks_drained_account(env, fake_ao, tmp_path):
     with pytest.raises(Conflict):
         ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
     assert not fake_ao.spawn_calls()
+
+
+# ------------------------- AC-M1'/M2'/M3': bound --model (D-43/F7)
+
+
+def test_acm1_spawn_argv_carries_bound_model(env, fake_ao, tmp_path):
+    """AC-M1': `ao spawn` argv carries ``--model`` with the exact model
+    reserve() pinned — passed verbatim, exactly once."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head, model="gpt-6.1-terra")
+    att_id = reserve_attempt(env)
+    out = ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert out["state"] == "running"
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn.count("--model") == 1
+    assert spawn[spawn.index("--model") + 1] == "gpt-6.1-terra"
+
+
+def test_acm1_selector_changed_after_reserve_keeps_bound_model(
+        env, fake_ao, tmp_path):
+    """AC-M1'/AC-M3': the launched model is bound at reserve() — a
+    post-reserve edit of the task's account_selector (a different
+    model, even a different account) cannot substitute it: argv still
+    carries the pinned value, proving the selector is never re-read
+    at launch."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head, model="bound-model-7")
+    att_id = reserve_attempt(env)
+    env.conn.execute(
+        "UPDATE tasks SET account_selector=? WHERE task_id='t1'"
+        " AND task_revision=1",
+        (json.dumps({"mode": "exact", "id": "a2",
+                     "model": "different-model"}),))
+    ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn[spawn.index("--model") + 1] == "bound-model-7"
+    pkt = json.loads(
+        spawn[spawn.index("--prompt") + 1].rsplit("\n", 1)[-1])
+    assert pkt["model"] == "bound-model-7"
+
+
+def test_acm2_missing_packet_model_refused_pre_exec(
+        env, fake_ao, tmp_path):
+    """AC-M2': reserve() pinned no model (the selector named none) —
+    the spawn is refused through _undo_claim BEFORE the session
+    snapshot and before `ao spawn` ever runs: the attempt returns to
+    'reserved' holding its slots, the intent is abandoned, the spawn
+    lock frees, and no model-less spawn or AO-default fallback
+    happens."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head, model=None)
+    att_id = reserve_attempt(env)
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert "model" in str(ei.value)
+    att = attempt(env, att_id)
+    assert att["state"] == "reserved"
+    assert att["runner"] is None        # CAS marker restored for retry
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0   # slots still held
+    assert not fake_ao.spawn_calls()
+    assert not fake_ao.calls()          # refused before ANY ao call
+    intent = env.conn.execute(
+        "SELECT status FROM dispatch_intents WHERE attempt_id=?",
+        (att_id,)).fetchone()
+    assert intent["status"] == "abandoned"
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+    assert env.conn.execute(
+        "SELECT payload FROM events WHERE kind='attempt.launch_failed'"
+        " AND attempt_id=?", (att_id,)).fetchone() is not None
+    # the pin is durable — a retry fails the same way (the fix is a
+    # new reservation, not a selector edit or a spawn retry)
+    with pytest.raises(Conflict):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert attempt(env, att_id)["state"] == "reserved"
+    assert not fake_ao.calls()
+
+
+def test_acm2_postexec_failure_quarantines(env, fake_ao, tmp_path):
+    """AC-M2'/D-44: `ao spawn` ran (argv carried the bound --model) and
+    exited non-zero after the daemon registered a session — the
+    outcome is ambiguous: the attempt quarantines HOLDING its slots;
+    never undone."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    set_spawn_mode(fake_ao, "fail")
+    with pytest.raises(ScopePilotError):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert free_slots(env, "a1") == 0
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn[spawn.index("--model") + 1] == _TEST_MODEL
+
+
+def test_acm2_postexec_empty_listing_never_undone(
+        env, fake_ao, tmp_path):
+    """AC-M2': a post-exec failure is NEVER undone because the listing
+    is empty — the daemon provably registered no session, yet the
+    non-zero exit is ambiguous (the session may exist and simply not
+    list): the attempt quarantines holding its slots rather than
+    returning to 'reserved'."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    set_spawn_mode(fake_ao, "fail_clean")
+    with pytest.raises(ScopePilotError):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert free_slots(env, "a1") == 0
+    assert not fake_ao.state().get("live_sessions")
+
+
+def test_acm3_spawn_worker_cli_records_bound_model_argv(
+        env, fake_ao, tmp_path):
+    """AC-M3': end to end through the real CLI — `scopepilot ao
+    spawn-worker` on a reserve()d attempt records `ao spawn` argv at
+    the fake daemon whose --model is the pinned value, and the packet
+    embedded in --prompt carries packet["model"]."""
+    from scopepilot import cli
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head, model="e2e-model-3")
+    att_id = reserve_attempt(env)
+    assert cli.main(["--data-dir", env.data_dir,
+                     "ao", "spawn-worker", att_id]) == 0
+    spawn = fake_ao.spawn_calls()[0]
+    assert spawn[spawn.index("--model") + 1] == "e2e-model-3"
+    pkt = json.loads(
+        spawn[spawn.index("--prompt") + 1].rsplit("\n", 1)[-1])
+    assert pkt["model"] == "e2e-model-3"
+    assert attempt(env, att_id)["state"] == "running"
 
 
 # -------------------------------------- AC-1: credential binding (F1)

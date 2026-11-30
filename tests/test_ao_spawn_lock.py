@@ -611,9 +611,7 @@ def test_lock_keys_on_ao_project_not_sp_project(
     tao.make_account(env, "a2", credential_ref="device-claude-2",
                      grants=[("p2", "worker", "ao")])
     tao.add_ao_project(fake_ao, "p2", repo_path)
-    tao.helpers.make_task(
-        env, "t2", selector=tao.helpers.exact("a2"), project_id="p2",
-        backend="ao", base_sha=head)
+    tao.make_ao_task(env, "t2", "a2", project_id="p2", base_sha=head)
     att1 = tao.reserve_attempt(env, "t1")
     att2 = tao.reserve_attempt(env, "t2")
     _lock_held_attempt(env, att1)   # holds AO project p1's spawn lock
