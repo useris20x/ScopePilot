@@ -143,8 +143,7 @@ def _reask_holds(conn, project_id):
             " WHERE h.project_id=? AND t.task_revision=(SELECT MAX(t2.task_revision)"
             " FROM tasks t2 WHERE t2.project_id=t.project_id AND t2.task_id=t.task_id)"
             " AND h.released_at IS NULL AND h.ended_at IS NULL"
-            " AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.hold_id=h.hold_id"
-            " AND d.status != 'cancelled')", (project_id,)):
+            " AND NOT EXISTS (SELECT 1 FROM live_bound_questions d WHERE d.hold_id=h.hold_id)", (project_id,)):
         result.setdefault(row['milestone_revision'], []).append(
             f'{row["task_id"]}-r{row["task_revision"]}')
     return result

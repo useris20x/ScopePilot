@@ -780,8 +780,7 @@ def _evaluate_hold(conn, hold_id, now):
         return
     bound = _bound_question_ids(conn, hold_id)
     pending = conn.execute(
-        "SELECT 1 FROM decisions WHERE hold_id=?"
-        " AND status != 'cancelled' AND answered_at IS NULL",
+        "SELECT 1 FROM live_bound_questions WHERE hold_id=?",
         (hold_id,)).fetchone()
     if not bound or pending is not None:
         return
