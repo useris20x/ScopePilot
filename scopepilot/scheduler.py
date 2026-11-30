@@ -1,8 +1,10 @@
+import contextlib
 import hashlib
 import json
 import os
 import stat
 import subprocess
+import threading
 import uuid
 
 from . import accounts, gitops, notify
@@ -237,6 +239,151 @@ def _fence_current(conn, att):
     return row is not None and row["active_fence"] == att["fence"]
 
 
+# D-139 (AC-S1/AC-S2): the planner's architect/critic rounds run on the
+# same bounded provider capacity as implementation work, so a planning
+# reservation must hold a global worker slot as well as its account
+# slot — claimed atomically in reserve() and kept or re-bound by every
+# quarantine/restore path exactly like a worker's holds. A task is a
+# planning task when its id carries the planner's reserved 'plan-'
+# prefix OR the planner's sentinel milestone/outcome pair ('plan'/
+# 'plan'): both markers live on the durable task row, so reserve,
+# launch's slot check and the reconcile/restore paths all re-derive the
+# requirement from the same source — there is no planner-local slot
+# bookkeeping, and the project-namespaced plan ids of AC-P1 keep
+# working as long as either marker survives the rename. Ordinary
+# architect/critic contracts (autopilot 'critic-<task>-r<rev>-<att>'
+# reviewers, leads) match neither marker and keep their
+# account-slot-only semantics.
+_PLAN_TASK_ID_PREFIX = "plan-"
+_PLAN_TASK_SENTINEL = "plan"
+
+# AC-S3/F2: in-process registry of attempts whose runner.start spawn
+# call has not yet finished. A 'never' probe is launch evidence ONLY
+# when no in-process start is still in flight — a start running in an
+# abandoned bounded thread (the planner's _PlanRunner, or launch()
+# itself raced by a concurrent reconcile) can still complete the spawn
+# after the probe was sampled, so trusting 'never' would release slots
+# under a child that exists a moment later. Process-local BY DESIGN: a
+# coordinator restart kills every in-process start thread, so an empty
+# registry is the correct post-restart state — evidence then comes
+# from the runner alone.
+_start_lock = threading.Lock()
+_starts_in_flight = {}          # attempt_id -> live start-call count
+_starts_completed = {}          # attempt_id -> finished start-call count
+
+
+@contextlib.contextmanager
+def track_start(attempt_id):
+    """Register an in-process runner.start call for `attempt_id` until
+    the spawn call returns or raises (D-139 AC-S3/F2). launch() wraps
+    its own runner.start; a caller that runs a start in a detached
+    thread — the planner's bounded _PlanRunner.start — wraps the inner
+    call the same way, so reconcile()/_resolve_start_error refuse to
+    trust 'never' while the spawn may still land. Counted, so nested
+    wraps of the same attempt cannot clear each other. Completion is
+    also counted durably: a start that begins AND ends inside another
+    thread's probe window still makes that window's 'never' stale."""
+    with _start_lock:
+        _starts_in_flight[attempt_id] = \
+            _starts_in_flight.get(attempt_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _start_lock:
+            left = _starts_in_flight.get(attempt_id, 0) - 1
+            if left > 0:
+                _starts_in_flight[attempt_id] = left
+            else:
+                _starts_in_flight.pop(attempt_id, None)
+            _starts_completed[attempt_id] = \
+                _starts_completed.get(attempt_id, 0) + 1
+
+
+def start_in_flight(attempt_id) -> bool:
+    """Whether a runner.start for `attempt_id` is still executing in
+    this process — a 'never' probe must not be trusted while True."""
+    with _start_lock:
+        return _starts_in_flight.get(attempt_id, 0) > 0
+
+
+def _start_activity(attempt_id):
+    """(live start-call count, finished start-call count) for
+    `attempt_id`. The probe-staleness signal (AC-S3/F2): a 'never'
+    sampled while a start was live, or while either count changed
+    across the sample/decision window, is untrusted evidence — a spawn
+    may have landed inside the window even when no marker survives."""
+    with _start_lock:
+        return (_starts_in_flight.get(attempt_id, 0),
+                _starts_completed.get(attempt_id, 0))
+
+
+# inspect() statuses that prove the child is dead (AC-S3/F11):
+# 'cancelled' — the runner's own verified kill; 'exited'/'finished' —
+# the process ended. 'gone' is deliberately NOT proof: it means the
+# runner holds no record of the handle, which is ambiguous evidence
+# (a lost record, not a dead child) — release needs a positive
+# terminal report. 'running', 'unknown', a missing handle or an
+# inspect that raises all keep the holds.
+_TERMINAL_STATUSES = {"exited", "cancelled", "finished"}
+
+
+def _termination_verified(runner, handle) -> bool:
+    """Post-cancel proof of death (AC-S3/F2/F11): runner.cancel()
+    returning only means the request was sent — LocalRunner.cancel()
+    sends SIGTERM and returns without waiting, so the child may still
+    be alive. Releasing the reservation therefore requires the
+    runner's own inspect() to report a terminal status."""
+    if not handle:
+        return False
+    inspect = getattr(runner, "inspect", None)
+    if inspect is None:
+        return False
+    try:
+        status = (inspect(handle) or {}).get("status")
+    except Exception:
+        return False
+    return status in _TERMINAL_STATUSES
+
+
+def _task_field(task, key):
+    """task[key] tolerant of both sqlite3.Row (IndexError) and partial
+    dicts (KeyError) — missing markers simply don't match."""
+    try:
+        return task[key]
+    except (KeyError, IndexError):
+        return None
+
+
+def _is_plan_task(task):
+    """Durable planner-internal marker (D-139/F3)."""
+    task_id = _task_field(task, "task_id") or ""
+    return (task_id.startswith(_PLAN_TASK_ID_PREFIX)
+            or (_task_field(task, "milestone_revision")
+                == _PLAN_TASK_SENTINEL
+                and _task_field(task, "outcome_id")
+                == _PLAN_TASK_SENTINEL))
+
+
+def _needs_worker_slot(task):
+    """Whether the task's reservation must hold a global worker slot:
+    implementation workers always; planning role rounds too (D-139 —
+    their provider children occupy the same bounded capacity)."""
+    return task["role"] == "worker" or _is_plan_task(task)
+
+
+def _attempt_needs_worker_slot(conn, att):
+    """The attempt-level view of _needs_worker_slot, re-derived from the
+    durable task contract so the quarantine/restore paths need no
+    planner state."""
+    if att["role"] == "worker":
+        return True
+    task = conn.execute(
+        "SELECT task_id, milestone_revision, outcome_id, role FROM tasks"
+        " WHERE task_id=? AND task_revision=?",
+        (att["task_id"], att["task_revision"])).fetchone()
+    return task is not None and _needs_worker_slot(task)
+
+
 def reserve(conn, task, *, min_assurance="none", now=None,
             runner_name=None, policy=None):
     """Atomically: select account, claim account + worker slots, allocate
@@ -311,7 +458,10 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     )
     if slot.rowcount == 0:
         raise Conflict("capacity-full")
-    if task["role"] == "worker":
+    # workers AND planning role rounds (D-139/F3) claim a global worker
+    # slot here — inside the same transaction, so a full pool aborts
+    # the whole reservation including the account hold
+    if _needs_worker_slot(task):
         row = conn.execute(
             "SELECT min(ordinal) AS o FROM worker_slots"
             " WHERE attempt_id IS NULL").fetchone()
@@ -368,28 +518,40 @@ def launch(conn, runner, attempt, *, now=None):
     except Exception as e:
         _fail_launch(conn, attempt, str(e), now)
         return None
-    with tx(conn):
-        att = _attempt(conn, attempt_id)
-        authorized = (att["state"] == "reserved"
-                      and _fence_current(conn, att)
-                      and _slots_intact(conn, att)
-                      and _account_active(conn, att))
-        if not authorized and att["state"] == "stopped":
-            # handoff/revoke raced between reserve and spawn: no child
-            # exists yet, so the pending intent is abandoned outright —
-            # otherwise reconcile would hold the slot under ambiguity
-            conn.execute(
-                "UPDATE dispatch_intents SET status='abandoned'"
-                " WHERE attempt_id=? AND status='pending'", (attempt_id,))
-    if not authorized:
-        # fenced, quarantined, slot-stripped or account-revoked before
-        # the spawn — the stop path or a later reconcile resolves it;
-        # no child exists to clean up
-        return None
-    try:
-        handle = runner.start(packet)
-    except Exception as e:
-        _resolve_start_error(conn, runner, attempt, e, now)
+    # AC-S3/F2: from the pre-spawn authorization through the end of the
+    # spawn call this attempt's start is in flight — a concurrent
+    # reconcile must not trust a 'never' probe (the spawn may still
+    # land). The flag ends the moment runner.start returns or raises:
+    # post-spawn resolution relies on real probe evidence again.
+    with track_start(attempt_id):
+        with tx(conn):
+            att = _attempt(conn, attempt_id)
+            authorized = (att["state"] == "reserved"
+                          and _fence_current(conn, att)
+                          and _slots_intact(conn, att)
+                          and _account_active(conn, att))
+            if not authorized and att["state"] == "stopped":
+                # handoff/revoke raced between reserve and spawn: no
+                # child exists yet, so the pending intent is abandoned
+                # outright — otherwise reconcile would hold the slot
+                # under ambiguity
+                conn.execute(
+                    "UPDATE dispatch_intents SET status='abandoned'"
+                    " WHERE attempt_id=? AND status='pending'",
+                    (attempt_id,))
+        if not authorized:
+            # fenced, quarantined, slot-stripped or account-revoked
+            # before the spawn — the stop path or a later reconcile
+            # resolves it; no child exists to clean up
+            return None
+        try:
+            handle = runner.start(packet)
+        except Exception as e:
+            start_error = e
+        else:
+            start_error = None
+    if start_error is not None:
+        _resolve_start_error(conn, runner, attempt, start_error, now)
         return None
     with tx(conn):
         att = _attempt(conn, attempt_id)
@@ -451,37 +613,77 @@ def _fail_launch(conn, attempt, error, now):
 def _resolve_start_error(conn, runner, attempt, err, now):
     """runner.start raised: launch acknowledgment is ambiguous (§7.1).
     If the runner can prove a child exists, verify its termination
-    before releasing the reservation; fail closed only on 'never'
-    evidence and quarantine anything else — the slots stay held until
-    the child's fate is known."""
+    before releasing the reservation — cancel() returning is only a
+    request (AC-S3/F11); fail closed only on 'never' evidence sampled
+    while no in-process start is still in flight (AC-S3/F2), and
+    quarantine anything else — the slots stay held until the child's
+    fate is known."""
     attempt_id = attempt["attempt_id"]
+    # AC-S3/F2: bind the start-activity marker to the probe SAMPLE —
+    # any start live at either edge of the call, or any start that
+    # began and finished inside the window (the completed count moved),
+    # makes 'never' untrusted: the spawn may have landed between sample
+    # and consumption.
+    before = _start_activity(attempt_id)
     probe = "unknown"
     if hasattr(runner, "probe"):
         try:
             probe = runner.probe(attempt_id)
         except Exception:
             probe = "unknown"
-    if probe == "launched":
-        try:
-            runner.cancel(runner.handle_for(attempt_id))
-        except Exception:
-            probe = "unknown"          # could not prove the child dead
-        else:
-            _fail_launch(conn, attempt, str(err), now)
-            return
+    after = _start_activity(attempt_id)
     if probe == "never":
+        # corroborate 'never' at decision time: a spawn that landed
+        # leaves a live handle — evidence conflict, treat as launched
+        handle_for = getattr(runner, "handle_for", None)
+        stale = None
+        if handle_for is not None:
+            try:
+                stale = handle_for(attempt_id)
+            except Exception:
+                stale = None
+        if stale is not None:
+            probe = "launched"
+        elif before[0] or after != before:
+            probe = "unknown"
+    if probe == "launched":
+        handle_for = getattr(runner, "handle_for", None)
+        handle = None
+        if handle_for is not None:
+            try:
+                handle = handle_for(attempt_id)
+            except Exception:
+                handle = None
+        if handle is not None:
+            try:
+                runner.cancel(handle)
+            except Exception:
+                pass              # cancel returning is not proof (F11)
+            if _termination_verified(runner, handle):
+                _fail_launch(conn, attempt, str(err), now)
+                return
+        # could not prove the child dead — quarantine below
+    elif probe == "never":
         _fail_launch(conn, attempt, str(err), now)
         return
+    # 'unknown', 'never' while a start was in flight at probe time
+    # (the spawn may still land), or a launched child whose death is
+    # unverified — hold the reservation under ambiguity
     with tx(conn):
         cur = conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=?"
             " WHERE attempt_id=? AND state='reserved'",
             (str(now), attempt_id))
         if cur.rowcount:
+            # re-bind any slot a concurrent handoff/revoke stripped
+            # while the launch fate was ambiguous (§7.1)
+            _ensure_quarantined_slots(conn, _attempt(conn, attempt_id))
             record_event(
                 conn, "attempt.launch_quarantined", "coordinator",
                 project_id=attempt["project_id"], attempt_id=attempt_id,
-                payload=json.dumps({"error": str(err), "probe": probe}),
+                payload=json.dumps(
+                    {"error": str(err), "probe": probe,
+                     "start_in_flight": bool(before[0])}),
                 now=now)
 
 
@@ -489,14 +691,16 @@ def _resolve_orphan(conn, runner, attempt, handle, now):
     """runner.start returned a handle but the attempt lost its fence or
     state while the child spawned (stop/handoff raced the launch): never
     mark it running. Verify child termination before the reservation is
-    reusable; when termination cannot be proven the attempt is
-    quarantined and keeps its slots (§7.1)."""
+    reusable — cancel() returning only sent the request (AC-S3/F11:
+    LocalRunner.cancel is a bare SIGTERM), so the release requires
+    inspect() to report a terminal status; when termination cannot be
+    proven the attempt is quarantined and keeps its slots (§7.1)."""
     attempt_id = attempt["attempt_id"]
     try:
         runner.cancel(handle)
-        dead = True
     except Exception:
-        dead = False
+        pass                          # cancel returning is not proof
+    dead = _termination_verified(runner, handle)
     with tx(conn):
         conn.execute(
             "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?"
@@ -759,14 +963,15 @@ def _ensure_fair_table(conn):
 
 def _task_pools(conn, task):
     """The shared resource pools a task's reservation draws from: the
-    global worker-slot pool for worker roles and the ACCOUNT-keyed
-    pools its selector binds to (M5M/F3) — an exact selector contends
-    for that account's slots; a named-pool selector contends for EVERY
-    member account of the pool, so an exact selector on account A and
-    a named pool containing A share the same acct:A fairness key and
-    can never starve each other on separate keys."""
+    global worker-slot pool for worker roles (and planning role rounds,
+    D-139) and the ACCOUNT-keyed pools its selector binds to (M5M/F3) —
+    an exact selector contends for that account's slots; a named-pool
+    selector contends for EVERY member account of the pool, so an exact
+    selector on account A and a named pool containing A share the same
+    acct:A fairness key and can never starve each other on separate
+    keys."""
     pools = set()
-    if task["role"] == "worker":
+    if _needs_worker_slot(task):
         pools.add("worker")
     selector = json.loads(task["account_selector"])
     if selector.get("mode") == "pool":
@@ -800,7 +1005,7 @@ def _drawn_pools(task, attempt):
     charged only on these, intersected with the contended set."""
     drawn = ({f"acct:{attempt['account_id']}"}
              if attempt["account_id"] else set())
-    if task["role"] == "worker":
+    if _needs_worker_slot(task):
         drawn.add("worker")
     return drawn
 
@@ -1414,12 +1619,19 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     rows = conn.execute(q, args).fetchall()
     for row in rows:
         runner = runners.get(row["runner"] or "fake")
+        # AC-S3/F2: bind start-activity to the probe SAMPLE — a start
+        # live at either edge of probe(), or one that begins and ends
+        # inside the window (the completed count moved), makes 'never'
+        # untrusted: the spawn may have landed between the sample and
+        # the decision transaction.
+        before = _start_activity(row["attempt_id"])
         probe = "unknown"
         if runner is not None:
             try:
                 probe = runner.probe(row["attempt_id"])
             except Exception:
                 probe = "unknown"
+        after = _start_activity(row["attempt_id"])
         handle_for = getattr(runner, "handle_for", None)
         with tx(conn):
             att = _attempt(conn, row["attempt_id"])
@@ -1442,6 +1654,25 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             if not resolvable:
                 continue  # already resolved concurrently
             if probe == "never":
+                # AC-S3/F2: corroborate 'never' at decision time — a
+                # spawn that landed leaves a live handle even though
+                # the sample said 'never': evidence conflict →
+                # 'launched'. Any start activity inside the sample/
+                # decision window (a live start at the sample, or the
+                # activity counts moving) makes 'never' untrusted.
+                stale_handle = None
+                if handle_for is not None:
+                    try:
+                        stale_handle = handle_for(att["attempt_id"])
+                    except Exception:
+                        stale_handle = None
+                now_activity = _start_activity(att["attempt_id"])
+                if stale_handle is not None:
+                    probe = "launched"
+                elif (before[0] or after != before
+                        or now_activity != after):
+                    probe = "unknown"
+            if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
                     "UPDATE dispatch_intents SET status='abandoned'"
@@ -1458,21 +1689,18 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             elif probe == "launched" and stale:
                 # fenced/stopped while ambiguous (handoff/revoke raced
                 # the launch): never reattach — verify the child dead
-                # before the reservation is reusable
+                # before the reservation is reusable. cancel()
+                # returning only sent the request (AC-S3/F11: a bare
+                # SIGTERM proves nothing), so release requires
+                # inspect() to report a terminal status.
                 handle = handle_for(att["attempt_id"]) if handle_for else None
-                try:
-                    if handle is None:
-                        raise RuntimeError("no handle for attempt")
-                    runner.cancel(handle)
-                except Exception:
-                    conn.execute(
-                        "UPDATE attempts SET state='quarantined',"
-                        " updated_at=? WHERE attempt_id=?",
-                        (str(now), att["attempt_id"]))
-                    _ensure_quarantined_slots(conn, att)
-                    if att["attempt_id"] not in report["quarantined"]:
-                        report["quarantined"].append(att["attempt_id"])
-                else:
+                if handle is not None:
+                    try:
+                        runner.cancel(handle)
+                    except Exception:
+                        pass          # cancel returning is not proof
+                if handle is not None and _termination_verified(
+                        runner, handle):
                     conn.execute(
                         "UPDATE dispatch_intents SET status='abandoned'"
                         " WHERE attempt_id=? AND status='pending'",
@@ -1483,6 +1711,15 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         conn, att["task_id"], att["task_revision"],
                         att["attempt_id"])
                     report["released"].append(att["attempt_id"])
+                else:
+                    conn.execute(
+                        "UPDATE attempts SET state='quarantined',"
+                        " updated_at=? WHERE attempt_id=?",
+                        (str(now), att["attempt_id"]))
+                    _ensure_quarantined_slots(
+                        conn, _attempt(conn, att["attempt_id"]))
+                    if att["attempt_id"] not in report["quarantined"]:
+                        report["quarantined"].append(att["attempt_id"])
             elif probe == "launched":
                 handle = handle_for(att["attempt_id"]) if handle_for else None
                 # Reattach is the coordinator's launch acknowledgment.
@@ -1504,6 +1741,11 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     "UPDATE tasks SET status='in_progress' WHERE task_id=?"
                     " AND task_revision=? AND active_fence=?",
                     (att["task_id"], att["task_revision"], att["fence"]))
+                # D-139/F8: a launched planning attempt re-binds the
+                # worker hold (and any account hold) that was stripped
+                # while its fate was ambiguous — best effort, only
+                # free rows are claimed
+                _ensure_quarantined_slots(conn, att)
                 report["reattached"].append(att["attempt_id"])
             else:
                 # probe "unknown": fate ambiguous — hold the reservation
@@ -1605,7 +1847,7 @@ def _slots_intact(conn, att):
             (att["attempt_id"],)).fetchone()
         if row is None:
             return False
-    if att["role"] == "worker":
+    if _attempt_needs_worker_slot(conn, att):
         row = conn.execute(
             "SELECT 1 FROM worker_slots WHERE attempt_id=?",
             (att["attempt_id"],)).fetchone()
@@ -1643,7 +1885,7 @@ def _ensure_quarantined_slots(conn, att):
                 "   SELECT min(ordinal) FROM account_slots"
                 "   WHERE account_id=? AND attempt_id IS NULL)",
                 (att["attempt_id"], att["account_id"], att["account_id"]))
-    if att["role"] == "worker":
+    if _attempt_needs_worker_slot(conn, att):
         claimed = conn.execute(
             "SELECT 1 FROM worker_slots WHERE attempt_id=?",
             (att["attempt_id"],)).fetchone()
@@ -1655,24 +1897,51 @@ def _ensure_quarantined_slots(conn, att):
                 (att["attempt_id"],))
 
 
+def _required_slot_missing(conn, att):
+    """Whether any slot row the attempt is required to hold (§7.1) is
+    currently unbound: its account slot always, and a global worker
+    slot when its task draws from that pool — workers and planning
+    role rounds (D-139)."""
+    if att["account_id"] and conn.execute(
+            "SELECT 1 FROM account_slots WHERE attempt_id=?",
+            (att["attempt_id"],)).fetchone() is None:
+        return True
+    return (_attempt_needs_worker_slot(conn, att)
+            and conn.execute(
+                "SELECT 1 FROM worker_slots WHERE attempt_id=?",
+                (att["attempt_id"],)).fetchone() is None)
+
+
 def _restore_pending_quarantines(conn):
     """INTEG-F3: re-hold reservations whose slots were stripped while
     their launch fate was still ambiguous. If handoff/revoke cleared
     the slot rows of a 'stopped'/'quarantined' attempt whose dispatch
-    intent is still pending, the next reserve() restores the hold
-    before selecting any account — the child may exist, so the slots
-    stay held until reconcile proves otherwise."""
+    intent is still pending — or of a 'quarantined' attempt whose
+    intent already launched, where the unresolved child keeps its
+    holds (D-139/F8) — the next reserve() restores the hold before
+    selecting any account: the child may exist, so the slots stay
+    held until reconcile proves otherwise. A 'stopped' attempt with a
+    launched intent stays excluded — its release was already
+    evidence-verified. D-139: a planning role attempt re-binds BOTH
+    its account and its worker hold."""
     rows = conn.execute(
         "SELECT a.* FROM attempts a JOIN dispatch_intents d"
         " ON d.attempt_id=a.attempt_id"
-        " WHERE d.status='pending'"
-        " AND a.state IN ('quarantined','stopped')"
+        " WHERE ("
+        "   (d.status='pending' AND a.state IN ('quarantined','stopped'))"
+        "   OR (d.status='launched' AND a.state='quarantined')"
+        " )"
         " AND ((a.account_id IS NOT NULL AND NOT EXISTS"
         "      (SELECT 1 FROM account_slots s WHERE s.attempt_id=a.attempt_id))"
-        "  OR (a.role='worker' AND NOT EXISTS"
-        "      (SELECT 1 FROM worker_slots w WHERE w.attempt_id=a.attempt_id)))"
+        "  OR NOT EXISTS"
+        "      (SELECT 1 FROM worker_slots w WHERE w.attempt_id=a.attempt_id))"
     ).fetchall()
     for att in rows:
+        # the widened scan also surfaces attempts missing only a
+        # worker slot they never needed — the required-slot check keeps
+        # the restore set exact
+        if not _required_slot_missing(conn, att):
+            continue
         conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=updated_at"
             " WHERE attempt_id=? AND state IN ('quarantined','stopped')",
