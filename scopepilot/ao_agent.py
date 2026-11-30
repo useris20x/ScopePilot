@@ -171,6 +171,14 @@ _TERMINAL_ATTEMPT_STATES = ("stopped", "failed", "abandoned",
 _QUIET_ATTEMPT_STATES = ("reserved", "running", "waiting_decision",
                          "cancelling", "quarantined")
 
+# Bound on proving a released gated child reaped after an unexpected
+# communicate failure (D-142/M9K-F5): SIGKILL delivery is prompt, so a
+# reap still pending past this bound is unprovable — the spawn-lock
+# record holding the durable child identity is retained for operator
+# recovery instead of letting the quarantine path block on (or
+# abandon) a possibly-live child.
+_GATED_CHILD_REAP_WAIT_S = 10.0
+
 
 def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lock_fd=None):
     """Single entry point for every `ao` CLI invocation. argv list only —
@@ -271,6 +279,28 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lo
                 err.ambiguous = True
                 err.retain_spawn_lock = not child_reaped
                 raise err
+            except Exception as e:
+                # Any other failure talking to the RELEASED gated child
+                # (D-142/M9K-F5): the gate is open, so `ao` may already
+                # be running. Kill and reap with a bounded wait BEFORE
+                # the error reaches the generic ambiguous->quarantine
+                # path — a caller must never inherit a live unreaped
+                # child. If kill or reap cannot be proved the
+                # spawn-lock record holding the durable child identity
+                # is kept for operator recovery.
+                child_reaped = False
+                try:
+                    child.kill()
+                    child.wait(timeout=_GATED_CHILD_REAP_WAIT_S)
+                    child_reaped = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                err = ScopePilotError(
+                    f"ao command failed after the gated spawn process "
+                    f"was released: {' '.join(cmd)}: {e}")
+                err.ambiguous = True
+                err.retain_spawn_lock = not child_reaped
+                raise err from e
             proc = subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         err = ScopePilotError(

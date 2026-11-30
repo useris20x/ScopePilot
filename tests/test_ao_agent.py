@@ -39,7 +39,10 @@ other harnesses) refuse a spawn whose embedded ScopePilot packet
 declares any other binding (D-38).
 """
 import json
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1030,6 +1033,116 @@ def test_ac2_spawn_timeout_quarantines(env, fake_ao, tmp_path,
         ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
     assert attempt(env, att_id)["state"] == "quarantined"
     assert free_slots(env, "a1") == 0
+
+
+def test_acd4_communicate_error_kills_and_reaps_released_child(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-D4/D5 (M9K-F5): an unexpected communicate() failure on the
+    RELEASED gated child — not the handled timeout/OSError shapes —
+    kills and reaps the child with a bounded wait BEFORE the generic
+    ambiguous->quarantine path runs. The fake `ao` child provably
+    exec'd (its spawn call is logged), is dead afterwards, the attempt
+    quarantines holding its slots, and a proven reap frees the
+    spawn-lock row."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    set_spawn_mode(fake_ao, "sleep", sleep_seconds=30)
+    gated = []
+    real_popen = subprocess.Popen
+    real_communicate = subprocess.Popen.communicate
+
+    class RecordingPopen(real_popen):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            if self.args[:2] == [sys.executable, "-c"]:
+                gated.append(self)
+
+        def communicate(self, *a, **kw):
+            if self.args[:2] == [sys.executable, "-c"]:
+                # the fake daemon logs argv at startup: a logged spawn
+                # call proves the released gated child really exec'd
+                # `ao` and is sleeping inside it
+                deadline = time.monotonic() + 5
+                while (not fake_ao.spawn_calls()
+                       and time.monotonic() < deadline):
+                    time.sleep(0.01)
+                raise RuntimeError("injected communicate failure")
+            return real_communicate(self, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert getattr(ei.value, "ambiguous", False) is True
+    assert gated and fake_ao.spawn_calls()  # real released `ao` child
+    child = gated[0]
+    assert child.returncode is not None      # reaped
+    with pytest.raises(ProcessLookupError):
+        os.kill(child.pid, 0)                # no live pid
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0
+    # reap proven -> AC-D4 frees the spawn-lock row; the quarantined-
+    # NULL release guard owns the slot hold
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+
+
+def test_acd4_unprovable_reap_retains_spawn_lock(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-D4/D5 (M9K-F5): when the reap of the released gated child
+    cannot be proved (the bounded wait still reports it running), the
+    spawn-lock row — carrying the durable child pid identity — is
+    RETAINED and the attempt still quarantines: the error surfaces
+    with retain_spawn_lock, never as an untracked live child."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    set_spawn_mode(fake_ao, "sleep", sleep_seconds=30)
+    gated = []
+    real_popen = subprocess.Popen
+    real_wait = subprocess.Popen.wait
+    real_communicate = subprocess.Popen.communicate
+
+    class RefusingPopen(real_popen):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            if self.args[:2] == [sys.executable, "-c"]:
+                gated.append(self)
+
+        def communicate(self, *a, **kw):
+            if self.args[:2] == [sys.executable, "-c"]:
+                raise RuntimeError("injected communicate failure")
+            return real_communicate(self, *a, **kw)
+
+        def wait(self, timeout=None):
+            if self.args[:2] == [sys.executable, "-c"]:
+                # reap unprovable: the bounded wait reports still-running
+                raise subprocess.TimeoutExpired("gate-child", timeout)
+            return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", RefusingPopen)
+    try:
+        with pytest.raises(ScopePilotError) as ei:
+            ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+        assert getattr(ei.value, "ambiguous", False) is True
+        assert getattr(ei.value, "retain_spawn_lock", False) is True
+        att = attempt(env, att_id)
+        assert att["state"] == "quarantined"
+        assert att["external_handle"] is None
+        assert free_slots(env, "a1") == 0
+        lock = env.conn.execute(
+            "SELECT spawn_pid FROM ao_spawn_lock WHERE attempt_id=?",
+            (att_id,)).fetchone()
+        assert lock is not None and lock["spawn_pid"] == gated[0].pid
+    finally:
+        # the patched wait left the really-SIGKILLed child unreaped —
+        # reap it so no zombie survives the test
+        for child in gated:
+            if child.returncode is None:
+                real_wait(child)
 
 
 def test_ac2_preexec_spawn_failure_restores_reservation(
