@@ -257,10 +257,16 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     # transaction as the slot claims (F4/M5): a concurrent dispatch pass
     # that snapshotted this task while it was still eligible loses the
     # race here instead of inserting a duplicate attempt and silently
-    # superseding the winner's fence.
+    # superseding the winner's fence. The claim also requires the
+    # task's current revision (D-118/D-131): a revision released before
+    # its supersessor arrived keeps 'eligible' status but is never
+    # reservable — its submission would be rejected as superseded, so
+    # reserving it could only burn capacity and slots.
     cur = conn.execute(
         "UPDATE tasks SET status='reserved'"
-        " WHERE task_id=? AND task_revision=? AND status='eligible'",
+        " WHERE task_id=? AND task_revision=? AND status='eligible'"
+        " AND task_revision = (SELECT max(task_revision) FROM tasks t2"
+        " WHERE t2.task_id = tasks.task_id)",
         (task["task_id"], task["task_revision"]))
     if cur.rowcount == 0:
         raise Conflict("task-not-eligible")
@@ -1176,9 +1182,17 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                 queues = {}
                 for pid in project_ids:
                     queue = []
+                    # Only the task's current revision is a dispatch
+                    # candidate (D-118/D-131): a superseded revision can
+                    # keep 'eligible' status after a pre-supersession
+                    # release but is never queued, reserved or gated on.
                     for task in conn.execute(
                             "SELECT * FROM tasks WHERE project_id=?"
-                            " AND status='eligible' ORDER BY task_id",
+                            " AND status='eligible'"
+                            " AND task_revision = (SELECT max(task_revision)"
+                            " FROM tasks t2"
+                            " WHERE t2.task_id = tasks.task_id)"
+                            " ORDER BY task_id",
                             (pid,)).fetchall():
                         if ((pid, _cap_bucket(task["role"])) in capped
                                 or task["task_id"] in blocked):

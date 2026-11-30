@@ -465,22 +465,25 @@ def test_answer_leaves_unrelated_waiting_task(env):
 
 def test_spend_answer_keeps_independently_waiting_revision(env):
     """M6C-SPEND-F4 (D-99): a spend question's single subject is the
-    refused dispatch — it binds no revision. r2 of the same task was
+    refused dispatch — it binds no revision. r1 of the same task was
     already waiting under no open hold, so answering the spend
     question must leave it waiting instead of releasing a revision
-    the question never held; the refused r1 stays eligible for the
-    next pass."""
+    the question never held; the refused current revision r2 stays
+    eligible for the next pass."""
     policy = _load(env, BASE)
     make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
                  capacity=2)
     make_task(env, "t", selector=pool("workers"), project_id="p1")
+    env.conn.execute(
+        "UPDATE tasks SET status='waiting' WHERE task_id='t'"
+        " AND task_revision=1")
     env.conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id,"
         " goal_revision, milestone_revision, outcome_id, role, backend,"
         " base_sha, allowed_paths, mandatory_checks, dependencies,"
         " criterion_ids, account_selector, status, created_at)"
         " VALUES ('t', 2, 'p1', 'G1', 'M1', 'O1', 'worker', 'fake',"
-        " NULL, '[]', '[]', '[]', '[]', ?, 'waiting', '0')",
+        " NULL, '[]', '[]', '[]', '[]', ?, 'eligible', '0')",
         (json.dumps(pool("workers")),))
     _set_limit(env, "p1", 5)
 
@@ -499,7 +502,7 @@ def test_spend_answer_keeps_independently_waiting_revision(env):
                      answered_by="owner", now=env.clock.now())
     assert dict(env.conn.execute(
         "SELECT task_revision, status FROM tasks WHERE task_id='t'")
-        .fetchall()) == {1: 'eligible', 2: 'waiting'}
+        .fetchall()) == {1: 'waiting', 2: 'eligible'}
     assert env.conn.execute(
         "SELECT status FROM decisions WHERE question_id=?",
         (q["question_id"],)).fetchone()[0] == "answered"
@@ -507,16 +510,27 @@ def test_spend_answer_keeps_independently_waiting_revision(env):
 
 def test_consumed_binding_never_rearms_on_later_wait(env):
     """D-105/D-106: a design-flaw question's release authority is
-    consumed by the hold generation it released. r2 is bound,
-    released, then waits again under a later, unrelated hold — the
-    historical answered binding must not release it: neither the
-    spend answer (whose subject is its dispatch) nor an unbound
-    legacy answer re-arms it, and the spend-refused r1 stays
-    eligible for the next pass."""
+    consumed by the hold generation it released. r1 is bound,
+    released, then superseded by r2 and waits again under a later,
+    unrelated wait — the historical answered binding must not release
+    it: neither the spend answer (whose subject is its dispatch) nor
+    an unbound legacy answer re-arms it, and the spend-refused current
+    revision r2 stays eligible for the next pass."""
     policy = _load(env, BASE)
     make_account(env, "a1", pools=("workers",), grants=WGRANT("p1"),
                  capacity=2)
     make_task(env, "t", selector=pool("workers"), project_id="p1")
+    q = decisions.ask(env.conn, project_id="p1",
+                      decision_class="design_flaw", owner="o",
+                      affected_tasks=["t"], now=env.clock.now())
+    decisions.answer(env.conn, q, text="ok", answered_by="owner",
+                     now=env.clock.now())
+    assert dict(env.conn.execute(
+        "SELECT task_revision, status FROM tasks WHERE task_id='t'")
+        .fetchall()) == {1: 'eligible'}
+    # r2 supersedes the released r1; a later, unrelated wait parks the
+    # superseded r1 — bound to nothing, and r2 is the paid dispatch the
+    # gate refuses
     env.conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id,"
         " goal_revision, milestone_revision, outcome_id, role, backend,"
@@ -525,19 +539,9 @@ def test_consumed_binding_never_rearms_on_later_wait(env):
         " VALUES ('t', 2, 'p1', 'G1', 'M1', 'O1', 'worker', 'fake',"
         " NULL, '[]', '[]', '[]', '[]', ?, 'eligible', '0')",
         (json.dumps(pool("workers")),))
-    q = decisions.ask(env.conn, project_id="p1",
-                      decision_class="design_flaw", owner="o",
-                      affected_tasks=["t"], now=env.clock.now())
-    decisions.answer(env.conn, q, text="ok", answered_by="owner",
-                     now=env.clock.now())
-    assert dict(env.conn.execute(
-        "SELECT task_revision, status FROM tasks WHERE task_id='t'")
-        .fetchall()) == {1: 'eligible', 2: 'eligible'}
-    # a later, unrelated hold parks r2 — bound to nothing; r1 is the
-    # paid dispatch the gate refuses
     env.conn.execute(
         "UPDATE tasks SET status='waiting' WHERE task_id='t'"
-        " AND task_revision=2")
+        " AND task_revision=1")
     _set_limit(env, "p1", 5)
     res = _dispatch(env, policy)
     assert res["p1"]["waiting"] == [("t", "spend-refused")]
@@ -547,7 +551,7 @@ def test_consumed_binding_never_rearms_on_later_wait(env):
     revs = dict(env.conn.execute(
         "SELECT task_revision, status FROM tasks WHERE task_id='t'")
         .fetchall())
-    assert revs == {1: 'eligible', 2: 'waiting'}
+    assert revs == {1: 'waiting', 2: 'eligible'}
     # an unbound legacy answer does not re-arm the spent binding
     env.conn.execute(
         "INSERT INTO decisions (question_id, project_id,"
@@ -559,7 +563,7 @@ def test_consumed_binding_never_rearms_on_later_wait(env):
     revs = dict(env.conn.execute(
         "SELECT task_revision, status FROM tasks WHERE task_id='t'")
         .fetchall())
-    assert revs == {1: 'eligible', 2: 'waiting'}
+    assert revs == {1: 'waiting', 2: 'eligible'}
 
 
 def test_notification_retry_after_sink_failure(env):

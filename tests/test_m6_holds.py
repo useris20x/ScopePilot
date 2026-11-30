@@ -299,7 +299,7 @@ def test_cancelled_superseded_v8_hold_is_ended(tmp_path, monkeypatch, mixed):
     conn.close()
 
 
-def test_mixed_answer_before_supersession_releases_current_hold(db):
+def test_mixed_answer_before_supersession_releases_current_hold(db, monkeypatch):
     _task_rev(db, 't', 1, 'eligible')
     cancelled = ask(db, 'design_flaw', affected_tasks=['t'])
     live = ask(db, 'design_flaw', affected_tasks=['t'])
@@ -308,7 +308,76 @@ def test_mixed_answer_before_supersession_releases_current_hold(db):
     old = _holds(db, rev=1)[0]
     assert old['released_at'] == 4 and old['ended_at'] is None
     _task_rev(db, 't', 2, 'eligible')
+    # D-118/D-131: the released superseded revision keeps 'eligible'
+    # status but is never reservable — the conditional claim fails
+    # closed on the current-revision check
     assert _rev_status(db, 't') == {1: 'eligible', 2: 'eligible'}
+    db.execute("UPDATE tasks SET account_selector='{}' WHERE task_id='t'")
+    monkeypatch.setattr(scheduler.accounts, 'select_account',
+                        lambda *args, **kwargs: ('account', None))
+    old_task = db.execute(
+        "SELECT * FROM tasks WHERE task_id='t' AND task_revision=1"
+    ).fetchone()
+    with dbmod.tx(db), pytest.raises(Conflict, match='task-not-eligible'):
+        scheduler.reserve(db, old_task, now=5)
+
+
+def test_released_then_superseded_revision_fails_reserve(db, monkeypatch):
+    """AC-F2-1/D-118: release -> supersede -> reserve fails closed —
+    a revision released before its supersessor arrived stays 'eligible'
+    on the row but reserve() refuses it, so it never consumes capacity
+    for work the submission fence would reject as superseded."""
+    _task_rev(db, 't', 1, 'eligible')
+    q = ask(db, 'design_flaw', affected_tasks=['t'])
+    decisions.answer(db, q, text='ok', answered_by='o', now=2)
+    assert _rev_status(db, 't') == {1: 'eligible'}
+    _task_rev(db, 't', 2, 'eligible')
+    assert _rev_status(db, 't') == {1: 'eligible', 2: 'eligible'}
+    db.execute("UPDATE tasks SET account_selector='{}' WHERE task_id='t'")
+    monkeypatch.setattr(scheduler.accounts, 'select_account',
+                        lambda *args, **kwargs: ('account', None))
+    old_task = db.execute(
+        "SELECT * FROM tasks WHERE task_id='t' AND task_revision=1"
+    ).fetchone()
+    with dbmod.tx(db), pytest.raises(Conflict, match='task-not-eligible'):
+        scheduler.reserve(db, old_task, now=5)
+    assert _rev_status(db, 't') == {1: 'eligible', 2: 'eligible'}
+    assert db.execute(
+        "SELECT COUNT(*) FROM attempts WHERE task_id='t'"
+    ).fetchone()[0] == 0
+
+
+def test_dispatch_pass_reserves_only_current_revision(env):
+    """AC-F2-2: through the real dispatch pass a released-then-superseded
+    revision is never queued or reserved — only the current revision
+    receives an attempt."""
+    from helpers import make_account, make_task, pool
+    make_account(env, 'a1', pools=('workers',),
+                 grants=(('p', 'worker', 'fake'),), capacity=1)
+    make_task(env, 't', selector=pool('workers'), project_id='p')
+    q = decisions.ask(env.conn, project_id='p', decision_class='design_flaw',
+                      owner='o', affected_tasks=['t'], now=env.clock.now())
+    decisions.answer(env.conn, q, text='ok', answered_by='owner',
+                     now=env.clock.now())
+    # r1 released-and-eligible; r2 arrives and supersedes it
+    env.conn.execute(
+        "INSERT INTO tasks (task_id, task_revision, project_id,"
+        " goal_revision, milestone_revision, outcome_id, role, backend,"
+        " base_sha, allowed_paths, mandatory_checks, dependencies,"
+        " criterion_ids, account_selector, status, created_at)"
+        " VALUES ('t', 2, 'p', 'G1', 'M1', 'O1', 'worker', 'fake',"
+        " NULL, '[]', '[]', '[]', '[]', ?, 'eligible', '0')",
+        (json.dumps(pool('workers')),))
+    res = scheduler.dispatch_pass_all(
+        env.conn, {"fake": env.runner}, now=env.clock.now())
+    (att,) = res['p']['launched']
+    assert res['p']['waiting'] == []
+    assert env.conn.execute(
+        "SELECT task_revision FROM attempts WHERE attempt_id=?",
+        (att,)).fetchone()[0] == 2
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM attempts WHERE task_id='t'"
+        " AND task_revision=1").fetchone()[0] == 0
 
 
 def test_hold_trigger_timestamp_uses_epoch_seconds(db):
