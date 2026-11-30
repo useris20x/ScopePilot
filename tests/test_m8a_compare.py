@@ -16,7 +16,8 @@ import os
 
 import pytest
 
-from scopepilot import autopilot, shadow_compare, teamrun_import
+from scopepilot import accounts, autopilot, db as db_mod
+from scopepilot import shadow_compare, teamrun_import
 from scopepilot.db import record_event
 from scopepilot.errors import Conflict, NotFound
 from scopepilot.policy import load_policy
@@ -155,47 +156,114 @@ def test_ac_c1_unit_latest_entry_wins():
 
 
 @pytest.mark.unit
-def test_ac_c1_unit_expected_agent_from_teamrun_selector():
-    assert shadow_compare._expected_agent(
-        {"selector": {"mode": "pool", "name": "teamrun:devin"}}) == "devin"
-    assert shadow_compare._expected_agent(
-        {"selector": {"mode": "pool", "name": "workers"},
-         "routed_selector": {"mode": "pool",
-                             "name": "teamrun:codex"}}) == "codex"
-    assert shadow_compare._expected_agent(
-        {"selector": {"mode": "exact", "id": "acctA"}}) is None
-    assert shadow_compare._expected_agent({"selector": None}) is None
-
-
-@pytest.mark.unit
 def test_ac_c1_unit_mismatch_codes(env):
     """Unit slice: each divergence code fires only on its own evidence —
     a wait outcome only when the ledger shows real attempts, a
     dispatch gap only when the ledger task closed with no attempts."""
-    actual_ran = {"status": "accepted", "attempts": 2,
+    actual_ran = {"status": "accepted", "attempts": 2, "agent": "devin",
                   "agents": ["devin"], "models": ["swe-2-high"]}
-    actual_pending = {"status": "pending", "attempts": 0,
+    actual_pending = {"status": "pending", "attempts": 0, "agent": "devin",
                       "agents": [], "models": []}
     dispatch = {"outcome": "dispatch", "account_id": "acctA",
                 "model": "swe-2-high",
                 "selector": {"mode": "pool", "name": "teamrun:devin"}}
     wait = {"outcome": "wait", "wait_reason": "pool-empty",
+            "account_id": None,
             "selector": {"mode": "pool", "name": "teamrun:devin"}}
-    assert shadow_compare._mismatches(actual_ran, dispatch) == []
+    assert shadow_compare._mismatches(actual_ran, dispatch, "devin") == []
     assert shadow_compare._mismatches(actual_ran, wait) == \
         ["would-not-dispatch"]
     assert shadow_compare._mismatches(actual_pending, wait) == []
-    assert shadow_compare._mismatches(actual_pending, dispatch) == []
+    assert shadow_compare._mismatches(actual_pending, dispatch, "devin") \
+        == []
     assert shadow_compare._mismatches(actual_ran, None) == \
         ["no-shadow-decision"]
     assert shadow_compare._mismatches(actual_pending, None) == []
     wrong_model = {**dispatch, "model": "other-model"}
-    assert shadow_compare._mismatches(actual_ran, wrong_model) == \
+    assert shadow_compare._mismatches(actual_ran, wrong_model, "devin") == \
         ["model-mismatch"]
-    wrong_agent = {**dispatch,
-                   "selector": {"mode": "pool", "name": "teamrun:codex"}}
-    assert shadow_compare._mismatches(actual_ran, wrong_agent) == \
+    assert shadow_compare._mismatches(actual_ran, dispatch, "codex") == \
         ["agent-mismatch"]
+
+
+# ------------------------------------------------------- AC-C1/F4 (D-148)
+
+
+@pytest.mark.unit
+def test_ac_c1_f4_unit_no_agent_from_selector_or_account_id():
+    """F4/D-148: no agent is derived from a selector name or the
+    account_id — only the enrolled teamrun_agent attribute is compared;
+    a selected account without one is the explicit unmapped mismatch."""
+    actual = {"status": "accepted", "attempts": 1, "agent": "devin",
+              "agents": ["devin"], "models": []}
+    shadow = {"outcome": "dispatch",
+              # even an account_id that names an agent is NOT a mapping
+              "account_id": "devin",
+              "selector": {"mode": "pool", "name": "teamrun:devin"},
+              "routed_selector": {"mode": "pool", "name": "teamrun:devin"},
+              "model": None}
+    assert shadow_compare._mismatches(actual, shadow, None) == ["unmapped"]
+    assert shadow_compare._mismatches(actual, shadow, "devin") == []
+    # unmapped is listed first among a task's codes
+    closed = {"status": "accepted", "attempts": 0, "agent": None,
+              "agents": [], "models": []}
+    assert shadow_compare._mismatches(closed, shadow, None) == \
+        ["unmapped", "dispatch-not-executed"]
+
+
+@pytest.mark.unit
+def test_ac_c1_f4_unit_enroll_stores_and_maps_teamrun_agent(env):
+    """F4 API: accounts.enroll persists the teamrun_agent attribute and
+    _teamrun_agents exposes it; accounts enrolled without one map to
+    None (unmapped)."""
+    accounts.enroll(env.conn, account_id="acct-mapped", provider="p",
+                    harness="h", alias="acct-mapped", owner="o",
+                    teamrun_agent="devin", now=env.clock.now())
+    accounts.enroll(env.conn, account_id="acct-plain", provider="p",
+                    harness="h", alias="acct-plain", owner="o",
+                    now=env.clock.now())
+    assert env.conn.execute(
+        "SELECT teamrun_agent FROM accounts WHERE account_id='acct-mapped'"
+    ).fetchone()["teamrun_agent"] == "devin"
+    assert env.conn.execute(
+        "SELECT teamrun_agent FROM accounts WHERE account_id='acct-plain'"
+    ).fetchone()["teamrun_agent"] is None
+    assert shadow_compare._teamrun_agents(env.conn) == \
+        {"acct-mapped": "devin", "acct-plain": None}
+
+
+@pytest.mark.unit
+def test_ac_c1_f4_unit_migration_adds_teamrun_agent(env):
+    """F4: an existing database migrates safely — the column arrives
+    nullable and every pre-existing account is unmapped (NULL), its
+    other data untouched."""
+    conn = db_mod.connect(str(env.tmp_path / "legacy"))
+    db_mod.migrate(conn, env.clock)
+    # simulate the pre-F4 shape: a fully migrated DB without the column
+    conn.execute("ALTER TABLE accounts DROP COLUMN teamrun_agent")
+    conn.execute(
+        "INSERT INTO accounts (account_id, provider, harness, alias,"
+        " authorized_owner, created_at)"
+        " VALUES ('legacy', 'prov', 'har', 'legacy-alias', 'o', 't')")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
+    assert "teamrun_agent" not in cols
+
+    assert db_mod.migrate(conn, env.clock) == []   # no version to record
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
+    assert "teamrun_agent" in cols
+    row = conn.execute(
+        "SELECT provider, harness, teamrun_agent FROM accounts"
+        " WHERE account_id='legacy'").fetchone()
+    assert (row["provider"], row["harness"], row["teamrun_agent"]) == \
+        ("prov", "har", None)
+    # post-migration enrollment can declare the mapping
+    accounts.enroll(conn, account_id="new", provider="p", harness="h",
+                    alias="new", owner="o", teamrun_agent="codex",
+                    now=env.clock.now())
+    assert conn.execute(
+        "SELECT teamrun_agent FROM accounts WHERE account_id='new'"
+    ).fetchone()["teamrun_agent"] == "codex"
+    conn.close()
 
 
 # ------------------------------------------------------------ report
@@ -206,6 +274,10 @@ def test_ac_c1_compares_ledger_to_shadow_decisions(env):
     agent/model, attempt count, verify and critic outcome and wall
     time with the latest shadow decision; mismatches sort first."""
     make_project(env, "p1")
+    # F4: acctA's enrolled teamrun_agent is what makes T-done matched
+    accounts.enroll(env.conn, account_id="acctA", provider="p",
+                    harness="h", alias="acctA", owner="o",
+                    teamrun_agent="devin", now=env.clock.now())
     tasks = {
         "T-done": _task(status="accepted",
                         attempts=[_attempt()],
@@ -307,6 +379,9 @@ def test_ac_c1_golden_fixture_is_deterministic(env):
     """AC-C1 golden: a fixed synthetic fixture produces one exact
     report document, byte-identical across repeated compares."""
     make_project(env, "p1")
+    accounts.enroll(env.conn, account_id="acctA", provider="p",
+                    harness="h", alias="acctA", owner="o",
+                    teamrun_agent="devin", now=env.clock.now())
     ledger = _ledger(
         env.tmp_path,
         {"T-a": _task(status="accepted",
@@ -381,6 +456,7 @@ def test_ac_c1_golden_fixture_is_deterministic(env):
                  "model": "backend-default", "projected_usd": 0.25,
                  "deadline_at": env.clock.now() + 3600.0,
                  "deadline_actions": [], "priority": 1.0},
+             "teamrun_agent": None,
              "scopepilot": None,
              "mismatches": ["would-not-dispatch", "model-mismatch"],
              "matched": False},
@@ -408,6 +484,7 @@ def test_ac_c1_golden_fixture_is_deterministic(env):
                  "model": "swe-2-high", "projected_usd": 0.0,
                  "deadline_at": env.clock.now() + 3600.0,
                  "deadline_actions": [], "priority": 1.0},
+             "teamrun_agent": "devin",
              "scopepilot": None,
              "mismatches": [], "matched": True},
         ],
@@ -422,6 +499,9 @@ def test_ac_c1_writes_json_and_markdown_under_data_dir(env):
     with fixed per-project names; the markdown is short and leads
     with mismatches."""
     make_project(env, "p1")
+    accounts.enroll(env.conn, account_id="acctA", provider="p",
+                    harness="h", alias="acctA", owner="o",
+                    teamrun_agent="devin", now=env.clock.now())
     ledger = _ledger(
         env.tmp_path,
         {"T-a": _task(status="accepted", attempts=[_attempt()]),
@@ -548,8 +628,15 @@ def test_ac_c1_shadow_dispatch_matches_enrolled_agent(env):
     """AC-C1 integration: a shadow tick over an enrolled account plus a
     matching ledger task converges to a fully matched row."""
     make_project(env, "p1")
-    make_account(env, "acctA", pools=("workers",),
-                 grants=(("p1", "worker", "fake"),))
+    # F4: the enrolled teamrun_agent is the account -> agent mapping the
+    # compare checks; acctA is enrolled as 'devin' (API path)
+    accounts.enroll(env.conn, account_id="acctA", provider="p",
+                    harness="h", alias="acctA", owner="o",
+                    teamrun_agent="devin", now=env.clock.now())
+    accounts.verify(env.conn, "acctA", assurance="provider-verified",
+                    verification_type="canary", now=env.clock.now())
+    accounts.grant(env.conn, "acctA", "p1", "worker", "fake")
+    accounts.add_to_pool(env.conn, "workers", "acctA")
     policy_path = env.tmp_path / "policy.toml"
     policy_path.write_text(POLICY)
     policy = load_policy(policy_path)
@@ -572,8 +659,89 @@ def test_ac_c1_shadow_dispatch_matches_enrolled_agent(env):
     assert row["shadow"]["outcome"] == "dispatch"
     assert row["shadow"]["account_id"] == "acctA"
     assert row["shadow"]["model"] == "backend-default"
-    # selector 'workers' is no teamrun: pool — no agent expectation —
-    # and the routed model matches the actual attempt
+    # the selected account's mapped agent equals the ledger's actual
+    # agent, and the routed model matches the actual attempt
+    assert row["teamrun_agent"] == "devin"
     assert row["mismatches"] == [] and row["matched"] is True
     totals = result["report"]["totals"]
     assert totals["matched"] == 1 and totals["mismatched"] == 0
+
+
+@pytest.mark.integration
+def test_ac_c1_f4_shadow_dispatch_to_unmapped_account(env):
+    """AC-C1/F4 end to end: a real shadow tick dispatches to an enrolled
+    account with no teamrun_agent — the compare reports the explicit
+    'unmapped' mismatch, never assuming account_id is an agent."""
+    make_project(env, "p1")
+    # account_id deliberately names a team-run agent — still unmapped
+    make_account(env, "devin", pools=("workers",),
+                 grants=(("p1", "worker", "fake"),))
+    policy_path = env.tmp_path / "policy.toml"
+    policy_path.write_text(POLICY)
+    policy = load_policy(policy_path)
+    make_task(env, "T-live", selector=pool("workers"), project_id="p1")
+    env.conn.execute(
+        "UPDATE projects SET policy=? WHERE project_id='p1'",
+        (json.dumps({"mode": "shadow"}),))
+    env.conn.commit()
+    ledger = _ledger(env.tmp_path, {
+        "T-live": _task(agent="devin", model="backend-default",
+                        status="accepted", attempts=[
+                            _attempt(agent="devin",
+                                     model="backend-default")])})
+
+    autopilot.tick(env.conn, "p1", {"fake": env.runner},
+                   now=env.clock.now(), policy=policy)
+    report = shadow_compare.compare_project(env.conn, "p1", ledger)["report"]
+    row = _rows(report)["T-live"]
+    assert row["shadow"]["outcome"] == "dispatch"
+    assert row["shadow"]["account_id"] == "devin"
+    assert row["teamrun_agent"] is None
+    assert row["mismatches"] == ["unmapped"]
+    assert row["matched"] is False
+    assert report["mismatches"] == [
+        {"task_id": "T-live", "codes": ["unmapped"]}]
+
+
+@pytest.mark.integration
+def test_ac_c1_f4_compare_agent_mapping_and_unmapped_first(env):
+    """AC-C1/F4: matching, mismatching and unmapped account mappings —
+    unmapped mismatch rows list before every other mismatch regardless
+    of task_id order."""
+    make_project(env, "p1")
+    for aid, agent in (("acctA", "devin"), ("acctB", "codex")):
+        accounts.enroll(env.conn, account_id=aid, provider="p",
+                        harness="h", alias=aid, owner="o",
+                        teamrun_agent=agent, now=env.clock.now())
+    accounts.enroll(env.conn, account_id="acctC", provider="p",
+                    harness="h", alias="acctC", owner="o",
+                    now=env.clock.now())
+    ledger = _ledger(env.tmp_path, {
+        "T-match": _task(agent="devin", status="accepted",
+                         attempts=[_attempt(agent="devin")]),
+        "T-wrong": _task(agent="devin", status="accepted",
+                         attempts=[_attempt(agent="devin")]),
+        "T-zzz-unmapped": _task(agent="devin", status="accepted",
+                                attempts=[_attempt(agent="devin")]),
+    })
+    _shadow(env, "T-match", account_id="acctA")
+    _shadow(env, "T-wrong", account_id="acctB")
+    _shadow(env, "T-aaa-ghost", account_id="acctA")
+    _shadow(env, "T-zzz-unmapped", account_id="acctC")
+
+    report = shadow_compare.compare_project(env.conn, "p1", ledger)["report"]
+    rows = _rows(report)
+    assert rows["T-match"]["matched"] is True
+    assert rows["T-match"]["teamrun_agent"] == "devin"
+    assert rows["T-wrong"]["mismatches"] == ["agent-mismatch"]
+    assert rows["T-wrong"]["teamrun_agent"] == "codex"
+    assert rows["T-zzz-unmapped"]["mismatches"] == ["unmapped"]
+    assert rows["T-aaa-ghost"]["mismatches"] == ["no-ledger-task"]
+    # mismatches first; the unmapped row leads them all despite sorting
+    # last by task_id
+    assert [m["task_id"] for m in report["mismatches"]] == \
+        ["T-zzz-unmapped", "T-aaa-ghost", "T-wrong"]
+    assert [r["task_id"] for r in report["tasks"]] == \
+        ["T-zzz-unmapped", "T-aaa-ghost", "T-wrong", "T-match"]
+    assert report["totals"]["matched"] == 1
+    assert report["totals"]["mismatched"] == 3

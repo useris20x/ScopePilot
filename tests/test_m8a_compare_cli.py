@@ -47,6 +47,42 @@ def test_ac_c1_unit_cli_argparse_and_error_paths(env, capsys):
         os.path.join(env.data_dir, "shadow-compare"))
 
 
+@pytest.mark.unit
+def test_ac_c1_f4_unit_cli_enroll_teamrun_agent(env, capsys):
+    """F4 CLI: ``account enroll --teamrun-agent`` persists the mapping
+    at enrollment and ``account show``/``account list`` expose it;
+    an account enrolled without the flag is unmapped (null)."""
+    rc = cli.main(["--data-dir", env.data_dir, "account", "enroll",
+                   "--id", "acctA", "--alias", "acctA-alias",
+                   "--provider", "prov", "--harness", "har",
+                   "--owner", "o", "--teamrun-agent", "devin"])
+    assert rc == 0
+    capsys.readouterr()
+    assert env.conn.execute(
+        "SELECT teamrun_agent FROM accounts WHERE account_id='acctA'"
+    ).fetchone()["teamrun_agent"] == "devin"
+
+    rc = cli.main(["--data-dir", env.data_dir, "account", "enroll",
+                   "--id", "acctB", "--alias", "acctB-alias",
+                   "--provider", "prov", "--harness", "har",
+                   "--owner", "o"])
+    assert rc == 0
+    capsys.readouterr()
+
+    rc = cli.main(["--data-dir", env.data_dir, "account", "show",
+                   "--id", "acctA"])
+    assert rc == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["teamrun_agent"] == "devin"
+
+    rc = cli.main(["--data-dir", env.data_dir, "account", "list"])
+    assert rc == 0
+    listed = {r["account_id"]: r for r in
+              json.loads(capsys.readouterr().out)}
+    assert listed["acctA"]["teamrun_agent"] == "devin"
+    assert listed["acctB"]["teamrun_agent"] is None
+
+
 @pytest.mark.integration
 def test_ac_c1_cli_compare_writes_deterministic_reports(env, capsys):
     """AC-C1 integration over real sqlite: ``import team-run`` then
@@ -54,6 +90,14 @@ def test_ac_c1_cli_compare_writes_deterministic_reports(env, capsys):
     deterministic JSON + markdown under the data dir, lists
     mismatches first, and leaves the source ledger untouched."""
     make_project(env, "p1")
+    # F4: the CLI enroll flag declares the account -> agent mapping the
+    # compare resolves for T-done's dispatched account
+    rc = cli.main(["--data-dir", env.data_dir, "account", "enroll",
+                   "--id", "acctA", "--alias", "acctA-alias",
+                   "--provider", "prov", "--harness", "har",
+                   "--owner", "o", "--teamrun-agent", "devin"])
+    assert rc == 0
+    capsys.readouterr()
     tasks = {
         "T-done": _task(status="accepted", attempts=[_attempt()],
                         reviews=[{"attempt": 1, "decision": "accept",

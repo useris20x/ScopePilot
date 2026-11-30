@@ -10,7 +10,13 @@ project's recorded ``shadow.decision`` events and contract rows:
   verification and critic outcome and summed attempt wall time, versus
   the allocator's latest shadow decision (outcome, wait reason, routed
   selector, account, model, critic tier, projected USD);
-- mismatches listed first — codes: ``no-ledger-task``,
+- agent comparison is by enrollment data only (D-148/F4): the shadow
+  decision's selected account resolves through its enrolled
+  ``teamrun_agent`` attribute — never through the account_id or a
+  selector name — and a dispatch to an account with no mapping is the
+  explicit ``unmapped`` mismatch;
+- mismatches listed first — codes: ``unmapped`` (listed before every
+  other code and every other mismatched row), ``no-ledger-task``,
   ``malformed-ledger-task``, ``no-shadow-decision``,
   ``would-not-dispatch``, ``dispatch-not-executed``,
   ``agent-mismatch``, ``model-mismatch``;
@@ -185,21 +191,21 @@ def _shadow_events(conn, project_id):
     return latest, counts, {"events": events, "idle": idle}
 
 
-def _expected_agent(shadow):
-    """The agent the imported task's selector encodes: the importer
-    maps ledger agents onto 'teamrun:<agent>' pools; other selectors
-    carry no agent expectation."""
-    for key in ("selector", "routed_selector"):
-        sel = shadow.get(key)
-        name = sel.get("name") if isinstance(sel, dict) else None
-        if isinstance(name, str) and name.startswith("teamrun:"):
-            return name.split(":", 1)[1] or None
-    return None
+def _teamrun_agents(conn):
+    """account_id -> teamrun_agent, the mapping declared at enrollment
+    (D-148/F4). This attribute is the ONLY link between a ScopePilot
+    account and a team-run agent: the account_id itself is never an
+    agent name and selectors carry no agent expectation."""
+    return {r["account_id"]: r["teamrun_agent"] for r in conn.execute(
+        "SELECT account_id, teamrun_agent FROM accounts")}
 
 
-def _mismatches(actual, shadow):
+def _mismatches(actual, shadow, mapped_agent=None):
     """Divergence between the ledger's actuals and the allocator's
-    latest shadow decision, in a fixed code order."""
+    latest shadow decision, in a fixed code order. ``mapped_agent`` is
+    the selected account's enrolled teamrun_agent; a dispatch that
+    selected an account with no mapping is the explicit 'unmapped'
+    mismatch and is listed before every other code."""
     codes = []
     if shadow is None:
         # Work that ran (or reached a terminal state) with no shadow
@@ -208,14 +214,16 @@ def _mismatches(actual, shadow):
         if actual["attempts"] > 0 or actual["status"] in _TERMINAL:
             codes.append("no-shadow-decision")
         return codes
+    if shadow.get("account_id") and not mapped_agent:
+        codes.append("unmapped")
     if shadow.get("outcome") == "dispatch":
         if (actual["attempts"] == 0
                 and actual["status"] in _TERMINAL):
             codes.append("dispatch-not-executed")
     elif actual["attempts"] > 0:
         codes.append("would-not-dispatch")
-    expected = _expected_agent(shadow)
-    if expected and actual["agents"] and expected not in actual["agents"]:
+    if (mapped_agent and actual["agent"]
+            and mapped_agent != actual["agent"]):
         codes.append("agent-mismatch")
     model = shadow.get("model")
     if model and actual["models"] and model not in actual["models"]:
@@ -259,10 +267,14 @@ def _build_report(conn, project_id, doc, ledger_sha):
         " (SELECT MAX(task_revision) FROM tasks t2"
         " WHERE t2.project_id=tasks.project_id"
         " AND t2.task_id=tasks.task_id)", (project_id,))}
+    agent_map = _teamrun_agents(conn)
 
     rows = []
     for tid in sorted(set(tasks) | set(sp_tasks) | set(shadow_latest)):
         task = tasks.get(tid)
+        shadow = shadow_latest.get(tid)
+        mapped = (agent_map.get(shadow["account_id"])
+                  if shadow and shadow.get("account_id") else None)
         if task is not None and not isinstance(task, dict):
             task = None
             actual = None
@@ -275,11 +287,10 @@ def _build_report(conn, project_id, doc, ledger_sha):
                               and i.get("status") == "open")
             actual = _ledger_actual(task, verifications, critiques,
                                     open_issues)
-            mismatches = _mismatches(actual, shadow_latest.get(tid))
+            mismatches = _mismatches(actual, shadow, mapped)
         else:
             actual = None
             mismatches = ["no-ledger-task"]
-        shadow = shadow_latest.get(tid)
         sp = sp_tasks.get(tid)
         rows.append({
             "task_id": tid,
@@ -290,6 +301,7 @@ def _build_report(conn, project_id, doc, ledger_sha):
                      or (shadow.get("role") if shadow else None)),
             "actual": actual,
             "shadow": shadow,
+            "teamrun_agent": mapped,
             "scopepilot": ({"task_revision": sp["task_revision"],
                             "status": sp["status"],
                             "role": sp["role"],
@@ -299,7 +311,11 @@ def _build_report(conn, project_id, doc, ledger_sha):
             "matched": not mismatches,
         })
 
-    rows.sort(key=lambda r: (r["matched"], r["task_id"]))
+    # mismatched rows first; an 'unmapped' mismatch lists before every
+    # other mismatch (D-148/F4)
+    rows.sort(key=lambda r: (r["matched"],
+                             "unmapped" not in r["mismatches"],
+                             r["task_id"]))
     spend = [a["spend_usd"] for a in
              (r["actual"] for r in rows) if a and a["spend_usd"] is not None]
     outcomes = [r["shadow"].get("outcome") for r in rows if r["shadow"]]

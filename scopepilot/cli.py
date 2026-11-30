@@ -63,6 +63,8 @@ def main(argv=None):
     c.add_argument("--launcher", help="argv template; {packet} = prompt")
     c.add_argument("--limit-5h", type=int, help="max seconds per rolling 5h")
     c.add_argument("--limit-week", type=int, help="max seconds per week")
+    c.add_argument("--teamrun-agent",
+                   help="team-run ledger agent this account maps to")
     c = ssub.add_parser("verify")
     c.add_argument("--id", required=True)
     c.add_argument("--assurance", required=True,
@@ -339,7 +341,8 @@ def _dispatch(args, conn, clock):
             accounts.enroll(conn, account_id=args.id, provider=args.provider,
                             harness=args.harness, alias=args.alias,
                             owner=args.owner, credential_ref=args.credential_ref,
-                            capacity=args.capacity, now=now)
+                            capacity=args.capacity,
+                            teamrun_agent=args.teamrun_agent, now=now)
             if args.credential_ref:
                 os.makedirs(os.path.dirname(abs_home), exist_ok=True)
                 if os.path.islink(abs_home) or os.path.exists(abs_home):
@@ -416,7 +419,7 @@ def _dispatch(args, conn, clock):
         if args.sub == "list":
             return [dict(r) for r in conn.execute(
                 "SELECT account_id, alias, provider, harness, lifecycle,"
-                " assurance, health, capacity FROM accounts")]
+                " assurance, health, capacity, teamrun_agent FROM accounts")]
 
     if args.cmd == "task" and args.sub == "add":
         sel = json.loads(args.selector)

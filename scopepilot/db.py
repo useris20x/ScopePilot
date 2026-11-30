@@ -654,6 +654,17 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
                 " AND t.task_revision>holds.task_revision)"
                 " AND NOT EXISTS (SELECT 1 FROM live_bound_questions d"
                 " WHERE d.hold_id=holds.hold_id)")
+        # D-148/F4: the account -> team-run agent mapping is data
+        # declared at enrollment — the ONLY link between a ScopePilot
+        # account and a team-run agent for the M8A shadow compare (an
+        # account_id is never an agent name). Idempotent repair in the
+        # style of the v9 triggers above so existing databases gain the
+        # column without a version bump: NULL = unmapped.
+        if _table_exists(conn, "accounts") and "teamrun_agent" not in \
+                {r[1] for r in conn.execute(
+                    "PRAGMA table_info(accounts)")}:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN teamrun_agent TEXT")
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")

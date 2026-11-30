@@ -7,14 +7,15 @@ ASSURANCE_ORDER = {"none": 0, "operator-attested": 1, "provider-verified": 2}
 
 
 def enroll(conn, *, account_id, provider, harness, alias, owner,
-           credential_ref=None, capacity=1, now=None):
+           credential_ref=None, capacity=1, teamrun_agent=None, now=None):
     try:
         conn.execute(
             "INSERT INTO accounts (account_id, provider, harness, alias,"
-            " authorized_owner, credential_ref, capacity, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " authorized_owner, credential_ref, capacity, teamrun_agent,"
+            " created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (account_id, provider, harness, alias, owner, credential_ref,
-             capacity, str(now or "")),
+             capacity, teamrun_agent or None, str(now or "")),
         )
     except Exception as e:
         raise Conflict(f"account {account_id}: {e}") from e
