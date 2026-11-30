@@ -199,6 +199,7 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lo
     try:
         if on_spawn is None:
             proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  errors="replace",
                                   timeout=timeout, check=False)
         else:
             # The gate prevents exec until the child identity is durable. If
@@ -210,7 +211,8 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lo
             try:
                 child = subprocess.Popen([sys.executable, "-c", gate, str(read_fd), *cmd],
                                          pass_fds=(read_fd, lock_fd) if lock_fd is not None else (read_fd,), stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, text=True)
+                                         stderr=subprocess.PIPE, text=True,
+                                         errors="replace")
             except BaseException:
                 os.close(read_fd)
                 os.close(write_fd)
@@ -290,6 +292,22 @@ def run_ao(args, *, timeout=30, ao_bin=None, parse_json=False, on_spawn=None, lo
         err.ambiguous = True
         err.retain_spawn_lock = gated_child_started
         raise err
+    except ScopePilotError:
+        raise  # already classified (e.g. a proven pre-exec gate failure)
+    except Exception as e:
+        # Anything else past the typed handlers cannot prove `ao` never
+        # ran — post-exec ambiguous (D-44) so spawn callers quarantine
+        # instead of undoing. The single pre-exec case is a gated child
+        # that never started: Popen itself failed, no gate byte, no
+        # exec — provably nothing launched.
+        err = ScopePilotError(
+            f"ao command failed unexpectedly: {' '.join(cmd)}: {e}")
+        if on_spawn is not None and not gated_child_started:
+            err.pre_exec = True
+        else:
+            err.ambiguous = True
+            err.retain_spawn_lock = gated_child_started
+        raise err from e
     if proc.returncode != 0:
         err = ScopePilotError(
             f"ao command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
@@ -732,7 +750,11 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
        tick warns; the operator binds it with ``ao resolve``).
     7. The session id replaces the NULL handle under a state CAS — if
        the attempt was stopped/revoked mid-flight, the live session id
-       is recorded in an event instead of resurrecting the attempt.
+       is recorded in an event instead of resurrecting the attempt. Any
+       unexpected failure inside that bind transaction rolls it back
+       and takes the same D-44 ambiguous path — quarantine holding the
+       slots — never an escaped exception leaving 'running' with a
+       NULL handle (M9K-F4).
     """
     att = conn.execute(
         "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
@@ -999,6 +1021,13 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                 _quarantine(conn, att, target_id, str(e), now,
                             retain_lock=getattr(e, "retain_spawn_lock", False))
             raise
+        except Exception as e:
+            # Any other post-exec failure (e.g. output decoding): the
+            # gated child may already be running `ao` — the same D-44
+            # ambiguous outcome, never an escaped exception that leaves
+            # the attempt 'running' with a NULL handle.
+            _quarantine(conn, att, target_id, str(e), now)
+            raise
 
         # AC-2: rc==0 but AO 0.15.6 has NO documented spawn stdout schema —
         # stdout is never parsed. The session id comes only from the
@@ -1010,78 +1039,95 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
         try:
             session_id = _spawn_evidence(ao_project, branch, chosen_harness,
                                          before_ids)
-        except ScopePilotError as e:
+        except Exception as e:
+            # The spawn already ran — any evidence failure, typed or
+            # unexpected, is the same ambiguous outcome → quarantine.
             _quarantine(conn, att, target_id, str(e), now)
             raise
 
-        with tx(conn):
-            # The detection tick never binds — a CAS miss here means the
-            # attempt genuinely left 'running' (stop/revoke/handoff raced
-            # the spawn) OR the operator's `ao resolve` already bound this
-            # same session: the first is unowned evidence, the second is
-            # a recorded resolution — distinguishable by the handle now
-            # on the row (F11/F12/F14). Either way the listing is
-            # resolved, so the project's spawn lock frees in this same
-            # transaction (D-58).
-            _clear_spawn_lock(conn, target_id)
-            cur = conn.execute(
-                "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
-                " updated_at=? WHERE attempt_id=? AND state='running'"
-                " AND external_handle IS NULL",
-                (session_id, now, str(now), target_id))
-            recorded = cur.rowcount == 1
-            if not recorded:
-                already = conn.execute(
-                    "SELECT state, external_handle FROM attempts"
-                    " WHERE attempt_id=?", (target_id,)).fetchone()
-                if (already is not None
-                        and already["external_handle"] == session_id):
-                    # `ao resolve` bound the very session this listing
-                    # selected while the spawn was in flight — the outcome
-                    # is recorded; no orphan to report. Keep whatever
-                    # state the operator resolution left (running or
-                    # quarantined-with-handle).
+        try:
+            with tx(conn):
+                # The detection tick never binds — a CAS miss here means the
+                # attempt genuinely left 'running' (stop/revoke/handoff raced
+                # the spawn) OR the operator's `ao resolve` already bound this
+                # same session: the first is unowned evidence, the second is
+                # a recorded resolution — distinguishable by the handle now
+                # on the row (F11/F12/F14). Either way the listing is
+                # resolved, so the project's spawn lock frees in this same
+                # transaction (D-58).
+                _clear_spawn_lock(conn, target_id)
+                cur = conn.execute(
+                    "UPDATE attempts SET external_handle=?, heartbeat_at=?,"
+                    " updated_at=? WHERE attempt_id=? AND state='running'"
+                    " AND external_handle IS NULL",
+                    (session_id, now, str(now), target_id))
+                recorded = cur.rowcount == 1
+                if not recorded:
+                    already = conn.execute(
+                        "SELECT state, external_handle FROM attempts"
+                        " WHERE attempt_id=?", (target_id,)).fetchone()
+                    if (already is not None
+                            and already["external_handle"] == session_id):
+                        # `ao resolve` bound the very session this listing
+                        # selected while the spawn was in flight — the outcome
+                        # is recorded; no orphan to report. Keep whatever
+                        # state the operator resolution left (running or
+                        # quarantined-with-handle).
+                        conn.execute(
+                            "UPDATE dispatch_intents SET status='launched'"
+                            " WHERE attempt_id=? AND status='pending'",
+                            (target_id,))
+                        return {"attempt_id": target_id,
+                                "source_attempt_id": attempt_id,
+                                "session_id": session_id,
+                                "state": already["state"],
+                                "project_id": ao_project,
+                                "harness": chosen_harness, "branch": branch,
+                                "base_branch": base_branch, "account_id": acct,
+                                "ao_account": ao_acct}
+                if recorded:
                     conn.execute(
                         "UPDATE dispatch_intents SET status='launched'"
-                        " WHERE attempt_id=? AND status='pending'",
-                        (target_id,))
-                    return {"attempt_id": target_id,
-                            "source_attempt_id": attempt_id,
-                            "session_id": session_id,
-                            "state": already["state"],
-                            "project_id": ao_project,
-                            "harness": chosen_harness, "branch": branch,
-                            "base_branch": base_branch, "account_id": acct,
-                            "ao_account": ao_acct}
-            if recorded:
-                conn.execute(
-                    "UPDATE dispatch_intents SET status='launched'"
-                    " WHERE attempt_id=?", (target_id,))
-                record_event(conn, "attempt.running", "coordinator",
-                             project_id=att["project_id"],
-                             attempt_id=target_id,
-                             payload=json.dumps(
-                                 {"handle": session_id, "account_id": acct,
-                                  "ao_account": ao_acct}),
-                             now=now)
-            else:
-                # Recorded in its own committed tx — the orphan event must
-                # survive the Conflict we raise next. A non-terminal attempt
-                # (e.g. decision-parked mid-spawn) quarantines holding its
-                # slots: an unrecorded live session exists, so only the
-                # operator's `ao resolve` may end the hold.
-                record_event(
-                    conn, "ao.session_orphaned", "coordinator",
-                    project_id=att["project_id"], attempt_id=target_id,
-                    payload=json.dumps(
-                        {"session_id": session_id, "account_id": acct,
-                         "ao_account": ao_acct}),
-                    now=now)
-                conn.execute(
-                    "UPDATE attempts SET state='quarantined', updated_at=?"
-                    " WHERE attempt_id=? AND state IN"
-                    " ('reserved','running','waiting_decision','cancelling')",
-                    (str(now), target_id))
+                        " WHERE attempt_id=?", (target_id,))
+                    record_event(conn, "attempt.running", "coordinator",
+                                 project_id=att["project_id"],
+                                 attempt_id=target_id,
+                                 payload=json.dumps(
+                                     {"handle": session_id,
+                                      "account_id": acct,
+                                      "ao_account": ao_acct}),
+                                 now=now)
+                else:
+                    # Recorded in its own committed tx — the orphan event must
+                    # survive the Conflict we raise next. A non-terminal attempt
+                    # (e.g. decision-parked mid-spawn) quarantines holding its
+                    # slots: an unrecorded live session exists, so only the
+                    # operator's `ao resolve` may end the hold.
+                    record_event(
+                        conn, "ao.session_orphaned", "coordinator",
+                        project_id=att["project_id"], attempt_id=target_id,
+                        payload=json.dumps(
+                            {"session_id": session_id, "account_id": acct,
+                             "ao_account": ao_acct}),
+                        now=now)
+                    conn.execute(
+                        "UPDATE attempts SET state='quarantined', updated_at=?"
+                        " WHERE attempt_id=? AND state IN"
+                        " ('reserved','running','waiting_decision',"
+                        " 'cancelling')",
+                        (str(now), target_id))
+        except Exception as e:
+            # The bind transaction rolled back: the attempt stays
+            # 'running' with a NULL handle while the session the listing
+            # selected may be live — the same D-44 ambiguous outcome →
+            # quarantine holding the slots, never an escaped exception
+            # that strands 'running'+NULL. The orphan Conflict below is
+            # raised only after a COMMITTED transaction, so it is not
+            # reclassified here.
+            _quarantine(conn, att, target_id,
+                        f"recording the handle for session {session_id} "
+                        f"failed: {e}", now)
+            raise
         if not recorded:
             raise Conflict(
                 f"attempt {target_id} left 'running' before AO session "

@@ -199,6 +199,16 @@ if args[0] == "spawn":
         # still ambiguous for the launcher (AC-M2': never undone on an
         # empty listing)
         fail("spawn rejected: model unavailable", 7)
+    if mode == "bad_utf8":
+        # post-exec ambiguous with undecodable output (M9K-F4): the
+        # daemon registered the session, then the CLI emitted invalid
+        # UTF-8 on both pipes and exited non-zero — decoding this
+        # output must never raise after exec.
+        st.setdefault("live_sessions", []).append(spawned_session())
+        save()
+        sys.stdout.buffer.write(bytes([0xff, 0xfe]) + b" spawned\\n")
+        sys.stderr.buffer.write(b"spawn failed " + bytes([0xff]) + b"\\n")
+        sys.exit(7)
     if mode == "sleep":
         time.sleep(float(st.get("sleep_seconds", 5)))
     if mode == "silent":
@@ -865,6 +875,133 @@ def test_ac2_nonzero_spawn_exit_quarantines(env, fake_ao, tmp_path):
     assert st["bound_sessions"] == []
     assert st["unaccounted_sessions"] == ["sess-abc123"]
     assert attempt(env, att_id)["external_handle"] is None
+    ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
+                             now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-abc123"
+
+
+def test_ac2_spawn_invalid_utf8_decoded_fail_safe(env, fake_ao):
+    """AC-D1 (M9K-F4): undecodable AO output is decoded with
+    errors="replace", never raises UnicodeDecodeError — the non-gated
+    path classifies the non-zero exit post_exec like any other."""
+    set_spawn_mode(fake_ao, "bad_utf8")
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.run_ao(["spawn"])
+    assert getattr(ei.value, "post_exec", False) is True
+    assert "�" in str(ei.value)
+
+
+def test_ac2_gated_spawn_invalid_utf8_decoded_fail_safe(env, fake_ao):
+    """AC-D1 (M9K-F4): the gated spawn path spawn_worker uses decodes
+    undecodable output with errors="replace" — no escaped
+    UnicodeDecodeError past communicate()."""
+    set_spawn_mode(fake_ao, "bad_utf8")
+    pids = []
+    with pytest.raises(ScopePilotError) as ei:
+        ao_agent.run_ao(["spawn"], on_spawn=pids.append)
+    assert pids  # the gated child identity was registered
+    assert getattr(ei.value, "post_exec", False) is True
+
+
+def test_ac2_spawn_invalid_utf8_quarantines(env, fake_ao, tmp_path):
+    """AC-D2/D3 (M9K-F4): `ao spawn` emits undecodable bytes and exits
+    non-zero AFTER the daemon registered the session — post-exec
+    ambiguous → quarantine holding slots, ao.spawn_ambiguous recorded.
+    A decode error escaping here would leave the attempt 'running'
+    with a NULL handle instead."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    set_spawn_mode(fake_ao, "bad_utf8")
+    with pytest.raises(ScopePilotError):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0  # slots retained until resolved
+    assert fake_ao.spawn_calls()       # the gated spawn really ran
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.spawn_ambiguous'"
+        " AND attempt_id=?", (att_id,)).fetchone() is not None
+
+
+def test_ac2_unexpected_spawn_error_quarantines(env, fake_ao, tmp_path,
+                                                monkeypatch):
+    """AC-D2 (M9K-F4): ANY unexpected exception out of the post-exec
+    spawn path — not only ScopePilotError — follows the D-44
+    ambiguous→quarantine path; nothing escapes leaving the attempt
+    'running' with a NULL handle."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    real_run_ao = ao_agent.run_ao
+
+    def exploding(args, **kw):
+        if args and args[0] == "spawn":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1,
+                                     "invalid start byte")
+        return real_run_ao(args, **kw)
+
+    monkeypatch.setattr(ao_agent, "run_ao", exploding)
+    with pytest.raises(UnicodeDecodeError):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.spawn_ambiguous'"
+        " AND attempt_id=?", (att_id,)).fetchone() is not None
+
+
+def test_ac2_bind_tx_failure_quarantines(env, fake_ao, tmp_path,
+                                         monkeypatch):
+    """AC-D2 (M9K-F4): an unexpected exception INSIDE the post-evidence
+    handle-bind transaction — here a transient record_event failure on
+    attempt.running AFTER the handle UPDATE — rolls the tx back and must
+    follow the D-44 ambiguous→quarantine path instead of escaping and
+    leaving the attempt 'running' with a NULL handle. The listing
+    resolved (the daemon's session is live), so the spawn lock frees
+    while the quarantined-NULL attempt holds its slots for `ao resolve`
+    to bind."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    real_record = ao_agent.record_event
+
+    def flaky_record(conn, kind, actor, **kw):
+        if kind == "attempt.running":
+            raise RuntimeError("injected transient event failure")
+        return real_record(conn, kind, actor, **kw)
+
+    monkeypatch.setattr(ao_agent, "record_event", flaky_record)
+    with pytest.raises(RuntimeError):
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None   # the bind rolled back
+    assert free_slots(env, "a1") == 0       # slots held until resolved
+    assert fake_ao.spawn_calls()            # the gated spawn really ran
+    # the spawn lock row is gone — the listing resolved, so another
+    # `ao spawn` into this project may proceed
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+    # the rolled-back record never landed; the ambiguity is recorded
+    # with the session evidence the operator needs to resolve
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='attempt.running'"
+        " AND attempt_id=?", (att_id,)).fetchone() is None
+    ev = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='ao.spawn_ambiguous'"
+        " AND attempt_id=?", (att_id,)).fetchone()
+    assert ev is not None
+    assert "sess-abc123" in ev["payload"]
+    # the session the daemon registered is bindable evidence — the
+    # operator's `ao resolve` ends the hold
+    assert fake_ao.state()["live_sessions"][0]["id"] == "sess-abc123"
     ao_agent.resolve_attempt(env.conn, att_id, session_id="sess-abc123",
                              now=env.clock.now())
     att = attempt(env, att_id)
