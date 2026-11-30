@@ -7,17 +7,29 @@ import shutil
 import sys
 
 from . import accounts, ao_agent, contracts, cutover, decisions, gates
-from . import gitops, handoff, milestone, policy, promotion, readiness
-from . import scheduler, shadow_compare, teamrun_import, verifier
+from . import gitops, handoff, milestone, planner, policy, promotion
+from . import readiness, scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
 from .runners import AcpxRunner, FakeRunner
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_PLAN_SUBCOMMANDS = ("approve", "run")
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # `plan PROJECT --goal-file F` predates the plan subcommands;
+    # normalize it to `plan run PROJECT ...` for one argparse grammar.
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] == "--data-dir" else 1
+    if (i + 1 < len(argv) and argv[i] == "plan"
+            and argv[i + 1] not in _PLAN_SUBCOMMANDS
+            and not argv[i + 1].startswith("-")):
+        argv.insert(i + 1, "run")
+
     p = argparse.ArgumentParser(prog="scopepilot")
     p.add_argument("--data-dir", default=".scopepilot")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -114,6 +126,9 @@ def main(argv=None):
     c = ssub.add_parser("approve")
     c.add_argument("--project", required=True)
     c.add_argument("--milestone-rev", required=True)
+    c = ssub.add_parser("run")
+    c.add_argument("project")
+    c.add_argument("--goal-file", required=True)
 
     sp = sub.add_parser("check")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -456,6 +471,12 @@ def _dispatch(args, conn, clock):
         return {"eligible": contracts.approve_plan(
             conn, args.project, milestone_revision=args.milestone_rev,
             now=now)}
+
+    if args.cmd == "plan" and args.sub == "run":
+        return planner.run_plan(
+            conn, project_id=args.project, goal_file=args.goal_file,
+            runners=_all_runners(args), clock=clock,
+            data_dir=args.data_dir)
 
     if args.cmd == "check" and args.sub == "define":
         repo = f"{args.data_dir}/repos/{args.project}.git"
