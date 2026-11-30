@@ -12,22 +12,33 @@ the full validated document, criterion text included) and
 contracts.add_task / validate_dependencies rejects cross-project,
 unknown and cyclic dependencies.
 
-Structured output contract (D-139 AC-R1..R3): the packet carries a
-per-attempt `result_path` — <data_dir>/plan-results/<attempt>.json,
-outside every repository — and the role agent writes ONE strict JSON
-object there. After a 'completed' outcome the planner reads the file
-bounded at 1 MiB, requires exactly one JSON object and validates it
-against the role schema, then runs the role's contract check WHILE
-the attempt is still unresolved: the architect check binds the plan
-to the project/goal revision and materializes every proposed task
-through contracts.add_task's own validate_dependencies inside ONE
-transaction — unknown, cross-project and cyclic dependencies,
-duplicate ids and existing revisions all roll back. Only a fully
-valid contract marks the attempt 'completed'. Missing, empty,
-oversize, non-JSON, schema-invalid, misbound or contract-invalid
-output fails closed as 'no_structured_output': no tasks are created
-and the attempt is failed through the scheduler's own path. Runner
-stdout and inspect()["output"] are never parsed.
+Structured output contract (D-143 AC-R1..R3): the packet instructs
+the role agent to write ONE strict JSON object to its role's result
+file — scopepilot-plan.json (architect) / scopepilot-verdict.json
+(critic) — at the root of its own attempt worktree, commit it and
+push to the per-attempt candidate ref through the attempt's push
+inbox (the only path that works inside the D-12 sandbox, where the
+worktree and inbox are the only writable trees). After a 'completed'
+outcome the planner resolves the pushed sha from the attempt ref in
+the per-attempt INBOX — the only place the workdir can push, so its
+ref is the latest candidate while a canonical copy is only a mirror
+a sandboxed push can leave stale — and accepts it through
+scheduler.submit_candidate under the CURRENT fence, which mirrors
+the inbox into canonical and fails closed when the sha is absent.
+Only then is the file read from canonical via `git show` under a
+strict 1 MiB cap, parsed as exactly one JSON object, schema-validated
+and run through the role's contract check: the architect check binds
+the plan to the project/goal revision and materializes every proposed
+task through contracts.add_task's own validate_dependencies inside
+ONE transaction — unknown, cross-project and cyclic dependencies,
+duplicate ids and existing revisions all roll back. Missing
+ref/file, a stale fence, oversize, non-JSON, schema-invalid, misbound
+or contract-invalid output fails closed as 'no_structured_output':
+no tasks are created and the attempt is failed through the
+scheduler's own path — stop_attempt while unsubmitted, or the
+explicit submitted->failed transition gates.verify_submission uses
+when the candidate was already accepted. Runner stdout and
+inspect()["output"] are never parsed.
 
 Planning attempts are ORDINARY attempts (D-43): the role's own
 project-namespaced plan-<project>-<role> task contract (AC-P1) is
@@ -41,17 +52,16 @@ reconcile resolves it on probe evidence. Every provider call —
 including cancel and probe — is bounded by min(remaining shared
 deadline, the project's authorized attempt_seconds_limit), and a slot
 is released only on verified termination: the runner reporting
-gone/exited/cancelled or probe 'never launched' sampled while no
-in-process start is still in flight (AC-S3). The inner spawn call
-runs inside scheduler.track_start, so a 'never' probe — in
+gone/exited/cancelled or probe 'never launched' — which under the
+durable start-intent record (D-143) means no intent AND no handle:
+an intent surviving without a handle reads 'unknown' across a real
+coordinator restart, never 'never' (AC-S3). The inner spawn call
+also runs inside scheduler.track_start, so a 'never' probe — in
 _resolve_start_error or in a racing reconcile — cannot release the
 reservation while the spawn may still land; and a start call
 abandoned at its bound is reaped: when the late spawn completes its
 handle is claimed and cancel-verified so the child cannot run
-untracked. The registry is process-local: after a real coordinator
-restart every in-flight start is gone with the process, so 'never'
-is trustworthy evidence again (in-flight vs never-launched stays
-distinguishable).
+untracked.
 
 Proposed tasks are committed 'deferred' — unreachable by dispatch,
 plan-approve and decision-resume — until exactly one plan critic round
@@ -69,6 +79,7 @@ verdict — budget exhausted, provider failure, exception or crash —
 leaves tasks held.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -76,13 +87,16 @@ import sqlite3
 import threading
 import time
 
-from . import accounts, contracts, gates, outputs, scheduler, schemas
+from . import accounts, contracts, gates, gitops, outputs, scheduler
+from . import schemas
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, ScopePilotError
 
 PLAN_BUDGET_SECONDS = 300.0
 RESULT_FILE_MAX_BYTES = 1024 * 1024
+RESULT_FILES = {"architect": "scopepilot-plan.json",
+                "critic": "scopepilot-verdict.json"}
 NO_STRUCTURED_OUTPUT = "no_structured_output"
 _FINDING_FIELDS = ("id", "rule", "evidence", "consequence", "clearance",
                    "owner")
@@ -322,14 +336,14 @@ def _role_round(conn, *, runners, policy, project, role, prompt, clock,
     plan-<project>-<role> task goes through scheduler.reserve +
     scheduler.launch, so the reservation, failure and quarantine paths
     are the scheduler's own. Collect until a terminal outcome or the
-    shared deadline, then read the agent's per-attempt result file —
-    the only output channel (D-139 AC-R). `check` is the role's
-    contract check (AC-R3): called on a schema-valid result WHILE the
-    attempt is still unresolved; a returned detail string turns the
-    result into 'no_structured_output' and the attempt is failed
-    through the scheduler's own stop path rather than marked
-    'completed'. Never raises for provider problems: they come back
-    in `error`."""
+    shared deadline, then read the result file the agent committed and
+    pushed to its attempt ref — the only output channel (D-143 AC-R).
+    `check` is the role's contract check (AC-R3): called on a
+    schema-valid result WHILE the attempt is still unresolved; a
+    returned detail string turns the result into 'no_structured_output'
+    and the attempt is failed through the scheduler's own path rather
+    than marked 'completed'. Never raises for provider problems: they
+    come back in `error`."""
     out = {"attempt_id": None, "task_id": None, "result": None,
            "error": None, "detail": "", "late": False}
     try:
@@ -361,25 +375,14 @@ def _role_round(conn, *, runners, policy, project, role, prompt, clock,
     attempt_id = attempt["attempt_id"]
     out["attempt_id"] = attempt_id
     out["task_id"] = task_id
-    # AC-R1: the per-attempt result file lives under the coordinator
-    # data dir, outside every repo. The packet carries it and the
-    # prompt directs the agent to write one strict JSON object there.
-    try:
-        result_dir = os.path.join(os.path.abspath(data_dir),
-                                  "plan-results")
-        os.makedirs(result_dir, mode=0o700, exist_ok=True)
-    except OSError as e:
-        # nothing was launched — release through the scheduler's own
-        # path rather than leaving a live reservation
-        _close_plan_task(conn, task_id, task_rev, "deferred")
-        _finish_round_attempt(conn, attempt_id, "failed", clock)
-        out.update(error="launch_failed",
-                   detail=f"result dir unusable: {e}")
-        return out
-    result_path = os.path.join(result_dir, f"{attempt_id}.json")
+    # AC-R1 (D-143): the packet instructs the agent to commit the role's
+    # result file at the worktree root and push it to the attempt's own
+    # candidate ref — readable inside the D-12 sandbox, unlike any
+    # host-side result path.
     runner = _PlanRunner(runners[backend], prompt, clock=clock,
                          deadline=deadline, cap_seconds=cap_seconds,
-                         result_path=result_path)
+                         result_file=RESULT_FILES[role],
+                         data_dir=data_dir)
     try:
         handle = scheduler.launch(conn, runner, attempt,
                                   now=clock.now())
@@ -445,7 +448,19 @@ def _role_round(conn, *, runners, policy, project, role, prompt, clock,
         _finish_round_attempt(conn, attempt_id, "completed", clock)
         out.update(error="budget_exceeded", late=True)
         return out
-    res = _read_result_file(result_path, role)
+    # the round's task never sits 'in_progress' while its candidate is
+    # being accepted — autopilot's verification pass only scans
+    # 'submitted' attempts on in_progress tasks, and this plan task
+    # must never enter that pipeline
+    _close_plan_task(conn, task_id, task_rev, "deferred")
+    try:
+        res, accepted = _pushed_result(conn, attempt_id, role,
+                                       data_dir=data_dir, clock=clock)
+    except Exception as e:
+        res, accepted = outputs.Result(
+            role, outputs.ROLE_SCHEMAS[role],
+            error=NO_STRUCTURED_OUTPUT,
+            detail=f"result_read: {e}"), False
     if res.ok and check is not None:
         # AC-R3: full contract check — subject binding plus the role's
         # contract materialization — while the attempt is still
@@ -460,42 +475,122 @@ def _role_round(conn, *, runners, policy, project, role, prompt, clock,
             res = outputs.Result(role, res.schema,
                                  error=NO_STRUCTURED_OUTPUT,
                                  detail=bad, doc=res.doc)
-    _close_plan_task(conn, task_id, task_rev,
-                     "closed" if res.ok else "deferred")
-    # AC-R3: a completed round whose result file is unusable fails the
-    # attempt through the scheduler's own stop path — terminal outcome
-    # is already evidence the child exited
-    _finish_round_attempt(conn, attempt_id,
-                          "completed" if res.ok else "failed", clock)
+    if res.ok:
+        conn.execute(
+            "UPDATE tasks SET status='closed' WHERE task_id=?"
+            " AND task_revision=?", (task_id, task_rev))
+    # AC-R3: a completed round whose pushed result is unusable fails
+    # the attempt through the scheduler's own path — stop_attempt while
+    # it is still unsubmitted, or the explicit submitted->failed
+    # transition once submit_candidate accepted the candidate (the
+    # terminal outcome is already evidence the child exited)
+    if accepted:
+        _finish_accepted_attempt(conn, attempt_id,
+                                 "completed" if res.ok else "failed",
+                                 clock)
+    else:
+        _finish_round_attempt(conn, attempt_id, "failed", clock)
     out["result"] = res
     return out
 
 
-def _read_result_file(path, role):
-    """AC-R2/R3: read the per-attempt result file — strictly ONE JSON
-    object, bounded at 1 MiB, schema-validated. Every defect maps to
-    error 'no_structured_output' so the round fails closed; binding
-    mismatches stay distinguishable via Result.expect downstream."""
+def _pushed_result(conn, attempt_id, role, *, data_dir, clock):
+    """AC-R1..R3 (D-143): the round's structured output is the commit
+    the role agent pushed to its own attempt ref. Resolve the candidate
+    sha from the per-attempt INBOX — the only place the workdir can
+    push, so its ref is the agent's latest candidate; a canonical copy
+    is only a mirror a sandboxed push can leave stale — then accept
+    it through scheduler.submit_candidate under the CURRENT fence: a
+    stale fence,
+    superseded revision or non-running state rejects there while the
+    attempt is still unsubmitted, and the mirror fails closed when the
+    sha never reached canonical. Only then is the result file read
+    from canonical via git show under a strict 1 MiB cap, parsed and
+    schema-validated. Returns (result, accepted): 'accepted' tells the
+    caller the attempt is now 'submitted' — slots already released and
+    usage recorded — so its terminal state needs the explicit
+    post-submission transition rather than stop_attempt."""
     schema = outputs.ROLE_SCHEMAS[role]
+    att = _att(conn, attempt_id)
+    root = os.path.abspath(data_dir)
+    canon = os.path.join(root, "repos", f"{att['project_id']}.git")
+    inbox = os.path.join(root, "inbox", f"{attempt_id}.git")
+    ref = gitops.attempt_ref(attempt_id)
+    sha, bad = _candidate_sha(canon, inbox, ref)
+    if sha is None:
+        return outputs.Result(
+            role, schema, error=NO_STRUCTURED_OUTPUT, detail=bad), False
     try:
-        size = os.path.getsize(path)
-    except OSError:
+        scheduler.submit_candidate(
+            conn, attempt_id=attempt_id, candidate_sha=sha,
+            idempotency_key=f"plan-{attempt_id}", now=clock.now())
+    except Exception as e:
+        return outputs.Result(
+            role, schema, error=NO_STRUCTURED_OUTPUT,
+            detail=f"submit_failed: {e}"), False
+    raw, bad = _result_blob(canon, sha, RESULT_FILES[role])
+    if bad is not None:
         return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
-                              detail="result file missing")
-    if size == 0:
+                              detail=bad), True
+    return _parse_result(raw, role), True
+
+
+def _candidate_sha(canon, inbox, ref):
+    """(sha, None) or (None, detail): resolve the attempt's candidate
+    sha. The per-attempt inbox is AUTHORITATIVE — the workdir's fetch
+    and push URLs both point there, so its ref is exactly what the
+    agent last pushed; canonical only ever receives attempt refs as
+    mirror copies, which a sandboxed push leaves stale. Fail closed on
+    inconsistency: an inbox missing a ref canonical still holds means
+    the mirror is stale (e.g. the ref was deleted sandbox-side) — never
+    resurrect it."""
+    inbox_has = os.path.isdir(inbox)
+    inbox_sha = (gitops.rev_parse_or_none(inbox, ref)
+                 if inbox_has else None)
+    canon_sha = (gitops.rev_parse_or_none(canon, ref)
+                 if os.path.isdir(canon) else None)
+    if inbox_has:
+        if inbox_sha is not None:
+            return inbox_sha, None
+        if canon_sha is not None:
+            return None, (f"candidate ref inconsistent: canonical holds"
+                          f" {ref} the attempt inbox does not")
+        return None, f"candidate ref missing: nothing pushed to {ref}"
+    # no inbox bound: a host-side push already mirrored to canonical
+    if canon_sha is None:
+        return None, f"candidate ref missing: nothing pushed to {ref}"
+    return canon_sha, None
+
+
+def _result_blob(repo, sha, name):
+    """(text, None) or (None, detail): read the pushed result file from
+    canonical via `git show <sha>:<name>` under a strict 1 MiB cap —
+    the blob size is checked BEFORE the read so an oversize artifact
+    never materializes in memory."""
+    try:
+        size = int(gitops.git("cat-file", "-s", f"{sha}:{name}",
+                              cwd=repo))
+    except Exception:
+        return None, "result file missing"
+    if size > RESULT_FILE_MAX_BYTES:
+        return None, "result file exceeds 1 MiB bound"
+    try:
+        return gitops.git("show", f"{sha}:{name}", cwd=repo), None
+    except Exception:
+        return None, "result file unreadable"
+
+
+def _parse_result(raw, role):
+    """AC-R2/R3: strictly ONE JSON object, schema-validated. Every
+    defect maps to error 'no_structured_output' so the round fails
+    closed; binding mismatches stay distinguishable via Result.expect
+    downstream."""
+    schema = outputs.ROLE_SCHEMAS[role]
+    if not raw.strip():
         return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
                               detail="result file empty")
-    if size > RESULT_FILE_MAX_BYTES:
-        return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
-                              detail="result file exceeds 1 MiB bound")
-    with open(path, "rb") as f:
-        raw = f.read(RESULT_FILE_MAX_BYTES + 1)
-    if len(raw) > RESULT_FILE_MAX_BYTES:
-        return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
-                              detail="result file exceeds 1 MiB bound")
     try:
-        doc = json.loads(raw.decode("utf-8", errors="replace"),
-                         parse_constant=outputs._reject_constant)
+        doc = json.loads(raw, parse_constant=outputs._reject_constant)
     except ValueError as e:
         return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
                               detail=f"not_json: {e}")
@@ -508,6 +603,26 @@ def _read_result_file(path, role):
         return outputs.Result(role, schema, error=NO_STRUCTURED_OUTPUT,
                               detail=f"schema_invalid: {e}", doc=doc)
     return outputs.Result(role, schema, doc=validated)
+
+
+def _finish_accepted_attempt(conn, attempt_id, state, clock):
+    """Terminal resolution for a round whose candidate submit_candidate
+    already accepted: the submission marked the attempt 'submitted',
+    released its slots and recorded usage, so the round's own verdict —
+    'completed' on a fully valid contract, 'failed' on any unusable
+    output — is the explicit post-submission transition
+    gates.verify_submission/autopilot use."""
+    with tx(conn):
+        cur = conn.execute(
+            "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?"
+            " AND state='submitted'",
+            (state, str(clock.now()), attempt_id))
+        if not cur.rowcount:
+            return
+        att = _att(conn, attempt_id)
+        record_event(conn, f"plan.attempt_{state}", "coordinator",
+                     project_id=att["project_id"], attempt_id=attempt_id,
+                     now=clock.now())
 
 
 def _architect_check(conn, project, *, policy, clock):
@@ -650,21 +765,31 @@ class _PlanRunner:
     """Runner shim for the scheduler path (D-43): launch() rebuilds the
     digest-bound packet and calls start() — start() swaps the generic
     worker instruction for the role's planning instruction and adds the
-    per-attempt `result_path` (D-139 AC-R1, a launch-time field like
+    role's `result_file` name (D-143 AC-R1, a launch-time field like
     prompt/cwd/launcher, not digest-bound contract). Every provider
     call — including cancel and probe — is bounded by min(remaining
     shared deadline, policy timeout); a call still live at the bound
     raises _DeadlineExceeded and the caller resolves the attempt under
-    ambiguity — quarantine keeps the slots."""
+    ambiguity — quarantine keeps the slots. A start that outlives its
+    bound keeps BOTH durable covers: the runner's start-intent is
+    planted before the detached thread exists and the scheduler-side
+    launch intent is never discharged on the outer timeout — only the
+    reaper discharges it, once the start's outcome is durable
+    (D-146)."""
 
     def __init__(self, inner, prompt, *, clock, deadline, cap_seconds,
-                 result_path):
+                 result_file, data_dir=None):
         self._inner = inner
         self._prompt = prompt
         self._clock = clock
         self._deadline = deadline
         self._cap = cap_seconds
-        self._result_path = result_path
+        self._result_file = result_file
+        # the coordinator data dir — needed to discharge the
+        # scheduler-side launch intent once a detached start's outcome
+        # is durable (D-146); without it the residue only degrades a
+        # 'never' probe to 'unknown' (fail closed)
+        self._data_dir = data_dir
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -673,72 +798,94 @@ class _PlanRunner:
         return _bounded(fn, self._clock, self._deadline, self._cap)
 
     def start(self, packet):
+        ref = packet["candidate_ref"]
         prompt = (self._prompt
                   + "\n\nWrite your complete answer as exactly one JSON"
-                  " object — no prose, no markdown fences — to the"
-                  f" result file at {self._result_path} before you"
+                  " object — no prose, no markdown fences — in the file"
+                  f" {self._result_file} at the root of the worktree,"
+                  " commit it and push the commit to"
+                  f" {ref} (git push origin HEAD:{ref}) before you"
                   " finish.")
         packet = dict(packet, prompt=prompt,
-                      result_path=self._result_path)
+                      result_file=self._result_file)
         # A start abandoned at its bound is not 'never launched': the
-        # inner call may still complete the spawn, so it runs inside
-        # scheduler.track_start — a 'never' probe sampled in
-        # _resolve_start_error or a racing reconcile cannot release the
-        # reservation while the spawn may still land (AC-S3/F2) — and a
-        # detached reaper claims the late handle and cancel-verifies
-        # the child so it can never run untracked.
+        # inner call may still complete the spawn on its detached
+        # thread, and that thread's first step — planting the durable
+        # intent, registering track_start — can itself be delayed past
+        # the bound. So BOTH covers are planted HERE in the calling
+        # thread before the thread exists (D-146): the runner's durable
+        # start-intent leaves no pre-intent window a foreign probe
+        # could read as 'never', and the in-flight registration is held
+        # by the detached body until the inner call returns — while it
+        # is held, scheduler.launch keeps its own launch intent rather
+        # than discharging it on this outer timeout ('unknown', never
+        # 'never'). The detached reaper then claims a late handle,
+        # cancel-verifies the child so it can never run untracked, and
+        # discharges the launch intent once the outcome is durable.
         remaining = float(self._deadline) - float(self._clock.now())
         if self._cap is not None:
             remaining = min(remaining, float(self._cap))
         if remaining <= 0:
             raise _DeadlineExceeded("runner.start: no budget left")
         box = {}
+        att_id = packet.get("attempt_id")
+        intents = getattr(self._inner, "_intents", None)
+        if att_id is not None and intents is not None:
+            intents.write(att_id, getattr(self._inner, "name", "runner"))
+        guard = (scheduler.track_start(att_id) if att_id is not None
+                 else contextlib.nullcontext())
+        guard.__enter__()
 
         def body():
             try:
-                box["v"] = self._tracked_start(packet)
+                box["v"] = self._inner.start(packet)
             except BaseException as e:
                 box["e"] = e
+            finally:
+                guard.__exit__(None, None, None)
 
         t = threading.Thread(target=body, daemon=True)
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            # the detached start never ran — proven never for this
+            # call: discharge the planted residue and re-raise
+            if att_id is not None and intents is not None:
+                intents.clear(att_id)
+            guard.__exit__(None, None, None)
+            raise
         t.join(remaining)
         if t.is_alive():
-            threading.Thread(target=self._reap_start, args=(box, t),
-                             daemon=True).start()
+            threading.Thread(target=self._reap_start,
+                             args=(box, t, att_id), daemon=True).start()
             raise _DeadlineExceeded(
                 "runner.start still in flight at bound")
         if "e" in box:
             raise box["e"]
         return box.get("v")
 
-    def _tracked_start(self, packet):
-        """AC-S3/F2: register the spawn in the scheduler's in-process
-        in-flight registry until it returns or raises — while this call
-        is live, scheduler.start_in_flight makes a 'never' probe
-        untrustworthy for releasing the reservation, in this process
-        and across a concurrent reconcile."""
-        att_id = packet.get("attempt_id")
-        if att_id is None:
-            return self._inner.start(packet)
-        with scheduler.track_start(att_id):
-            return self._inner.start(packet)
-
-    def _reap_start(self, box, t):
+    def _reap_start(self, box, t, attempt_id):
         """Join the abandoned start thread; when it produced a handle,
-        cancel-verify the child so it cannot run untracked."""
+        cancel-verify the child so it cannot run untracked. Once the
+        thread has finished the start's outcome is durable — a verified
+        start or a proven never — so the scheduler-side launch intent
+        it kept alive is discharged here (D-146: an outer timeout never
+        discharges it); the runner's own evidence — the durable handle
+        or a clean residue — then governs probe()."""
         t.join()
         handle = box.get("v")
-        if handle is None:
-            return                     # the start failed — nothing ran
-        try:
-            self._inner.cancel(handle)
-            dead = scheduler._termination_verified(self._inner, handle)
-        except Exception:
-            dead = False
-        # unverifiable: the attempt's quarantine stays the standing
-        # guard — no further in-process action is possible
-        _ = dead
+        if handle is not None:
+            try:
+                self._inner.cancel(handle)
+                dead = scheduler._termination_verified(self._inner,
+                                                       handle)
+            except Exception:
+                dead = False
+            # unverifiable: the attempt's quarantine stays the standing
+            # guard — no further in-process action is possible
+            _ = dead
+        if attempt_id is not None:
+            scheduler.clear_launch_intent(self._data_dir, attempt_id)
 
     def collect(self, handle):
         return self._bound(lambda: self._inner.collect(handle))
@@ -799,15 +946,16 @@ def _termination_verified(runner, handle, attempt_id):
     must REPORT termination (the scheduler's _termination_verified —
     a positive exited/cancelled/finished status, never 'gone', which
     is a lost record not a dead child) or probe must prove the child
-    never launched while no in-process start is still in flight."""
+    never launched — which under the durable start-intent record means
+    no intent AND no handle, so 'never' is trustworthy on its own
+    (D-143: an intent surviving without a handle reads 'unknown')."""
     if scheduler._termination_verified(runner, handle):
         return True
     probe = getattr(runner, "probe", None)
     if probe is None:
         return False
     try:
-        return (probe(attempt_id) == "never"
-                and not scheduler.start_in_flight(attempt_id))
+        return probe(attempt_id) == "never"
     except Exception:
         return False
 

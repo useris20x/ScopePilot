@@ -11,6 +11,7 @@ from . import accounts, gitops, notify
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
+from .runners import _write_durable
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -258,15 +259,20 @@ _PLAN_TASK_ID_PREFIX = "plan-"
 _PLAN_TASK_SENTINEL = "plan"
 
 # AC-S3/F2: in-process registry of attempts whose runner.start spawn
-# call has not yet finished. A 'never' probe is launch evidence ONLY
-# when no in-process start is still in flight — a start running in an
-# abandoned bounded thread (the planner's _PlanRunner, or launch()
-# itself raced by a concurrent reconcile) can still complete the spawn
-# after the probe was sampled, so trusting 'never' would release slots
-# under a child that exists a moment later. Process-local BY DESIGN: a
+# call has not yet finished. Corroborating evidence ONLY (D-146): the
+# source of truth for "a start may still be in flight" is the durable
+# start-intent chain — the scheduler-side launch intent written by
+# launch() before its pre-spawn authorization, then the runner's own
+# intent from its first fsynced write to the durable handle — plus the
+# reconcile-side fence bump ordered before the probe. This registry
+# remains because an in-process start parked BEFORE its first durable
+# write (e.g. a gated thread that never reaches the intent store) is
+# invisible to the durable chain while this process lives; a 'never'
+# probe is launch evidence only when no such start is still in flight
+# and no durable intent survives anywhere. Process-local BY DESIGN: a
 # coordinator restart kills every in-process start thread, so an empty
 # registry is the correct post-restart state — evidence then comes
-# from the runner alone.
+# from the intents and the runner alone.
 _start_lock = threading.Lock()
 _starts_in_flight = {}          # attempt_id -> live start-call count
 _starts_completed = {}          # attempt_id -> finished start-call count
@@ -506,24 +512,116 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     ).fetchone(), None
 
 
+def _launch_intent_path(conn, attempt_id):
+    """Scheduler-side durable start-intent (D-146): covers the window
+    from launch() entry through runner.start — before it the runner's
+    own intent does not exist yet, so a reconcile probing 'never' must
+    read THIS file as 'unknown' residue, never 'never'."""
+    data_dir = _data_dir(conn)
+    if data_dir is None:
+        return None
+    return os.path.join(data_dir, "launch-intents", f"{attempt_id}.json")
+
+
+def _launch_intent_exists(conn, attempt_id):
+    path = _launch_intent_path(conn, attempt_id)
+    return path is not None and os.path.exists(path)
+
+
+def _write_launch_intent(conn, attempt_id):
+    path = _launch_intent_path(conn, attempt_id)
+    if path is None:
+        raise ScopePilotError("launch-intent-undurable")
+    _write_durable(path, json.dumps(
+        {"attempt_id": attempt_id, "kind": "launch"}))
+
+
+def _clear_launch_intent(conn, attempt_id):
+    # removal is not fsynced and never raises, same contract as the
+    # runner's IntentStore.clear: a surviving residue degrades to
+    # 'unknown' evidence and the reservation is held — always safe
+    clear_launch_intent(_data_dir(conn), attempt_id)
+
+
+def clear_launch_intent(data_dir, attempt_id):
+    """Discharge a scheduler-side launch intent by data dir — called by
+    the owner of a detached start (the planner's start reaper) once the
+    start's outcome is durable: a verified start or a proven never,
+    never an outer timeout (D-146). Same contract as
+    _clear_launch_intent: never fsynced, never raises — residue only
+    degrades 'never' to 'unknown' (fail closed)."""
+    if data_dir is None:
+        return
+    try:
+        os.unlink(os.path.join(data_dir, "launch-intents",
+                               f"{attempt_id}.json"))
+    except OSError:
+        pass
+
+
+def _probe_start_evidence(runner, attempt_id):
+    """Sample the start-activity registry around runner.probe() so the
+    'never' corroboration can bind the evidence to the sample window
+    (AC-S3/F2): a start live at either edge, or one that began AND
+    finished inside it, makes 'never' untrusted."""
+    before = _start_activity(attempt_id)
+    probe = "unknown"
+    if runner is not None and hasattr(runner, "probe"):
+        try:
+            probe = runner.probe(attempt_id)
+        except Exception:
+            probe = "unknown"
+    return probe, before, _start_activity(attempt_id)
+
+
+def _corroborate_never(conn, runner, attempt_id, probe, before, after):
+    """D-146: 'never' is release evidence ONLY when corroborated —
+    a durable handle outranks it ('launched': the spawn landed), and a
+    surviving scheduler-side launch intent or any start activity inside
+    the sample/decision window makes it 'unknown'. The runner's own
+    intent is already folded into probe(): a residue there returns
+    'unknown', never 'never'."""
+    if probe != "never":
+        return probe
+    handle_for = getattr(runner, "handle_for", None)
+    if handle_for is not None:
+        try:
+            if handle_for(attempt_id) is not None:
+                return "launched"
+        except Exception:
+            pass
+    if _launch_intent_exists(conn, attempt_id):
+        return "unknown"
+    if (before[0] or after != before
+            or _start_activity(attempt_id) != after):
+        return "unknown"
+    return "never"
+
+
 def launch(conn, runner, attempt, *, now=None):
-    """Persisted intent → authority re-check → runner.start → fenced
-    claim. The reservation's fence and state are re-validated right
-    before the spawn and again at the claim: a stop/handoff racing the
+    """Durable launch intent → fenced re-check → runner.start → fenced
+    claim (D-146 fence-before-probe): the intent is written and fsynced
+    BEFORE the pre-spawn authorization transaction, so a reconcile that
+    first bumps the attempt's fence and then probes 'never' either sees
+    this intent and quarantines, or — when its bump committed first —
+    makes this start's authority re-check fail and the intent is
+    removed. Either the start sees the bump and aborts, or reconcile
+    sees the intent and quarantines. The reservation's fence and state
+    are then re-validated at the claim: a stop/handoff racing the
     launch must never end with a resurrected 'running' attempt or an
     unmanaged child (§7.1)."""
     attempt_id = attempt["attempt_id"]
     try:
-        packet = _launch_packet(conn, attempt)
+        _write_launch_intent(conn, attempt_id)
     except Exception as e:
         _fail_launch(conn, attempt, str(e), now)
         return None
-    # AC-S3/F2: from the pre-spawn authorization through the end of the
-    # spawn call this attempt's start is in flight — a concurrent
-    # reconcile must not trust a 'never' probe (the spawn may still
-    # land). The flag ends the moment runner.start returns or raises:
-    # post-spawn resolution relies on real probe evidence again.
-    with track_start(attempt_id):
+    try:
+        try:
+            packet = _launch_packet(conn, attempt)
+        except Exception as e:
+            _fail_launch(conn, attempt, str(e), now)
+            return None
         with tx(conn):
             att = _attempt(conn, attempt_id)
             authorized = (att["state"] == "reserved"
@@ -544,12 +642,28 @@ def launch(conn, runner, attempt, *, now=None):
             # before the spawn — the stop path or a later reconcile
             # resolves it; no child exists to clean up
             return None
-        try:
-            handle = runner.start(packet)
-        except Exception as e:
-            start_error = e
-        else:
-            start_error = None
+        # AC-S3/F2: the spawn call is in flight — a concurrent reconcile
+        # must not trust a 'never' probe sampled now (the spawn may
+        # still land). The flag ends the moment runner.start returns or
+        # raises: post-spawn resolution relies on real probe evidence.
+        with track_start(attempt_id):
+            try:
+                handle = runner.start(packet)
+            except Exception as e:
+                start_error = e
+            else:
+                start_error = None
+    finally:
+        # D-146: discharge the durable intent only once this launch's
+        # spawn outcome is settled — a verified start (returned or
+        # raised with nothing left in flight) or a proven never. An
+        # outer timeout on a bounded wrapper leaves a detached start
+        # that can still spawn pre-outcome: the residue must survive so
+        # a foreign reconcile reads 'unknown', never 'never'. The
+        # abandoned start's owner (the planner's reaper) discharges it
+        # when the outcome lands.
+        if not _start_activity(attempt_id)[0]:
+            _clear_launch_intent(conn, attempt_id)
     if start_error is not None:
         _resolve_start_error(conn, runner, attempt, start_error, now)
         return None
@@ -619,33 +733,13 @@ def _resolve_start_error(conn, runner, attempt, err, now):
     quarantine anything else — the slots stay held until the child's
     fate is known."""
     attempt_id = attempt["attempt_id"]
-    # AC-S3/F2: bind the start-activity marker to the probe SAMPLE —
-    # any start live at either edge of the call, or any start that
-    # began and finished inside the window (the completed count moved),
-    # makes 'never' untrusted: the spawn may have landed between sample
-    # and consumption.
-    before = _start_activity(attempt_id)
-    probe = "unknown"
-    if hasattr(runner, "probe"):
-        try:
-            probe = runner.probe(attempt_id)
-        except Exception:
-            probe = "unknown"
-    after = _start_activity(attempt_id)
-    if probe == "never":
-        # corroborate 'never' at decision time: a spawn that landed
-        # leaves a live handle — evidence conflict, treat as launched
-        handle_for = getattr(runner, "handle_for", None)
-        stale = None
-        if handle_for is not None:
-            try:
-                stale = handle_for(attempt_id)
-            except Exception:
-                stale = None
-        if stale is not None:
-            probe = "launched"
-        elif before[0] or after != before:
-            probe = "unknown"
+    # AC-S3/F2 + D-146: bind the start-activity marker to the probe
+    # SAMPLE, then corroborate 'never' at decision time — a spawn that
+    # landed leaves a durable handle, a surviving launch intent or any
+    # start activity inside the window means the spawn may still land.
+    probe, before, after = _probe_start_evidence(runner, attempt_id)
+    probe = _corroborate_never(conn, runner, attempt_id, probe,
+                               before, after)
     if probe == "launched":
         handle_for = getattr(runner, "handle_for", None)
         handle = None
@@ -696,16 +790,29 @@ def _resolve_orphan(conn, runner, attempt, handle, now):
     inspect() to report a terminal status; when termination cannot be
     proven the attempt is quarantined and keeps its slots (§7.1)."""
     attempt_id = attempt["attempt_id"]
+    # a concurrent reconcile may already have adopted this very child:
+    # if the attempt is 'running' bound to this handle, the spawn is
+    # owned — cancelling it would kill a legitimately reattached child
+    att_now = _attempt(conn, attempt_id)
+    if (att_now["state"] == "running"
+            and att_now["external_handle"] == handle):
+        return
     try:
         runner.cancel(handle)
     except Exception:
         pass                          # cancel returning is not proof
     dead = _termination_verified(runner, handle)
     with tx(conn):
-        conn.execute(
+        cur = conn.execute(
             "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?"
             " AND state IN ('reserved','quarantined','stopped')",
             ("stopped" if dead else "quarantined", str(now), attempt_id))
+        if cur.rowcount == 0:
+            # resolved concurrently (e.g. reconcile reattached the same
+            # child to 'running'): that resolution owns the attempt —
+            # never release or re-bind slots under a state we did not
+            # transition
+            return
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=? AND status='pending'", (attempt_id,))
@@ -1619,20 +1726,37 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     rows = conn.execute(q, args).fetchall()
     for row in rows:
         runner = runners.get(row["runner"] or "fake")
-        # AC-S3/F2: bind start-activity to the probe SAMPLE — a start
-        # live at either edge of probe(), or one that begins and ends
-        # inside the window (the completed count moved), makes 'never'
-        # untrusted: the spawn may have landed between the sample and
-        # the decision transaction.
-        before = _start_activity(row["attempt_id"])
-        probe = "unknown"
-        if runner is not None:
-            try:
-                probe = runner.probe(row["attempt_id"])
-            except Exception:
-                probe = "unknown"
-        after = _start_activity(row["attempt_id"])
         handle_for = getattr(runner, "handle_for", None)
+        # D-146 fence-before-probe: FIRST mark the row reconciling by
+        # bumping the attempt's own fence inside one tx — BEFORE the
+        # probe is even sampled. A racing start then cannot pass its
+        # pre-spawn authority re-check (fence no longer current) nor its
+        # post-spawn claim: either it sees the bump and aborts, or its
+        # launch intent was already durable and the 'never'
+        # corroboration below reads it as 'unknown'. The bump also
+        # survives a coordinator crash mid-reconcile: the next pass
+        # reads the orphaned fence as stale and never reattaches it.
+        # `prior` is the pre-bump fence — the bump is OUR mark, not
+        # evidence of supersession, so staleness is judged against it.
+        marked = False
+        prior = bumped = None
+        with tx(conn):
+            att0 = _attempt(conn, row["attempt_id"])
+            if (att0["state"] in ("reserved", "quarantined")
+                    or (att0["state"] in ("running", "stopped")
+                        and att0["external_handle"] is None)):
+                cur = conn.execute(
+                    "INSERT INTO fences (attempt_id, created_at)"
+                    " VALUES (?, ?)", (row["attempt_id"], str(now)))
+                bumped = cur.lastrowid
+                conn.execute(
+                    "UPDATE attempts SET fence=? WHERE attempt_id=?",
+                    (bumped, row["attempt_id"]))
+                prior, marked = att0["fence"], True
+        if not marked:
+            continue                          # resolved concurrently
+        probe, before, after = _probe_start_evidence(
+            runner, row["attempt_id"])
         with tx(conn):
             att = _attempt(conn, row["attempt_id"])
             # INTEG-F9: pull any refs a sandboxed worker pushed into its
@@ -1646,32 +1770,26 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 "SELECT active_fence, status FROM tasks WHERE task_id=?"
                 " AND task_revision=?",
                 (att["task_id"], att["task_revision"])).fetchone()
-            stale = (task is None or task["active_fence"] != att["fence"]
+            stale = (task is None or task["active_fence"] != prior
                      or att["state"] in ("quarantined", "stopped"))
             resolvable = (att["state"] in ("reserved", "quarantined")
                           or (att["state"] in ("running", "stopped")
                               and att["external_handle"] is None))
             if not resolvable:
-                continue  # already resolved concurrently
-            if probe == "never":
-                # AC-S3/F2: corroborate 'never' at decision time — a
-                # spawn that landed leaves a live handle even though
-                # the sample said 'never': evidence conflict →
-                # 'launched'. Any start activity inside the sample/
-                # decision window (a live start at the sample, or the
-                # activity counts moving) makes 'never' untrusted.
-                stale_handle = None
-                if handle_for is not None:
-                    try:
-                        stale_handle = handle_for(att["attempt_id"])
-                    except Exception:
-                        stale_handle = None
-                now_activity = _start_activity(att["attempt_id"])
-                if stale_handle is not None:
-                    probe = "launched"
-                elif (before[0] or after != before
-                        or now_activity != after):
-                    probe = "unknown"
+                # resolved concurrently — drop our mark if it is still
+                # the value we wrote (a concurrent actor's own bump is
+                # left alone)
+                conn.execute(
+                    "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                    " AND fence=?", (prior, att["attempt_id"], bumped))
+                continue
+            # AC-S3/F2 + D-146: corroborate 'never' at decision time —
+            # a durable handle means the spawn landed ('launched'), a
+            # surviving scheduler-side launch intent or any start
+            # activity inside the sample/decision window means the
+            # spawn may still land ('unknown').
+            probe = _corroborate_never(
+                conn, runner, att["attempt_id"], probe, before, after)
             if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
@@ -1729,18 +1847,22 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 # its original deadline_at, and the overdue check with
                 # its bounded extension cap runs in the same tick's
                 # deadline-defaults step before the attempt is used.
+                # D-146: the pre-bump fence is restored with the state —
+                # submission authority returns exactly as it was, and
+                # only while our mark is still the fence on record.
                 conn.execute(
                     "UPDATE attempts SET state='running', external_handle=?,"
-                    " heartbeat_at=?, updated_at=?"
-                    " WHERE attempt_id=?",
-                    (handle, now, str(now), att["attempt_id"]))
+                    " heartbeat_at=?, updated_at=?, fence=?"
+                    " WHERE attempt_id=? AND fence=?",
+                    (handle, now, str(now), prior, att["attempt_id"],
+                     bumped))
                 conn.execute(
                     "UPDATE dispatch_intents SET status='launched'"
                     " WHERE attempt_id=?", (att["attempt_id"],))
                 conn.execute(
                     "UPDATE tasks SET status='in_progress' WHERE task_id=?"
                     " AND task_revision=? AND active_fence=?",
-                    (att["task_id"], att["task_revision"], att["fence"]))
+                    (att["task_id"], att["task_revision"], prior))
                 # D-139/F8: a launched planning attempt re-binds the
                 # worker hold (and any account hold) that was stripped
                 # while its fate was ambiguous — best effort, only

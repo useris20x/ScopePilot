@@ -20,6 +20,148 @@ OUTCOMES = ("completed", "needs_decision", "retryable_failure",
             "permanent_failure", "unknown")
 
 
+def _fsync_dir(path):
+    """fsync a directory so a just-created/removed entry in it is
+    durable across a crash (AC-S3). Fails CLOSED: an open/fsync error
+    propagates — a caller told its record is durable when the directory
+    was never synced would make spawn/handle decisions on false
+    evidence (a silently undurable 'durable' intent is worse than a
+    failed write)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _makedirs_durable(path):
+    """os.makedirs whose RESULT is durable: fsync every parent that
+    gained a new entry, so a freshly created directory chain itself
+    survives a crash — an fsynced file inside a non-durable directory
+    can still vanish with it (AC-S3 directory-creation durability)."""
+    path = os.path.abspath(path)
+    missing, d = [], path
+    while not os.path.isdir(d):
+        missing.append(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    os.makedirs(path, exist_ok=True)
+    for created in missing:
+        _fsync_dir(os.path.dirname(created))
+
+
+def _write_durable(path, text):
+    """Write `text` to `path` atomically AND fsynced (tmp file in the
+    target dir, fsync, rename, fsync dir): the record survives a
+    coordinator crash — the durability class AC-S3 start-intents and
+    durable handles need. Files are private (0600 via mkstemp)."""
+    d = os.path.dirname(path) or "."
+    _makedirs_durable(d)
+    fd, tmp = tempfile.mkstemp(
+        dir=d, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(d)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class IntentStore:
+    """AC-S3 durable start-intents: one fsynced marker file per
+    attempt_id, written BEFORE any possible spawn and removed only once
+    the durable handle exists or non-spawn is proven. A marker that
+    survives without a handle is the residue of a coordinator killed
+    mid-start — probe() must read it as 'unknown', never 'never'."""
+
+    def __init__(self, dir_path):
+        self.dir = dir_path
+
+    def _path(self, attempt_id):
+        return os.path.join(self.dir, f"{attempt_id}.json")
+
+    def exists(self, attempt_id):
+        return os.path.exists(self._path(attempt_id))
+
+    def write(self, attempt_id, kind, extra=None):
+        rec = {"attempt_id": attempt_id, "kind": kind}
+        if extra:
+            rec.update(extra)
+        _write_durable(self._path(attempt_id), json.dumps(rec))
+
+    def update(self, attempt_id, kind, extra=None):
+        """Rewrite an intent that already exists WITHOUT a new fsync:
+        the directory entry is already durable, so existence (the only
+        thing probe() reads) survives a crash regardless; the refreshed
+        content — e.g. the spawned pid — is enrichment for follow-up
+        tooling, and a torn update still leaves a valid 'unknown'
+        residue. This keeps the post-spawn critical path short."""
+        rec = {"attempt_id": attempt_id, "kind": kind}
+        if extra:
+            rec.update(extra)
+        try:
+            # r+ never creates: a file that is missing or unwritable
+            # falls back to the durable write path instead of leaving
+            # an unf synced new entry that a crash could silently lose
+            with open(self._path(attempt_id), "r+") as f:
+                f.seek(0)
+                f.write(json.dumps(rec))
+                f.truncate()
+        except OSError:
+            self.write(attempt_id, kind, extra=extra)
+
+    def clear(self, attempt_id):
+        # removal is not itself fsynced and never raises: a surviving
+        # intent is always safe — either the durable handle outranks it
+        # in probe(), or the residue degrades to 'unknown' and the
+        # reservation is held
+        try:
+            os.unlink(self._path(attempt_id))
+        except OSError:
+            pass
+
+
+def _probe_with_intents(runner, attempt_id):
+    """AC-S3 safe probe snapshot for runners whose durable evidence is
+    (handle rows in the state file, IntentStore markers). 'never' is
+    answered only for a STABLE empty sample: the intent is read on
+    both sides of the handle read, and the pair is re-sampled once
+    when the two intent reads disagree — a concurrent start that
+    published its durable handle and discharged a pre-existing intent
+    between the samples must not produce a false 'never' (which would
+    free the reservation under a possibly-live child). The remaining
+    bounded hole — a start that begins AND fully completes inside the
+    probe window — is closed by the caller's D-146 corroboration
+    (durable launch intent + start-activity fence), not by the
+    runner."""
+    launched = False
+    intent1 = intent2 = False
+    for _ in range(2):
+        intent1 = runner._intents.exists(attempt_id)
+        launched = any(h.get("attempt_id") == attempt_id
+                       for h in runner._load()["handles"].values())
+        intent2 = runner._intents.exists(attempt_id)
+        if launched or intent1 == intent2:
+            break
+    if launched:
+        return "launched"
+    if intent1 or intent2:
+        # residue at either edge — a surviving intent, a start that
+        # began mid-probe, or a discharge whose handle we still have
+        # not seen: ambiguous, never 'never'
+        return "unknown"
+    return "never" if os.path.exists(runner.state_path) else "unknown"
+
+
 def _pid_alive(pid) -> bool:
     """/proc state: zombies ("Z") report alive to kill(pid,0) — check the
     state char so a terminated child reads as exited."""
@@ -87,6 +229,7 @@ class FakeRunner:
 
     def __init__(self, state_path: str):
         self.state_path = state_path
+        self._intents = IntentStore(state_path + ".intents")
         self._fail_next_start = False
 
     # -- test controls -----------------------------------------------------
@@ -95,10 +238,15 @@ class FakeRunner:
 
     # -- runner contract ---------------------------------------------------
     def start(self, packet: dict) -> str:
+        attempt_id = packet["attempt_id"]
+        # AC-S3: durable intent BEFORE any spawn — a crash between this
+        # write and the durable handle leaves residue probe() must read
+        # as 'unknown', never 'never'
+        self._intents.write(attempt_id, "fake")
         if self._fail_next_start:
             self._fail_next_start = False
+            self._intents.clear(attempt_id)     # non-spawn proven
             raise RuntimeError("fake runner: injected start failure")
-        attempt_id = packet["attempt_id"]
         handle = f"fake-{attempt_id}"
         state = self._load()
         state["handles"][handle] = {
@@ -106,6 +254,7 @@ class FakeRunner:
             "packet_digest": packet.get("packet_digest"),
         }
         self._save(state)
+        self._intents.clear(attempt_id)         # durable handle exists
         return handle
 
     def inspect(self, handle: str) -> dict:
@@ -129,11 +278,10 @@ class FakeRunner:
         return {"outcome": outcome, "handle": handle}
 
     def probe(self, attempt_id: str) -> str:
-        """Reconciliation evidence: 'launched', 'never' or 'unknown'."""
-        for h in self._load()["handles"].values():
-            if h.get("attempt_id") == attempt_id:
-                return "launched"
-        return "never" if os.path.exists(self.state_path) else "unknown"
+        """Reconciliation evidence: 'launched', 'never' or 'unknown'.
+        The durable handle outranks even a stale surviving intent; an
+        intent without a handle is 'unknown' — never 'never' (AC-S3)."""
+        return _probe_with_intents(self, attempt_id)
 
     def handle_for(self, attempt_id: str):
         for handle, h in self._load()["handles"].items():
@@ -150,14 +298,29 @@ class FakeRunner:
             return {"handles": {}}
 
     def _save(self, state: dict) -> None:
-        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+        # fsynced file+dir so the handle is durable before the matching
+        # start-intent may be discharged (AC-S3 ordering); a durability
+        # failure propagates — fail closed, never claim a handle that
+        # a crash could silently drop
+        d = os.path.dirname(self.state_path) or "."
+        _makedirs_durable(d)
         fd, tmp = tempfile.mkstemp(
-            dir=os.path.dirname(self.state_path) or ".",
+            dir=d,
             prefix=os.path.basename(self.state_path) + ".",
             suffix=".tmp")
-        with os.fdopen(fd, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, self.state_path)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_path)
+            _fsync_dir(d)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 class LocalRunner:
@@ -170,6 +333,7 @@ class LocalRunner:
 
     def __init__(self, state_path: str):
         self.state_path = state_path
+        self._intents = IntentStore(state_path + ".intents")
 
     def _prompt(self, packet: dict) -> str:
         return (f"Task {packet.get('task_id', '?')} "
@@ -179,34 +343,67 @@ class LocalRunner:
                 f"git SHA and a worker report.")
 
     def start(self, packet: dict) -> str:
-        launcher = packet.get("launcher")
-        if not launcher:
-            raise RuntimeError("account has no launcher configured")
-        prompt = self._prompt(packet)
-        argv = []
-        packet_file = None
-        if "{packet_file}" in launcher:
-            fd, packet_file = tempfile.mkstemp(
-                dir=os.path.dirname(self.state_path) or ".",
-                prefix="packet-", suffix=".json", text=True)
-            with os.fdopen(fd, "w") as f:
-                f.write(json.dumps({"prompt": prompt, "packet": packet}))
-        for arg in shlex.split(launcher):
-            argv.append(arg.replace("{packet}", prompt)
-                        .replace("{packet_file}", packet_file or ""))
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-               "HOME": os.environ.get("HOME", "/tmp"),
-               "TERM": os.environ.get("TERM", "xterm"),
-               "SCOPEPILOT_PACKET": json.dumps(packet)}
-        proc = subprocess.Popen(
-            argv, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        handle = f"local-{packet['attempt_id']}"
+        attempt_id = packet["attempt_id"]
+        # AC-S3: durable intent BEFORE any spawn — a crash between this
+        # write and the durable handle leaves residue probe() must read
+        # as 'unknown', never 'never'
+        self._intents.write(attempt_id, "local")
+        try:
+            launcher = packet.get("launcher")
+            if not launcher:
+                raise RuntimeError("account has no launcher configured")
+            prompt = self._prompt(packet)
+            argv = []
+            packet_file = None
+            if "{packet_file}" in launcher:
+                fd, packet_file = tempfile.mkstemp(
+                    dir=os.path.dirname(self.state_path) or ".",
+                    prefix="packet-", suffix=".json", text=True)
+                with os.fdopen(fd, "w") as f:
+                    f.write(json.dumps(
+                        {"prompt": prompt, "packet": packet}))
+            for arg in shlex.split(launcher):
+                argv.append(arg.replace("{packet}", prompt)
+                            .replace("{packet_file}", packet_file or ""))
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "HOME": os.environ.get("HOME", "/tmp"),
+                   "TERM": os.environ.get("TERM", "xterm"),
+                   "SCOPEPILOT_PACKET": json.dumps(packet)}
+        except Exception:
+            # every failure BEFORE the spawn call proves no child
+            # exists — discharge the intent so probe may honestly
+            # answer 'never'
+            self._intents.clear(attempt_id)
+            raise
+        try:
+            proc = subprocess.Popen(
+                argv, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            # Popen's documented spawn-failure class (fork or exec
+            # failure surfaces via the errpipe protocol) provably
+            # leaves no child — non-spawn proven, intent discharged
+            self._intents.clear(attempt_id)
+            raise
+        except Exception:
+            # AMBIGUOUS: a non-OSError from Popen does not prove no
+            # child was spawned (a patched/wrapped Popen may raise
+            # after fork). The durable intent stays so probe() answers
+            # 'unknown' — a false 'never' would free the reservation
+            # under a possibly-live child. A harder death (SIGKILL,
+            # SystemExit) also leaves the intent as 'unknown' residue.
+            raise
+        # the child exists: re-bind the intent with its pid so residue
+        # from a crash before the durable handle identifies the orphan
+        self._intents.update(attempt_id, "local",
+                             extra={"pid": proc.pid})
+        handle = f"local-{attempt_id}"
         state = self._load()
         state["handles"][handle] = {
-            "attempt_id": packet["attempt_id"], "pid": proc.pid,
+            "attempt_id": attempt_id, "pid": proc.pid,
             "status": "running"}
         self._save(state)
+        self._intents.clear(attempt_id)         # durable handle exists
         return handle
 
     def _alive(self, pid):
@@ -239,12 +436,10 @@ class LocalRunner:
         return {"outcome": outcome, "handle": handle}
 
     def probe(self, attempt_id: str) -> str:
-        if not os.path.exists(self.state_path):
-            return "unknown"
-        for h in self._load()["handles"].values():
-            if h.get("attempt_id") == attempt_id:
-                return "launched"
-        return "never"
+        """Reconciliation evidence: 'launched', 'never' or 'unknown'.
+        The durable handle outranks even a stale surviving intent; an
+        intent without a handle is 'unknown' — never 'never' (AC-S3)."""
+        return _probe_with_intents(self, attempt_id)
 
     def handle_for(self, attempt_id: str):
         for handle, h in self._load()["handles"].items():
@@ -582,7 +777,17 @@ tmp = os.path.join(attempt_dir, ".exit_code.tmp")
 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     f.write(str(rc))
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, os.path.join(attempt_dir, "exit_code"))
+try:
+    dfd = os.open(attempt_dir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
 if rc < 0:
     signal.signal(-rc, signal.SIG_DFL)
     os.kill(os.getpid(), -rc)
@@ -667,7 +872,7 @@ class AcpxRunner:
             if not os.path.realpath(host_cap).startswith(
                     os.path.realpath(inbox) + os.sep):
                 cap = os.path.join(inbox, ".acpx-capture")
-                os.makedirs(cap, exist_ok=True)
+                _makedirs_durable(cap)
                 os.chmod(cap, 0o700)
                 env["ACPX_FAKE_CAPTURE"] = cap
         return env
@@ -729,9 +934,10 @@ class AcpxRunner:
         profile_home = os.path.join(account_dir, "home")
         attempts_dir = os.path.join(account_dir, "attempts")
         attempt_dir = os.path.join(attempts_dir, attempt_id)
+        intent_path = os.path.join(attempt_dir, "launching")
         for d in (self.profile_dir, account_dir, profile_home,
                   attempts_dir, attempt_dir):
-            os.makedirs(d, exist_ok=True)
+            _makedirs_durable(d)
             os.chmod(d, 0o700)
 
         try:
@@ -744,7 +950,7 @@ class AcpxRunner:
             # the worktree — prompt/answer go in <inbox>/attempt
             child_dir = os.path.join(inbox, "attempt")
             for d in (home, child_dir):
-                os.makedirs(d, exist_ok=True)
+                _makedirs_durable(d)
                 os.chmod(d, 0o700)
             self._seed_profile(profile_home, home)
             self._check_version(home)
@@ -772,11 +978,11 @@ class AcpxRunner:
                            "-f", prompt_file]
             argv = self._sandboxed(cwd, inbox, env, child_argv)
 
-            # launch acknowledgement on disk BEFORE the spawn: probe()
-            # treats a surviving attempt dir as ambiguous evidence and
-            # can never report 'never' for it (INTEG-F4)
-            self._write_private(
-                os.path.join(attempt_dir, "launching"),
+            # AC-S3: durable, fsynced start-intent BEFORE the spawn —
+            # probe() treats a surviving attempt dir as ambiguous
+            # evidence and can never report 'never' for it (INTEG-F4)
+            self._write_durable(
+                intent_path,
                 json.dumps({"attempt_id": attempt_id,
                             "account_id": account_id,
                             "session": session, "cwd": cwd,
@@ -794,20 +1000,45 @@ class AcpxRunner:
                    json.dumps(argv), json.dumps(list(_CLASS_SUBS)),
                    json.dumps(sorted(_SAFE_EXACT_TOKENS)),
                    json.dumps(sorted(_SAFE_JSON_KEYS))]
+        except Exception:
+            # every failure BEFORE the spawn call proves no supervisor
+            # exists — no attempt dir may survive to look like a live
+            # launch to probe()
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+            raise
+        try:
             with open(sup_err, "ab") as sef:
                 proc = subprocess.Popen(
                     sup, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=sef,
                     start_new_session=True, close_fds=True)
-        except Exception:
-            # nothing spawned (or spawn failed) — no attempt dir may
-            # survive to look like a live launch to probe()
+        except OSError:
+            # Popen's documented spawn-failure class (fork/exec failure
+            # via the errpipe protocol) provably leaves no supervisor —
+            # non-spawn proven, the residue may be dropped
             shutil.rmtree(attempt_dir, ignore_errors=True)
+            raise
+        except Exception:
+            # AMBIGUOUS: a non-OSError from Popen does not prove the
+            # supervisor was never spawned (a patched/wrapped Popen may
+            # raise after fork). Keep the durable intent and attempt
+            # dir so probe() answers 'unknown' and the reservation is
+            # held — never 'never' under a possibly-live child.
             raise
 
         handle = f"acpx-{attempt_id}"
         self._procs[handle] = proc
         ident = _proc_identity(proc.pid)
+        # AC-S3: the supervisor exists — re-bind the durable intent with
+        # its pid/identity so residue from a crash before the durable
+        # handle identifies the orphan for follow-up verification
+        self._write_durable(
+            intent_path,
+            json.dumps({"attempt_id": attempt_id,
+                        "account_id": account_id,
+                        "session": session, "cwd": cwd,
+                        "inbox": inbox, "pid": proc.pid,
+                        "proc_identity": list(ident) if ident else None}))
         with self._state_lock():
             state = self._load()
             state["handles"][handle] = {
@@ -823,6 +1054,14 @@ class AcpxRunner:
                 "status": "running"}
             self._save(state)
             os.chmod(self.state_path, 0o600)
+        # the durable handle exists: discharge the start-intent (AC-S3).
+        # Best effort — a stale intent can never mask the handle since
+        # probe() checks handles first.
+        try:
+            os.unlink(intent_path)
+            _fsync_dir(attempt_dir)
+        except OSError:
+            pass
         return handle
 
     def send_answer(self, handle: str, decision: str) -> None:
@@ -972,14 +1211,31 @@ class AcpxRunner:
         A handle record proves a launch; an attempt dir left on disk by
         a start that died after spawn (or before handles.json could be
         saved) is ambiguous evidence — 'unknown', never 'never'
-        (INTEG-F4)."""
-        for h in self._load()["handles"].values():
-            if h.get("attempt_id") == attempt_id:
-                if h.get("status") in ("running", "exited", "cancelled"):
-                    return "launched"
-                return "unknown"
-        if glob.glob(os.path.join(self.profile_dir, "*", "attempts",
-                                  attempt_id)):
+        (INTEG-F4). The residue is sampled on BOTH sides of the handle
+        read and the pair re-sampled once when they disagree, so a
+        start that published its durable handle and removed its
+        attempt dir between the samples cannot produce a false 'never'
+        (AC-S3)."""
+        verdict = None
+        residue1 = residue2 = False
+        for _ in range(2):
+            residue1 = bool(glob.glob(os.path.join(
+                self.profile_dir, "*", "attempts", attempt_id)))
+            for h in self._load()["handles"].values():
+                if h.get("attempt_id") == attempt_id:
+                    verdict = ("launched" if h.get("status") in
+                               ("running", "exited", "cancelled")
+                               else "unknown")
+                    break
+            else:
+                verdict = None
+            residue2 = bool(glob.glob(os.path.join(
+                self.profile_dir, "*", "attempts", attempt_id)))
+            if verdict or residue1 == residue2:
+                break
+        if verdict:
+            return verdict
+        if residue1 or residue2:
             return "unknown"
         return "never" if os.path.exists(self.state_path) else "unknown"
 
@@ -995,7 +1251,7 @@ class AcpxRunner:
         """Serializes load-modify-save on handles.json so concurrent
         runners sharing one profile_dir cannot lose or corrupt each
         other's records."""
-        os.makedirs(self.profile_dir, exist_ok=True)
+        _makedirs_durable(self.profile_dir)
         with open(self._lock_path, "a") as f:
             os.chmod(self._lock_path, 0o600)
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -1064,7 +1320,7 @@ class AcpxRunner:
                 f"{attempt_id}.git"))
             inbox = (candidate if os.path.isdir(candidate)
                      else os.path.join(attempt_dir, "inbox"))
-        os.makedirs(inbox, exist_ok=True)
+        _makedirs_durable(inbox)
         os.chmod(inbox, 0o700)
         return os.path.realpath(inbox)
 
@@ -1156,6 +1412,7 @@ class AcpxRunner:
 
     _load = FakeRunner._load
     _save = FakeRunner._save
+    _write_durable = staticmethod(_write_durable)
 
 
 RUNNERS = {"fake": FakeRunner, "acpx": AcpxRunner, "local": LocalRunner}

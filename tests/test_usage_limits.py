@@ -114,7 +114,7 @@ def test_localrunner_packet_file_placeholder(env):
     handle = runner.start({
         "attempt_id": "atp", "task_id": "t1", "task_revision": 1,
         "base_sha": None, "allowed_paths": [],
-        "launcher": "sleep 30 --file {packet_file}"})
+        "launcher": "python3 -c 'import time; time.sleep(30)' --file {packet_file}"})
     pid = runner.inspect(handle)["pid"]
     with open(f"/proc/{pid}/cmdline", "rb") as f:
         argv = f.read().decode().split("\0")

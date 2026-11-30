@@ -22,11 +22,12 @@ flight (scheduler.track_start/start_in_flight).
 import json
 import os
 import threading
+import time
 
 import pytest
 
 import helpers
-from scopepilot import gitops, scheduler
+from scopepilot import gitops, planner, scheduler
 from scopepilot.db import connect, tx
 from scopepilot.errors import Conflict
 from scopepilot.runners import FakeRunner
@@ -825,3 +826,429 @@ def test_ac_s3_inflight_launch_thread_reconciled_before_spawn(env):
         == "cancelled"
     assert helpers.free_account_slots(env, "arch-1") == 1
     assert _free_worker_slots(env) == 2
+
+
+# --- D-146: fence-before-probe interleavings -------------------------------
+#
+# The stale-probe protocol is a two-party interlock, tested
+# deterministically for BOTH orderings:
+#   A. reconcile's fence bump commits BEFORE the start's pre-spawn
+#      authority check -> the start sees the bump, aborts and removes
+#      its launch intent; the corroborated 'never' then releases.
+#   B. the start's durable intent exists BEFORE reconcile probes ->
+#      reconcile sees the intent, treats 'never' as 'unknown' and
+#      quarantines with BOTH holds.
+# Either the start sees the bump and aborts, or reconcile sees the
+# intent and quarantines — there is no interleaving that releases
+# under ambiguity.
+
+
+class _GatedProbeRunner(FakeRunner):
+    """D-146 double: probe() parks inside the call until released.
+    reconcile commits its reconciling mark (the attempt-fence bump)
+    BEFORE probe() is even entered, so probe_entered is exact evidence
+    the bump is durable while the launch below still runs."""
+
+    def __init__(self, state_path):
+        super().__init__(state_path)
+        self.probe_entered = threading.Event()
+        self.probe_release = threading.Event()
+
+    def probe(self, attempt_id):
+        self.probe_entered.set()
+        assert self.probe_release.wait(30), "test never released probe"
+        return super().probe(attempt_id)
+
+
+def test_ac_s3_reconcile_fence_bump_aborts_racing_launch(env):
+    """D-146 ordering A (reconcile first): the fence bump commits before
+    the probe is sampled, so a launch whose pre-spawn authority check
+    runs inside the probe window sees the bumped fence, aborts, removes
+    its launch intent and never spawns — the corroborated 'never' then
+    releases the reservation cleanly."""
+    _setup(env)
+    runner = _GatedProbeRunner(str(env.tmp_path / "runner.json"))
+    runner._save({"handles": {}})               # probe -> 'never'
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    report_box = {}
+
+    def do_reconcile():
+        conn2 = connect(env.data_dir)           # thread-owned conn
+        try:
+            report_box["r"] = scheduler.reconcile(
+                conn2, {"fake": runner}, now=env.clock.now())
+        finally:
+            conn2.close()
+
+    t = threading.Thread(target=do_reconcile, daemon=True)
+    t.start()
+    try:
+        assert runner.probe_entered.wait(10), "reconcile never probed"
+        # the reconciling mark is already durable: the attempt's fence
+        # no longer matches the task's active fence
+        att = helpers.attempt_row(env, aid)
+        task_row = helpers.task_row(env, "plan-architect")
+        assert att["state"] == "reserved"
+        assert att["fence"] != task_row["active_fence"]
+        # this start's authority re-check sees the bump, aborts and
+        # removes its intent — no spawn may reach the runner
+        assert scheduler.launch(env.conn, runner, attempt,
+                                now=env.clock.now()) is None
+        assert not scheduler._launch_intent_exists(env.conn, aid)
+        assert runner.handle_for(aid) is None
+    finally:
+        runner.probe_release.set()
+        t.join(15)
+    assert not t.is_alive(), "reconcile thread hung"
+    rep = report_box["r"]
+    assert aid in rep["released"]
+    assert aid not in rep["quarantined"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "abandoned"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_s3_launch_intent_residue_quarantines_probe_never(env):
+    """D-146 ordering B (start first): a durable scheduler-side launch
+    intent surviving without a handle — residue of a coordinator killed
+    mid-launch — is 'unknown' evidence even when the runner reports
+    'never': reconcile quarantines and keeps BOTH holds; once the
+    residue is discharged, the corroborated 'never' releases."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})           # probe -> 'never'
+    assert env.runner.probe(aid) == "never"
+    scheduler._write_launch_intent(env.conn, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["quarantined"]
+    assert aid not in rep["released"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "quarantined"
+    # the reconciling mark persists: a quarantined attempt holds no
+    # submission authority
+    assert att["fence"] != helpers.task_row(
+        env, "plan-architect")["active_fence"]
+    assert helpers.free_account_slots(env, "arch-1") == 0
+    assert _worker_slot(env, aid) is not None
+    # residue discharged: 'never' is corroborated and releases
+    scheduler._clear_launch_intent(env.conn, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["released"]
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_s3_runner_intent_residue_quarantines_probe(env):
+    """D-146 coordination with the runner intent implementation: the
+    runner's own durable start-intent — residue of a coordinator killed
+    inside runner.start — already makes probe() report 'unknown', so
+    reconcile quarantines and keeps BOTH holds until the residue is
+    discharged and 'never' is real evidence."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})
+    env.runner._intents.write(aid, "fake")
+    assert env.runner.probe(aid) == "unknown"
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["quarantined"]
+    assert aid not in rep["released"]
+    assert helpers.free_account_slots(env, "arch-1") == 0
+    assert _worker_slot(env, aid) is not None
+    env.runner._intents.clear(aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["released"]
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_s3_reattach_restores_pre_bump_fence(env):
+    """D-146: reconcile's fence bump is its own reconciling mark, not
+    supersession — a 'launched' reattach must restore the pre-bump
+    fence so submission authority returns exactly as authorized."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner.start({"attempt_id": aid})       # durable handle lands
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["reattached"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "running"
+    assert att["external_handle"] is not None
+    assert att["fence"] == helpers.task_row(
+        env, "plan-architect")["active_fence"]
+    assert helpers.free_account_slots(env, "arch-1") == 0
+    assert _worker_slot(env, aid) is not None
+
+
+def test_ac_s3_reconcile_mark_survives_simulated_crash(env):
+    """D-146: the reconciling mark is durable — a coordinator killed
+    between the bump and the probe leaves the attempt's fence orphaned
+    from the task's active fence, so the NEXT pass can never reattach
+    it as still-authorized: a 'launched' probe goes down the
+    cancel-verify path, never the reattach path."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    # simulate the crashed mark exactly as reconcile's first tx writes
+    # it: a fresh fence on the attempt, the task's active fence left
+    with tx(env.conn):
+        cur = env.conn.execute(
+            "INSERT INTO fences (attempt_id, created_at) VALUES (?, '')",
+            (aid,))
+        env.conn.execute(
+            "UPDATE attempts SET fence=? WHERE attempt_id=?",
+            (cur.lastrowid, aid))
+    env.runner.start({"attempt_id": aid})       # a child provably ran
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    # orphaned mark => stale => never reattach; the fake runner's
+    # cancel IS verified, so the superseded child is released dead
+    assert aid not in rep["reattached"]
+    assert aid in rep["released"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "stopped"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+# --- D-146 AC-S3: timed-out _PlanRunner.start and the durable launch ------
+# intent contract: never discharge on an outer timeout — only a verified
+# start or a proven never clears it.
+
+
+def _timed_out_wrapper(env, runner, cap=0.05, **kw):
+    """A _PlanRunner whose bound is already nearly gone: the inner
+    start is abandoned on a detached thread before it can finish."""
+    return planner._PlanRunner(
+        runner, "plan this", clock=env.clock,
+        deadline=env.clock.now() + cap, cap_seconds=cap,
+        result_file="scopepilot-plan.json",
+        data_dir=env.data_dir, **kw)
+
+
+def test_ac_s3_outer_timeout_keeps_launch_intent_and_both_holds(
+        env, monkeypatch):
+    """D-146/AC-S3 ordering, timed-out wrapper: _PlanRunner.start raises
+    its bound while the inner spawn is still in flight. scheduler.launch
+    must NOT clear the durable launch intent on that outer return — a
+    foreign coordinator (no access to this process's start registry)
+    reads durable 'unknown' evidence and keeps BOTH slots until the
+    outcome lands."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})           # bare probe -> 'never'
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig = env.runner.start
+
+    def delayed(packet):
+        entered.set()
+        assert proceed.wait(15)
+        return orig(packet)
+    env.runner.start = delayed
+    wrapped = _timed_out_wrapper(env, env.runner)
+    try:
+        assert scheduler.launch(env.conn, wrapped, attempt,
+                                now=env.clock.now()) is None
+        assert entered.wait(5)
+        att = helpers.attempt_row(env, aid)
+        assert att["state"] == "quarantined"
+        # the outer timeout did NOT discharge the durable scheduler
+        # intent — 'unknown' residue, never 'never'
+        assert scheduler._launch_intent_exists(env.conn, aid)
+        assert env.runner._intents.exists(aid)  # planted pre-thread
+        # foreign coordinator: the in-process start registry is
+        # invisible across a real restart — durable evidence only
+        monkeypatch.setattr(scheduler, "_start_activity",
+                            lambda _: (0, 0))
+        rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                  now=env.clock.now())
+        assert aid not in rep["released"]
+        assert helpers.attempt_row(env, aid)["state"] == "quarantined"
+        assert helpers.free_account_slots(env, "arch-1") == 0
+        assert _worker_slot(env, aid) is not None
+        assert _free_worker_slots(env) == 1
+    finally:
+        proceed.set()
+
+
+def test_ac_s3_reaper_discharges_intent_on_proven_never(env):
+    """D-146/AC-S3: the abandoned start's outcome is durable once its
+    thread finishes — for a proven non-spawn the reaper discharges the
+    scheduler launch intent, the corroborated 'never' is real evidence
+    again, and reconcile releases BOTH holds."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig = env.runner.start
+
+    def delayed_fail(packet):
+        entered.set()
+        assert proceed.wait(15)
+        env.runner.fail_next_start()            # proven non-spawn
+        return orig(packet)
+    env.runner.start = delayed_fail
+    wrapped = _timed_out_wrapper(env, env.runner)
+    try:
+        assert scheduler.launch(env.conn, wrapped, attempt,
+                                now=env.clock.now()) is None
+        assert entered.wait(5)
+        # residue survives while the inner start can still spawn
+        assert scheduler._launch_intent_exists(env.conn, aid)
+        assert helpers.attempt_row(env, aid)["state"] == "quarantined"
+        assert _worker_slot(env, aid) is not None
+    finally:
+        proceed.set()
+    # the start finishes with a proven non-spawn: the reaper
+    # discharges the launch intent — only a verified outcome may
+    deadline = time.monotonic() + 10
+    while (scheduler._launch_intent_exists(env.conn, aid)
+           and time.monotonic() < deadline):
+        time.sleep(0.02)
+    assert not scheduler._launch_intent_exists(env.conn, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["released"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "stopped"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_s3_verified_late_spawn_discharges_intent(env):
+    """D-146/AC-S3: the timed-out wrapper's inner spawn LANDS — the
+    reaper claims the late handle, cancel-verifies the child so it
+    cannot run untracked, and discharges the scheduler launch intent
+    (a verified start clears it). The superseded reservation is then
+    released on verified termination, both slots freed."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})
+    entered = threading.Event()
+    proceed = threading.Event()
+    orig = env.runner.start
+
+    def delayed(packet):
+        entered.set()
+        assert proceed.wait(15)
+        return orig(packet)
+    env.runner.start = delayed
+    wrapped = _timed_out_wrapper(env, env.runner)
+    try:
+        assert scheduler.launch(env.conn, wrapped, attempt,
+                                now=env.clock.now()) is None
+        assert entered.wait(5)
+        assert scheduler._launch_intent_exists(env.conn, aid)
+    finally:
+        proceed.set()
+    # the late spawn lands; the reaper claims and cancel-verifies it
+    # (fake 'cancelled' is terminal) and discharges the intent
+    deadline = time.monotonic() + 10
+    while (scheduler._launch_intent_exists(env.conn, aid)
+           and time.monotonic() < deadline):
+        time.sleep(0.02)
+    assert not scheduler._launch_intent_exists(env.conn, aid)
+    handle = env.runner.handle_for(aid)
+    assert handle is not None
+    assert env.runner.inspect(handle)["status"] == "cancelled"
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["released"]
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_s3_verified_start_discharges_intent_on_return(env):
+    """D-146 ordering, other side: a wrapped start that finishes inside
+    its bound is a verified start — launch discharges the intent on
+    return and the running attempt keeps BOTH holds."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    wrapped = planner._PlanRunner(
+        env.runner, "plan this", clock=env.clock,
+        deadline=env.clock.now() + 30, cap_seconds=30,
+        result_file="scopepilot-plan.json",
+        data_dir=env.data_dir)
+    handle = scheduler.launch(env.conn, wrapped, attempt,
+                              now=env.clock.now())
+    assert handle == f"fake-{aid}"
+    assert not scheduler._launch_intent_exists(env.conn, aid)
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "running"
+    assert helpers.free_account_slots(env, "arch-1") == 0
+    assert _worker_slot(env, aid) is not None
+
+
+def test_ac_s3_unscheduled_detached_start_keeps_durable_cover(
+        env, monkeypatch):
+    """D-146/AC-S3, the gap the outer-thread planting closes: the bound
+    fires while the detached start thread has not run AT ALL — under a
+    body-level intent plant there is no durable cover and a foreign
+    probe answers 'never' (release under a spawn that can still land).
+    The wrapper plants the runner intent AND the in-flight
+    registration in the calling thread BEFORE the thread exists, so
+    durable 'unknown' cover holds for the whole window."""
+    _setup(env)
+    task = _plan_task(env, "plan-architect", role="architect")
+    attempt, _ = _reserve(env, task)
+    aid = attempt["attempt_id"]
+    env.runner._save({"handles": {}})           # bare probe -> 'never'
+
+    class _NeverScheduled:
+        def __init__(self, target=None, args=(), daemon=None, **kw):
+            self._target = target
+            self._args = args
+        def start(self):
+            pass                            # scheduled, never runs
+        def join(self, timeout=None):
+            return                          # the bound fires at once
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(planner.threading, "Thread", _NeverScheduled)
+    wrapped = _timed_out_wrapper(env, env.runner)
+    try:
+        assert scheduler.launch(env.conn, wrapped, attempt,
+                                now=env.clock.now()) is None
+        # the intent was planted BEFORE the thread existed — durable
+        # 'unknown' cover with no reliance on scheduling
+        assert env.runner._intents.exists(aid)
+        assert env.runner.probe(aid) == "unknown"
+        assert scheduler._launch_intent_exists(env.conn, aid)
+        # foreign coordinator: durable evidence only
+        monkeypatch.setattr(scheduler, "_start_activity",
+                            lambda _: (0, 0))
+        rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                  now=env.clock.now())
+        assert aid not in rep["released"]
+        assert helpers.free_account_slots(env, "arch-1") == 0
+        assert _worker_slot(env, aid) is not None
+    finally:
+        # the never-run body leaks its outer-thread registration —
+        # clean the process-local registry entry for this attempt
+        with scheduler._start_lock:
+            scheduler._starts_in_flight.pop(aid, None)

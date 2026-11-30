@@ -1,10 +1,14 @@
-"""M5 planner tests (AC-1, AC-2; D-139 AC-R1..R3, AC-D1..D2, AC-P1,
+"""M5 planner tests (AC-1, AC-2; D-143 AC-R1..R3, AC-D1..D2, AC-P1,
 AC-S3).
 
-FakeRunner drives both role attempts. D-139 AC-R: each role 'agent'
-writes ONE strict JSON object to its per-attempt result file — the
-path is carried in the dispatch packet — and the collect stub then
-reports the terminal outcome; runner stdout/'output' is never used.
+FakeRunner drives both role attempts. D-143 AC-R: each role 'agent'
+writes ONE strict JSON object to its role's result file at the
+worktree root — scopepilot-plan.json / scopepilot-verdict.json —
+commits it and pushes to the per-attempt candidate ref through the
+attempt's push inbox; the collect stub then reports the terminal
+outcome. The planner accepts the candidate through
+scheduler.submit_candidate under the current fence and reads the file
+from canonical via git show; runner stdout/'output' is never used.
 
 D-43: plan role attempts are ordinary attempts — the planner reserves
 through scheduler.reserve and launches through scheduler.launch, so
@@ -66,6 +70,7 @@ def _finding(fid, severity="P1", rule="T-1 scope", status="open"):
 
 def _setup(env, project="p1", suffix=""):
     helpers.make_project(env, project)
+    gitops.init_canonical(f"{env.data_dir}/repos", project)
     helpers.make_account(env, f"arch-1{suffix}", pools=("architects",),
                          grants=[(project, "architect", "fake")])
     helpers.make_account(env, f"crit-1{suffix}", pools=("critics",),
@@ -92,35 +97,66 @@ def _handles(env):
         return {}
 
 
-def _result_paths(env):
-    """attempt_id -> the result_path its dispatch packet carried
-    (AC-R1). Wraps runner.start."""
-    paths = {}
+def _workdir(env, attempt_id):
+    return os.path.join(env.data_dir, "workdirs", attempt_id)
+
+
+def _result_files(env):
+    """attempt_id -> the result_file name its dispatch packet carried
+    (AC-R1). Wraps runner.start — collect runs inside the bounded
+    thread, so the role's file name must be captured here rather than
+    re-queried from the sqlite connection there."""
+    files = {}
     orig = env.runner.start
 
     def start(packet):
-        paths[packet["attempt_id"]] = packet["result_path"]
+        files[packet["attempt_id"]] = packet["result_file"]
         return orig(packet)
     env.runner.start = start
-    return paths
+    return files
 
 
-def _emit(env, paths, handle, text):
-    """The role 'agent' writes its result file BEFORE collect reports
-    the terminal outcome (AC-R1)."""
+def _push_result(env, files, handle, text):
+    """The role 'agent' (D-143): write the role's result file at the
+    worktree root, commit it and push to the per-attempt candidate ref
+    through the attempt's push inbox — BEFORE collect reports the
+    terminal outcome."""
     attempt_id = _handles(env)[handle]["attempt_id"]
-    with open(paths[attempt_id], "w") as f:
+    wd = _workdir(env, attempt_id)
+    name = files[attempt_id]
+    with open(os.path.join(wd, name), "w") as f:
         f.write(text)
+    gitops.git("add", name, cwd=wd)
+    gitops.git("-c", "user.email=t@t", "-c", "user.name=t",
+               "commit", "-m", "role result", cwd=wd)
+    gitops.git("push", "origin",
+               f"HEAD:{gitops.attempt_ref(attempt_id)}", cwd=wd)
+
+
+def _push_files(env, handle, files):
+    """Agent variant that pushes files OTHER than the role's result
+    file."""
+    attempt_id = _handles(env)[handle]["attempt_id"]
+    wd = _workdir(env, attempt_id)
+    for name, text in files.items():
+        with open(os.path.join(wd, name), "w") as f:
+            f.write(text)
+    gitops.git("add", "-A", cwd=wd)
+    gitops.git("-c", "user.email=t@t", "-c", "user.name=t",
+               "commit", "-m", "role result", cwd=wd)
+    gitops.git("push", "origin",
+               f"HEAD:{gitops.attempt_ref(attempt_id)}", cwd=wd)
 
 
 def _queued(env, *texts):
-    """FakeRunner fixture: each completed round's agent wrote exactly
-    one JSON object to its result file; stdout is never a channel."""
-    paths = _result_paths(env)
+    """FakeRunner fixture: each completed round's agent committed and
+    pushed its result file to the attempt ref; stdout is never a
+    channel."""
+    files = _result_files(env)
     it = iter(texts)
 
     def collect(handle):
-        _emit(env, paths, handle, next(it))
+        _push_result(env, files, handle, next(it))
         return {"outcome": "completed", "handle": handle}
     return collect
 
@@ -169,10 +205,10 @@ def _events(env, kind):
 def test_ac1_plan_passes_and_enqueues_tasks(env, tmp_path):
     """AC-1/AC-2: valid architect plan, PASS verdict -> tasks eligible;
     dep ordering is normalized so T-1 inserts before dependent T-2.
-    Plan rounds are ordinary attempts on the scheduler path (D-43) and
-    the critic packet carries the goal document (F6)."""
+    Plan rounds are ordinary attempts on the scheduler path (D-43), the
+    result contract is the pushed candidate commit (D-143), and the
+    critic packet carries the goal document (F6)."""
     _setup(env)
-    gitops.init_canonical(f"{env.data_dir}/repos", "p1")  # real repo
     plan = _plan_doc([_task("T-2", deps=("T-1",)),
                       _task("T-1", acs=("AC-a",))])
     env.runner.collect = _queued(env, json.dumps(plan),
@@ -193,13 +229,22 @@ def test_ac1_plan_passes_and_enqueues_tasks(env, tmp_path):
     assert v["subject_revision"] == "M1-r1"
     assert v["criteria_revision"] == "M1-r1"
     # plan rounds are ORDINARY attempts (D-43): real task rows claimed
-    # through reserve, digest-bound intents, launch claims recorded
+    # through reserve, digest-bound intents, launch claims recorded —
+    # and D-143: each round's candidate was accepted through
+    # submit_candidate before its result file was read
     roles = {r[0]: r for r in env.conn.execute(
         "SELECT role, task_id, state, packet_digest, fence FROM attempts")}
     assert set(roles) == {"architect", "critic"}
     for r in roles.values():
         assert r["state"] == "completed"
         assert r["packet_digest"] and r["fence"]
+    subs = {r[0]: r[1] for r in env.conn.execute(
+        "SELECT attempt_id, candidate_sha FROM submissions")}
+    assert set(subs) == {out["architect_attempt"],
+                         out["critic_attempt"]}
+    canon = os.path.join(env.data_dir, "repos", "p1.git")
+    for sha in subs.values():
+        assert gitops.has_commit(canon, sha)
     intents = {r[0]: r[1] for r in env.conn.execute(
         "SELECT attempt_id, status FROM dispatch_intents")}
     assert set(intents.values()) == {"launched"}
@@ -316,12 +361,14 @@ def test_goal_file_must_exist(env, tmp_path):
             data_dir=env.data_dir)
 
 
-# --- AC-R: result-file contract (D-139) ---------------------------------
+# --- AC-R: pushed-commit result contract (D-143) -------------------------
 
-def test_ac_r1_packet_carries_result_path_outside_repos(env, tmp_path):
-    """AC-R1: the packet carries a per-attempt result_path under the
-    coordinator data dir — outside every repo — and the prompt directs
-    the agent to write exactly one JSON object there."""
+def test_ac_r1_packet_carries_commit_push_contract(env, tmp_path):
+    """AC-R1 (D-143): the packet carries the role's result_file name and
+    the per-attempt candidate ref, and the prompt directs the agent to
+    write exactly one JSON object at the worktree root, commit it and
+    push to the attempt ref — inside the D-12 sandbox the worktree and
+    inbox are the only writable trees."""
     _setup(env)
     plan = _plan_doc([_task("T-1")])
     env.runner.collect = _queued(env, json.dumps(plan),
@@ -330,73 +377,64 @@ def test_ac_r1_packet_carries_result_path_outside_repos(env, tmp_path):
     out = _run(env, tmp_path)
     assert out["outcome"] == "planned"
     assert len(packets) == 2
-    results_dir = os.path.join(os.path.abspath(env.data_dir),
-                               "plan-results")
-    for i, pkt in enumerate(packets):
-        rp = pkt["result_path"]
-        assert os.path.dirname(rp) == results_dir
-        assert os.path.isabs(rp)
-        assert not any(seg in rp for seg in ("/repos/", "/workdirs/",
-                                             "/inbox/"))
-        assert rp.endswith(".json")
-        # the packet's own attempt owns the file
-        assert pkt["attempt_id"] in os.path.basename(rp)
-        # the prompt instructs the one-JSON-object contract
-        assert rp in pkt["prompt"]
+    for pkt, name in zip(packets, ("scopepilot-plan.json",
+                                   "scopepilot-verdict.json")):
+        assert pkt["result_file"] == name
+        ref = pkt["candidate_ref"]
+        assert ref == gitops.attempt_ref(pkt["attempt_id"])
+        assert "result_path" not in pkt
+        assert name in pkt["prompt"]
+        assert ref in pkt["prompt"] and "git push" in pkt["prompt"]
         assert "one JSON object" in pkt["prompt"]
+        # the workspace is the attempt's own clone
+        assert pkt["cwd"] == _workdir(env, pkt["attempt_id"])
     assert packets[0]["attempt_id"] == out["architect_attempt"]
     assert packets[1]["attempt_id"] == out["critic_attempt"]
 
 
-def test_ac_r2_result_file_unit(tmp_path):
-    """AC-R2 unit: _read_result_file bounds at 1 MiB, requires one
-    strict JSON object and schema validity; every defect is
+def test_ac_r2_result_blob_and_parse_unit(tmp_path):
+    """AC-R2 unit: _result_blob bounds git-show reads at 1 MiB and
+    fails closed on a missing file; _parse_result requires one strict
+    JSON object and schema validity — every defect is
     no_structured_output."""
-    missing = str(tmp_path / "none.json")
-    r = planner._read_result_file(missing, "critic")
-    assert r.error == "no_structured_output" and "missing" in r.detail
+    canon, _, seed = helpers.make_repo(tmp_path)
+    raw, bad = planner._result_blob(
+        canon, gitops.git("rev-parse", "staging", cwd=canon),
+        "scopepilot-verdict.json")
+    assert raw is None and bad == "result file missing"
 
-    empty = tmp_path / "empty.json"
-    empty.write_text("")
-    r = planner._read_result_file(str(empty), "critic")
+    big = helpers.push_candidate(
+        seed, "att-big",
+        {"scopepilot-verdict.json":
+         " " * (planner.RESULT_FILE_MAX_BYTES + 1)})
+    raw, bad = planner._result_blob(canon, big, "scopepilot-verdict.json")
+    assert raw is None and "MiB" in bad
+
+    sha = helpers.push_candidate(
+        seed, "att-ok", {"scopepilot-verdict.json":
+                         json.dumps(_verdict_doc())})
+    raw, bad = planner._result_blob(canon, sha, "scopepilot-verdict.json")
+    assert bad is None
+    r = planner._parse_result(raw, "critic")
+    assert r.ok and r.doc["verdict"] == "PASS"
+
+    r = planner._parse_result("", "critic")
     assert r.error == "no_structured_output" and "empty" in r.detail
-
-    big = tmp_path / "big.json"
-    big.write_bytes(b" " * (planner.RESULT_FILE_MAX_BYTES + 1))
-    r = planner._read_result_file(str(big), "critic")
-    assert r.error == "no_structured_output" and "MiB" in r.detail
-
-    prose = tmp_path / "prose.json"
-    prose.write_text('note: {"a": 1} trailing')
-    r = planner._read_result_file(str(prose), "critic")
+    r = planner._parse_result('note: {"a": 1} trailing', "critic")
     assert r.error == "no_structured_output"
     assert r.detail.startswith("not_json")
-
-    two = tmp_path / "two.json"
-    two.write_text('{"a": 1} {"b": 2}')
-    r = planner._read_result_file(str(two), "critic")
+    r = planner._parse_result('{"a": 1} {"b": 2}', "critic")
     assert r.error == "no_structured_output"
-
-    nonobj = tmp_path / "arr.json"
-    nonobj.write_text("[1, 2, 3]")
-    r = planner._read_result_file(str(nonobj), "critic")
+    r = planner._parse_result("[1, 2, 3]", "critic")
     assert r.error == "no_structured_output"
-
-    bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"schema_version": 1}))   # missing fields
-    r = planner._read_result_file(str(bad), "critic")
+    r = planner._parse_result(json.dumps({"schema_version": 1}), "critic")
     assert r.error == "no_structured_output"
     assert r.detail.startswith("schema_invalid")
-
-    ok = tmp_path / "ok.json"
-    ok.write_text(json.dumps(_verdict_doc()))
-    r = planner._read_result_file(str(ok), "critic")
-    assert r.ok and r.doc["verdict"] == "PASS"
 
 
 def test_ac_r2_stdout_output_is_never_a_channel(env, tmp_path):
     """AC-R1/R3: collect/inspect 'output' carrying a valid plan is
-    IGNORED — without a result file the round fails closed as
+    IGNORED — the agent pushed nothing, so the round fails closed as
     no_structured_output."""
     _setup(env)
     plan = _plan_doc([_task("T-1")])
@@ -409,45 +447,257 @@ def test_ac_r2_stdout_output_is_never_a_channel(env, tmp_path):
     out = _run(env, tmp_path)
     assert out["outcome"] == "failed" and out["stage"] == "architect"
     assert out["error"] == "no_structured_output"
+    assert "candidate ref missing" in out["detail"]
     assert helpers.task_row(env, "T-1") is None
     att = helpers.attempt_row(env, out["architect_attempt"])
     assert att["state"] == "failed"
 
 
 def test_ac_r2_oversize_result_file_fails_closed(env, tmp_path):
-    """AC-R2 integration: an agent writing past the 1 MiB bound fails
-    the round closed through the scheduler's own path."""
+    """AC-R2 integration: an agent pushing a result file past the 1 MiB
+    bound fails the round closed — the candidate was accepted, then
+    the attempt is failed explicitly."""
     _setup(env)
-    paths = _result_paths(env)
 
+    files = _result_files(env)
     def collect(handle):
-        att = _handles(env)[handle]["attempt_id"]
-        with open(paths[att], "w") as f:
-            f.write(" " * (planner.RESULT_FILE_MAX_BYTES + 1))
+        _push_result(env, files, handle,
+                     " " * (planner.RESULT_FILE_MAX_BYTES + 1))
         return {"outcome": "completed", "handle": handle}
     env.runner.collect = collect
     out = _run(env, tmp_path)
     assert out["outcome"] == "failed" and out["stage"] == "architect"
     assert out["error"] == "no_structured_output"
+    assert "MiB" in out["detail"]
     att = helpers.attempt_row(env, out["architect_attempt"])
     assert att["state"] == "failed"
     assert helpers.free_account_slots(env, "arch-1") == 1
 
 
-def test_ac_r3_missing_result_file_fails_attempt(env, tmp_path):
-    """AC-R3 integration: a completed round whose agent never wrote the
-    result file fails the attempt through the scheduler's own path —
-    no tasks, both slot classes released."""
+def test_ac_r3_missing_candidate_ref_fails_attempt(env, tmp_path):
+    """AC-R3 integration: a completed round whose agent never pushed to
+    the attempt ref fails the attempt through the scheduler's own
+    stop path — no tasks, both slot classes released."""
     _setup(env)
     env.runner.collect = lambda handle: {"outcome": "completed",
                                          "handle": handle}
     out = _run(env, tmp_path)
     assert out["outcome"] == "failed" and out["stage"] == "architect"
     assert out["error"] == "no_structured_output"
+    assert "candidate ref missing" in out["detail"]
     att = helpers.attempt_row(env, out["architect_attempt"])
     assert att["state"] == "failed"
     assert helpers.free_account_slots(env, "arch-1") == 1
     assert _free_worker_slots(env) == 2
+
+
+def test_ac_r3_missing_result_blob_fails_attempt(env, tmp_path):
+    """AC-R3 integration: the agent pushed a candidate commit WITHOUT
+    the result file — the ref is accepted, the blob read then fails
+    closed and the attempt is failed explicitly."""
+    _setup(env)
+
+    def collect(handle):
+        _push_files(env, handle, {"notes.txt": "no json here"})
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "failed" and out["stage"] == "architect"
+    assert out["error"] == "no_structured_output"
+    assert "result file missing" in out["detail"]
+    att = helpers.attempt_row(env, out["architect_attempt"])
+    assert att["state"] == "failed"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+
+
+def test_ac_r3_wrong_ref_name_is_missing(env, tmp_path):
+    """AC-R3 integration: a push to a different ref under the attempt
+    namespace is not the candidate — the documented ref is missing."""
+    _setup(env)
+    plan = _plan_doc([_task("T-1")])
+
+    def collect(handle):
+        attempt_id = _handles(env)[handle]["attempt_id"]
+        wd = _workdir(env, attempt_id)
+        with open(os.path.join(wd, "scopepilot-plan.json"), "w") as f:
+            f.write(json.dumps(plan))
+        gitops.git("add", "-A", cwd=wd)
+        gitops.git("-c", "user.email=t@t", "-c", "user.name=t",
+                   "commit", "-m", "role result", cwd=wd)
+        gitops.git("push", "origin",
+                   f"HEAD:refs/scopepilot/attempts/{attempt_id}/other",
+                   cwd=wd)
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "failed" and out["stage"] == "architect"
+    assert out["error"] == "no_structured_output"
+    assert "candidate ref missing" in out["detail"]
+    att = helpers.attempt_row(env, out["architect_attempt"])
+    assert att["state"] == "failed"
+
+
+def test_ac_r1_candidate_sha_inbox_is_authoritative(tmp_path):
+    """AC-R1 unit: _candidate_sha resolves the attempt's candidate from
+    the per-attempt INBOX — canonical only holds mirror copies, so a
+    stale canonical sha never wins; an inbox that lost a ref canonical
+    still holds is inconsistent and fails closed; nothing pushed fails
+    closed."""
+    canon, _, seed = helpers.make_repo(tmp_path)
+    ref = gitops.attempt_ref("att-1")
+    inbox = str(tmp_path / "inbox.git")
+    gitops.git("init", "--bare", inbox)
+
+    # host-side push: pre-receive would mirror into canonical — emulate
+    # by pushing to both, then advance the inbox alone (sandboxed push)
+    old = helpers.push_candidate(seed, "att-1", {"a.txt": "old"})
+    gitops.git("push", inbox, f"{old}:{ref}", cwd=seed)
+    new = helpers.push_candidate(seed, "att-1", {"a.txt": "new"})
+    gitops.git("push", inbox, f"+{new}:{ref}", cwd=seed)
+    # canonical still mirrors the first push only — stale
+    gitops.git("update-ref", ref, old, cwd=canon)
+    assert gitops.rev_parse_or_none(canon, ref) == old
+    sha, bad = planner._candidate_sha(canon, inbox, ref)
+    assert (sha, bad) == (new, None)
+
+    # the inbox lost the ref (sandboxed delete) while canonical's stale
+    # mirror survives — fail closed, never resurrect it
+    gitops.git("update-ref", "-d", ref, cwd=inbox)
+    sha, bad = planner._candidate_sha(canon, inbox, ref)
+    assert sha is None and "inconsistent" in bad
+
+    # neither holds the ref — nothing was pushed
+    gitops.git("update-ref", "-d", ref, cwd=canon)
+    sha, bad = planner._candidate_sha(canon, inbox, ref)
+    assert sha is None and "candidate ref missing" in bad
+
+    # no inbox bound at all: a host-side push already mirrored to
+    # canonical is the only evidence — accept it
+    sha, bad = planner._candidate_sha(
+        canon, str(tmp_path / "absent-inbox.git"), ref)
+    assert sha is None and "candidate ref missing" in bad
+    gitops.git("push", canon, f"{new}:{ref}", cwd=seed)
+    sha, bad = planner._candidate_sha(
+        canon, str(tmp_path / "absent-inbox.git"), ref)
+    assert (sha, bad) == (new, None)
+
+
+def test_ac_r1_latest_inbox_candidate_used_over_stale_canonical(
+        env, tmp_path):
+    """AC-R1/D-143 integration: a sandboxed second push advances the
+    attempt's inbox ref past the earlier canonical mirror — the round
+    accepts the LATEST inbox candidate under the current fence, never
+    the stale mirror, and the contract check runs on the new doc."""
+    _setup(env)
+    files = _result_files(env)
+    calls = []
+
+    def collect(handle):
+        attempt_id = _handles(env)[handle]["attempt_id"]
+        if not calls:
+            _push_result(env, files, handle,
+                         json.dumps(_plan_doc([_task("OLD")])))
+            hook = os.path.join(env.data_dir, "inbox",
+                                f"{attempt_id}.git", "hooks",
+                                "pre-receive")
+            os.unlink(hook)      # sandbox: canonical unmounted next push
+            _push_result(env, files, handle,
+                         json.dumps(_plan_doc([_task("NEW")])))
+        else:
+            _push_result(env, files, handle, json.dumps(_verdict_doc()))
+        calls.append(handle)
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "planned"
+    assert out["tasks_proposed"] == ["NEW"]
+    assert helpers.task_row(env, "NEW")["status"] == "eligible"
+    assert helpers.task_row(env, "OLD") is None
+    # the accepted submission is the inbox sha, re-mirrored to canonical
+    aid = out["architect_attempt"]
+    ref = gitops.attempt_ref(aid)
+    inbox = os.path.join(env.data_dir, "inbox", f"{aid}.git")
+    canon = os.path.join(env.data_dir, "repos", "p1.git")
+    sub = env.conn.execute(
+        "SELECT candidate_sha FROM submissions WHERE attempt_id=?",
+        (aid,)).fetchone()
+    inbox_sha = gitops.rev_parse_or_none(inbox, ref)
+    assert sub["candidate_sha"] == inbox_sha
+    assert gitops.rev_parse_or_none(canon, ref) == inbox_sha
+
+
+def test_ac_r3_stale_canonical_candidate_is_not_resurrected(
+        env, tmp_path):
+    """AC-R3 integration: the candidate ref vanished from the attempt's
+    inbox (a sandboxed ref delete canonical never saw) — the stale
+    canonical mirror must NOT be accepted; the round fails closed."""
+    _setup(env)
+    files = _result_files(env)
+
+    def collect(handle):
+        attempt_id = _handles(env)[handle]["attempt_id"]
+        _push_result(env, files, handle,
+                     json.dumps(_plan_doc([_task("OLD")])))
+        hook = os.path.join(env.data_dir, "inbox", f"{attempt_id}.git",
+                            "hooks", "pre-receive")
+        os.unlink(hook)          # sandbox: canonical unmounted on delete
+        gitops.git("push", "origin", f":{gitops.attempt_ref(attempt_id)}",
+                   cwd=_workdir(env, attempt_id))
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "failed" and out["stage"] == "architect"
+    assert out["error"] == "no_structured_output"
+    assert "inconsistent" in out["detail"]
+    assert helpers.task_row(env, "OLD") is None
+    att = helpers.attempt_row(env, out["architect_attempt"])
+    assert att["state"] == "failed"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM submissions").fetchone()[0] == 0
+
+
+def test_ac_r3_stale_fence_fails_attempt(env, tmp_path):
+    """AC-R3/D-143 integration: a valid pushed plan whose attempt fence
+    went stale before acceptance — submit_candidate raises, the
+    'running' attempt is failed through the scheduler's own stop path
+    and no task is created."""
+    _setup(env)
+    plan = _plan_doc([_task("T-1")])
+
+    files = _result_files(env)
+
+    def collect(handle):
+        _push_result(env, files, handle, json.dumps(plan))
+        # concurrent revocation: bump the task's active fence before
+        # the planner can accept the candidate — over a second
+        # connection since collect runs in the bounded worker thread
+        from scopepilot.db import connect
+        conn2 = connect(env.data_dir)
+        try:
+            attempt_id = _handles(env)[handle]["attempt_id"]
+            att = conn2.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?",
+                (attempt_id,)).fetchone()
+            scheduler._bump_task_fence(conn2, att["task_id"],
+                                       att["task_revision"],
+                                       env.clock.now())
+        finally:
+            conn2.close()
+        return {"outcome": "completed", "handle": handle}
+    env.runner.collect = collect
+    out = _run(env, tmp_path)
+    assert out["outcome"] == "failed" and out["stage"] == "architect"
+    assert out["error"] == "no_structured_output"
+    assert "submit_failed" in out["detail"]
+    assert helpers.task_row(env, "T-1") is None
+    att = helpers.attempt_row(env, out["architect_attempt"])
+    assert att["state"] == "failed"
+    assert helpers.free_account_slots(env, "arch-1") == 1
+    assert _free_worker_slots(env) == 2
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM submissions").fetchone()[0] == 0
 
 
 def test_ac_r3_contract_checks_unit(env):
@@ -618,13 +868,13 @@ def test_ac_d1_collect_over_budget_quarantines_and_holds(env, tmp_path):
     stays held unreviewed."""
     _setup(env)
     plan = _plan_doc([_task("T-1"), _task("T-2")])
-    paths = _result_paths(env)
     calls = []
 
+    files = _result_files(env)
     def collect(handle):
         calls.append(handle)
         if len(calls) == 1:
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         env.clock.advance(400)
         return {"outcome": "unknown"}
@@ -656,15 +906,15 @@ def test_ac_d2_late_terminal_result_is_ignored(env, tmp_path):
     logged, no verdict is recorded and every task stays ineligible."""
     _setup(env)
     plan = _plan_doc([_task("T-1"), _task("T-2")])
-    paths = _result_paths(env)
 
+    files = _result_files(env)
     def collect(handle):
         if not hasattr(collect, "done"):
             collect.done = True
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         env.clock.advance(400)
-        _emit(env, paths, handle, json.dumps(_verdict_doc()))
+        _push_result(env, files, handle, json.dumps(_verdict_doc()))
         return {"outcome": "completed", "handle": handle}
     env.runner.collect = collect
     out = _run(env, tmp_path)
@@ -709,14 +959,14 @@ def test_ac_d1_blocked_provider_call_times_out(env, tmp_path):
     and verified dead (slots released), tasks held."""
     _setup(env)
     plan = _plan_doc([_task("T-1")])
-    paths = _result_paths(env)
     blocker = threading.Event()
     calls = []
 
+    files = _result_files(env)
     def collect(handle):
         calls.append(handle)
         if len(calls) == 1:
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         blocker.wait(30)
         return {"outcome": "completed", "handle": handle}
@@ -743,14 +993,14 @@ def test_ac_d1_runner_calls_capped_by_policy_timeout(env, tmp_path):
         "UPDATE projects SET policy=? WHERE project_id='p1'",
         (json.dumps({"attempt_seconds_limit": 0.5}),))
     plan = _plan_doc([_task("T-1")])
-    paths = _result_paths(env)
     blocker = threading.Event()
     calls = []
 
+    files = _result_files(env)
     def collect(handle):
         calls.append(handle)
         if len(calls) == 1:
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         blocker.wait(60)
         return {"outcome": "completed", "handle": handle}
@@ -816,13 +1066,13 @@ def test_collect_exception_quarantines_and_holds(env, tmp_path):
     deferred."""
     _setup(env)
     plan = _plan_doc([_task("T-1"), _task("T-2")])
-    paths = _result_paths(env)
     calls = []
 
+    files = _result_files(env)
     def collect(handle):
         calls.append(handle)
         if len(calls) == 1:
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         raise RuntimeError("provider connection lost")
     env.runner.collect = collect
@@ -862,13 +1112,13 @@ def test_plan_approve_cannot_preempt_review(env, tmp_path):
     promote pending-review tasks — they were never 'proposed'."""
     _setup(env)
     plan = _plan_doc([_task("T-1"), _task("T-2")])
-    paths = _result_paths(env)
     approved = []
 
+    files = _result_files(env)
     def collect(handle):
         if not hasattr(collect, "done"):
             collect.done = True
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         # concurrent approval mid-review over a second connection
         # (collect runs in the bounded worker thread): no 'proposed'
@@ -881,7 +1131,7 @@ def test_plan_approve_cannot_preempt_review(env, tmp_path):
                 now=env.clock.now()))
         finally:
             conn2.close()
-        _emit(env, paths, handle, json.dumps(_verdict_doc()))
+        _push_result(env, files, handle, json.dumps(_verdict_doc()))
         return {"outcome": "completed", "handle": handle}
     env.runner.collect = collect
     out = _run(env, tmp_path)
@@ -1031,20 +1281,74 @@ def test_ac_s3_reconcile_during_in_flight_start_holds_slots(env, tmp_path):
     assert _free_worker_slots(env) == 2
 
 
+def test_ac_s3_in_flight_start_leaves_durable_intent_for_foreign_reconcile(
+        env, tmp_path, monkeypatch):
+    """AC-S3/F2: a start abandoned in flight leaves a DURABLE intent —
+    a reconcile that cannot see this process's in-flight registry (a
+    different coordinator process after a real restart) reads 'unknown'
+    from the marker, never 'never', so it cannot release the
+    reservation before the late spawn lands."""
+    _setup(env)
+    with open(env.runner.state_path, "w") as f:
+        json.dump({"handles": {}}, f)     # bare probe could say 'never'
+    gate = threading.Event()
+    orig_start = env.runner.start
+
+    def start(packet):
+        gate.wait(30)
+        return orig_start(packet)
+    env.runner.start = start
+    try:
+        out = _run(env, tmp_path, budget_seconds=0.3, poll_seconds=0.01)
+        assert out["error"] == "launch_quarantined"
+        att = helpers.attempt_row(env, out["architect_attempt"])
+        assert att["state"] == "quarantined"
+        aid = att["attempt_id"]
+        # the durable marker is in place even though the runner's own
+        # start() has not reached its own intent write
+        assert env.runner._intents.exists(aid)
+        assert env.runner.probe(aid) == "unknown"
+        # foreign reconcile: no in-process start registry
+        monkeypatch.setattr(scheduler, "_start_activity",
+                            lambda _: (0, 0))
+        rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                  now=env.clock.now())
+        assert aid not in rep["released"]
+        assert helpers.free_account_slots(env, "arch-1") == 0
+        assert _free_worker_slots(env) == 1
+    finally:
+        gate.set()
+    # the late spawn lands; the reaper claims and cancel-verifies it
+    deadline = time.monotonic() + 10
+    handles = {}
+    while time.monotonic() < deadline:
+        handles = _handles(env)
+        if handles and all(h["status"] == "cancelled"
+                           for h in handles.values()):
+            break
+        time.sleep(0.05)
+    assert handles and all(h["status"] == "cancelled"
+                           for h in handles.values())
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid in rep["released"]
+    assert helpers.free_account_slots(env, "arch-1") == 1
+
+
 def test_ac_s3_cancel_return_alone_is_not_proof(env, tmp_path):
     """AC-S3/F11: a cancel that returns successfully but leaves the
     child running is NOT termination evidence — the attempt stays
     quarantined with both slots until real evidence arrives."""
     _setup(env)
     plan = _plan_doc([_task("T-1")])
-    paths = _result_paths(env)
     calls = []
     real_cancel = env.runner.cancel
 
+    files = _result_files(env)
     def collect(handle):
         calls.append(handle)
         if len(calls) == 1:
-            _emit(env, paths, handle, json.dumps(plan))
+            _push_result(env, files, handle, json.dumps(plan))
             return {"outcome": "completed", "handle": handle}
         env.clock.advance(400)
         return {"outcome": "unknown"}
@@ -1240,10 +1544,9 @@ def test_acpx_adapter_accepts_plan_packet(env, tmp_path, monkeypatch):
     """A1: the scheduler-built dispatch packet for a plan role
     satisfies the real AcpxRunner contract — start/probe/cancel work
     with zero provider traffic (Popen and subprocess.run are faked),
-    the role prompt is the planner's (with the result-file directive),
-    and the packet carries result_path (AC-R1). Structured-output
-    extraction on the real adapter stays a live gap; this pins packet
-    + lifecycle compatibility."""
+    the role prompt is the planner's (with the D-143 commit/push
+    directive), and the packet carries result_file + candidate_ref
+    (AC-R1). This pins packet + lifecycle compatibility."""
     pytest.importorskip("scopepilot.sandbox")
     if not shutil.which("bwrap"):
         pytest.skip("bwrap not installed")
@@ -1280,10 +1583,10 @@ def test_acpx_adapter_accepts_plan_packet(env, tmp_path, monkeypatch):
     monkeypatch.setattr("scopepilot.runners.subprocess.run", fake_run)
     runner = AcpxRunner(str(tmp_path / "profiles"),
                         acpx_path="/bin/true")
-    rpath = str(tmp_path / "plan-results" / f"{attempt['attempt_id']}.json")
     pr = planner._PlanRunner(runner, "plan this", clock=env.clock,
                              deadline=env.clock.now() + 300,
-                             cap_seconds=None, result_path=rpath)
+                             cap_seconds=None,
+                             result_file="scopepilot-plan.json")
     handle = pr.start(packet)
     assert handle == f"acpx-{attempt['attempt_id']}"
     # the sandboxed child argv targets the packet's isolated cwd and
@@ -1293,12 +1596,15 @@ def test_acpx_adapter_accepts_plan_packet(env, tmp_path, monkeypatch):
     assert child_argv[child_argv.index("--cwd") + 1] == packet["cwd"]
     assert f"sp-arch-1-{attempt['attempt_id']}" in child_argv
     # the role prompt — not the generic worker instruction — was
-    # written for the child, with the result-file directive (AC-R1)
+    # written for the child, with the commit/push result directive
+    # (D-143 AC-R1)
     h = runner._load()["handles"][handle]
     with open(os.path.join(h["attempt_dir"], "prompt.txt")) as f:
         body = f.read()
     assert body.startswith("plan this")
-    assert rpath in body and "one JSON object" in body
+    assert "scopepilot-plan.json" in body
+    assert packet["candidate_ref"] in body and "git push" in body
+    assert "one JSON object" in body
     assert runner.probe(attempt["attempt_id"]) == "launched"
     runner.cancel(handle)                 # verified termination
     assert runner.collect(handle)["outcome"] == "permanent_failure"
@@ -1317,10 +1623,10 @@ def test_acpx_adapter_accepts_plan_packet(env, tmp_path, monkeypatch):
 def test_ac1_plan_cli_end_to_end(env, tmp_path, monkeypatch):
     """AC-1+AC-2+AC-R1 integration: `scopepilot plan P --goal-file F`
     through cli.main dispatches both role rounds on the fake backend,
-    the agents write their result files, and the task ships eligible.
-    A disposable canonical repo gives the packet a real workspace."""
+    the agents commit and push their result files to their attempt
+    refs, and the task ships eligible. A disposable canonical repo
+    gives the packet a real workspace."""
     _setup(env)
-    gitops.init_canonical(f"{env.data_dir}/repos", "p1")
     plan = _plan_doc([_task("T-1")])
     env.runner.collect = _queued(env, json.dumps(plan),
                                  json.dumps(_verdict_doc()))
@@ -1330,10 +1636,13 @@ def test_ac1_plan_cli_end_to_end(env, tmp_path, monkeypatch):
                    "--goal-file", _goal_file(tmp_path)])
     assert rc == 0
     assert helpers.task_row(env, "T-1")["status"] == "eligible"
-    # the result files were per-attempt, under the data dir, outside
-    # the canonical repo
-    rdir = os.path.join(env.data_dir, "plan-results")
-    assert len(os.listdir(rdir)) == 2
+    # each round's result arrived through its pushed candidate commit —
+    # accepted by submit_candidate, not a data-dir result file
+    subs = env.conn.execute(
+        "SELECT COUNT(*) FROM submissions").fetchone()[0]
+    assert subs == 2
+    assert not os.path.exists(
+        os.path.join(env.data_dir, "plan-results"))
 
 
 def test_plan_cli_run_subcommand_equivalent(env, tmp_path, monkeypatch):
