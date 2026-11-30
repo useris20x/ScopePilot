@@ -6,8 +6,9 @@ import re
 import shutil
 import sys
 
-from . import accounts, contracts, decisions, gates, gitops, handoff
-from . import milestone, policy, promotion, readiness, scheduler, verifier
+from . import accounts, ao_agent, contracts, decisions, gates, gitops
+from . import handoff, milestone, policy, promotion, readiness
+from . import scheduler, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -222,6 +223,34 @@ def main(argv=None):
     sp = sub.add_parser("restore")
     sp.add_argument("--from", dest="src", required=True)
 
+    sp = sub.add_parser("ao")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("status")
+    c.add_argument("project")
+    c = ssub.add_parser("spawn-worker")
+    c.add_argument("attempt_id")
+    c.add_argument("--project", default=None)
+    c.add_argument("--harness", default=None,
+                   help="AO harness (default: the enrolled account's "
+                        "harness; only claude-code/codex carry a "
+                        "documented per-session credential binding)")
+    c.add_argument("--account", default=None,
+                   help="ScopePilot account_id")
+    c.add_argument("--ao-account", default=None,
+                   help="AO subscription account id; may only confirm "
+                        "the account's enrolled credential_ref "
+                        "(claude-code/codex only)")
+    c = ssub.add_parser("resolve",
+                        help="operator resolution for a lock-held or "
+                             "quarantined-NULL AO attempt (D-58)")
+    c.add_argument("attempt_id")
+    g = c.add_mutually_exclusive_group(required=True)
+    g.add_argument("--session", dest="session_id", default=None,
+                   help="bind this verified novel AO session id")
+    g.add_argument("--none", action="store_true",
+                   help="the spawn produced no session — verify the "
+                        "listing is clean, then stop and release")
+
     sub.add_parser("reconcile")
     c = sub.add_parser("receipt")
     c.add_argument("--project", required=True)
@@ -329,6 +358,22 @@ def _dispatch(args, conn, clock):
             accounts.drain(conn, args.id, now=now)
             return {"account_id": args.id, "lifecycle": "draining"}
         if args.sub == "revoke":
+            # D-44/F7/D-58: revoke releases live attempts' slots inside
+            # accounts.revoke — ensure the AO sessions of this account's
+            # live attempts are dead first (recorded handle via
+            # kill+confirm; NULL-handle claimed attempts are an
+            # unresolved spawn → quarantine + refusal to `ao resolve`)
+            # so no release bypasses the kill+confirm contract or
+            # strands an orphan session. An unconfirmable kill aborts
+            # the revoke rather than freeing a live session's slots.
+            for r in conn.execute(
+                    "SELECT attempt_id FROM attempts WHERE account_id=?"
+                    " AND backend='ao'"
+                    " AND state IN ('reserved','running',"
+                    " 'waiting_decision','cancelling','quarantined')",
+                    (args.id,)):
+                ao_agent.ensure_no_live_session(
+                    conn, r["attempt_id"], now=now)
             accounts.revoke(conn, args.id, now=now)
             return {"account_id": args.id, "lifecycle": "revoked"}
         if args.sub == "enable":
@@ -416,6 +461,27 @@ def _dispatch(args, conn, clock):
 
     if args.cmd == "decision":
         if args.sub == "ask":
+            if not args.retain_execution:
+                # D-44/F7: stop_execution releases the latest live
+                # attempt of each affected task inside decisions.ask —
+                # kill that same attempt's AO session evidence first
+                # (mirroring ask's own selection so no other attempt's
+                # session is killed and no release bypasses the
+                # kill+confirm contract or strands an orphan session).
+                # An unconfirmable kill aborts the ask.
+                for task_id in args.task:
+                    r = conn.execute(
+                        "SELECT a.attempt_id, a.backend"
+                        " FROM attempts a JOIN tasks t"
+                        " ON a.task_id=t.task_id"
+                        " AND a.task_revision=t.task_revision"
+                        " WHERE t.task_id=? AND a.state IN"
+                        " ('reserved','running','quarantined')"
+                        " ORDER BY a.created_at DESC LIMIT 1",
+                        (task_id,)).fetchone()
+                    if r is not None and r["backend"] == "ao":
+                        ao_agent.ensure_no_live_session(
+                            conn, r["attempt_id"], now=now)
             qid = decisions.ask(
                 conn, project_id=args.project, decision_class=args.klass,
                 owner=args.owner, deadline=args.deadline,
@@ -438,9 +504,12 @@ def _dispatch(args, conn, clock):
     if args.cmd == "run" and args.sub == "start":
         scheduler.ensure_worker_slots(conn, args.worker_slots)
         scheduler.reconcile(conn, _all_runners(args), now=now)
-        return scheduler.dispatch_pass(
+        out = scheduler.dispatch_pass(
             conn, args.project, _all_runners(args), now=now,
             policy=policy.load_policy(args.policy))
+        out["ao_unaccounted"] = _ao_detect_all(
+            conn, now, project_id=args.project)
+        return out
 
     if args.cmd == "run" and args.sub == "status":
         out = scheduler.status(conn, args.project)
@@ -455,10 +524,18 @@ def _dispatch(args, conn, clock):
         return {"submission_id": sid}
 
     if args.cmd == "attempt" and args.sub == "stop":
-        scheduler.stop_attempt(conn, args.id, now=now)
+        # D-44: a recorded AO session is killed + confirmed via
+        # ao session ls before slots release; other attempts keep
+        # scheduler.stop_attempt semantics.
+        ao_agent.stop_session(conn, args.id, now=now)
         return {"attempt_id": args.id, "state": "stopped"}
 
     if args.cmd == "attempt" and args.sub == "handoff":
+        # D-44: handoff releases the source attempt's slots inside
+        # handoff.handoff — a recorded AO session must be killed and
+        # confirmed dead first, or the source quarantines and the
+        # handoff is refused.
+        ao_agent.ensure_session_dead(conn, args.id, now=now)
         return {"successor": handoff.handoff(
             conn, attempt_id=args.id, to_backend=args.backend,
             reason=args.reason, checkpoint_sha=args.checkpoint, now=now)}
@@ -508,7 +585,22 @@ def _dispatch(args, conn, clock):
         return {"restored": args.data_dir}
 
     if args.cmd == "reconcile":
-        return scheduler.reconcile(conn, _all_runners(args), now=now)
+        report = scheduler.reconcile(conn, _all_runners(args), now=now)
+        report["ao_unaccounted"] = _ao_detect_all(conn, now)
+        return report
+
+    if args.cmd == "ao":
+        if args.sub == "status":
+            return ao_agent.status(conn, args.project, now=now)
+        if args.sub == "spawn-worker":
+            return ao_agent.spawn_worker(
+                conn, args.attempt_id, project_id=args.project,
+                harness=args.harness, account_id=args.account,
+                ao_account=args.ao_account, now=now)
+        if args.sub == "resolve":
+            return ao_agent.resolve_attempt(
+                conn, args.attempt_id, session_id=args.session_id,
+                none=args.none, now=now)
 
     if args.cmd == "receipt":
         return [dict(r) for r in conn.execute(
@@ -527,6 +619,28 @@ def _all_runners(args):
     return {"fake": FakeRunner(f"{args.data_dir}/fake-runner.json"),
             "acpx": AcpxRunner(f"{args.data_dir}/profiles/acpx"),
             "local": LocalRunner(f"{args.data_dir}/local-runner.json")}
+
+
+def _ao_detect_all(conn, now, project_id=None):
+    """Unaccounted-session detection on every coordinator tick: scan
+    each project AO activity touches (ao-backend attempts) for live
+    sessions ScopePilot did not launch — warning-only alerts; the tick
+    never binds (D-58). Read-only ``ao session ls`` per project; an
+    unreachable daemon fails closed like every other ao call."""
+    q = "SELECT DISTINCT project_id FROM attempts WHERE backend='ao'"
+    if project_id:
+        q = f"SELECT project_id FROM ({q}) WHERE project_id=?"
+        args = (project_id,)
+    else:
+        q = f"SELECT project_id FROM ({q}) WHERE project_id IS NOT NULL"
+        args = ()
+    out = {}
+    for row in conn.execute(q, args).fetchall():
+        scan = ao_agent.detect_unaccounted_sessions(
+            conn, row["project_id"], now=now)
+        if scan["unaccounted"] or scan["bound"]:
+            out[row["project_id"]] = scan
+    return out
 
 
 # agent_id -> (binary, provider, harness, launcher template or None)

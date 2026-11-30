@@ -11,8 +11,10 @@ the project template, usage limits, the D-12 worker sandbox, the release
 scenario, plus M3 autopilot daemon, change-only alerts and full scheduler
 wiring (structured role output, failover, verification, critic pipeline,
 serial staging integration), M4 policy-as-data, quota probes and the
-spend guard, M5 multi-project scheduling, and the M6 owner channel
-(decision routing, notifications and milestone reports).**
+spend guard, M5 multi-project scheduling, the M6 owner channel
+(decision routing, notifications and milestone reports), and the M9 AO
+worker integration (`ao status|spawn-worker|resolve` behind
+flock-held spawn locks).**
 
 ## What it does
 
@@ -461,12 +463,102 @@ python3 -m scopepilot.autopilot --data-dir .scopepilot --project notes-b --inter
 - Full walkthrough of every command is in the repo history (`git log`)
 and exercised end-to-end by `tests/test_d_release.py` and `tests/test_m3_tick.py`.
 
+## Use ScopePilot with Orchestrator.inc workers
+
+AO 0.15.6 is the WORKER RUNTIME ONLY: ScopePilot launches supervised AO
+worker sessions while staying the system of record for contracts,
+dispatch, verification, gates and publish. There is no orchestrator
+mode — ScopePilot never writes AO project config (the old
+`ao enable`/`ao disable` surface and the packaged rules template are
+gone). ScopePilot workers spawned this way appear as ordinary AO
+sessions in their AO project. Requires the `ao` CLI (0.15.6 verified;
+set `AO_BIN` to point at a different binary — tests use a fake).
+
+```sh
+# cross-check recorded attempts against live AO sessions (read-only)
+python3 -m scopepilot --data-dir .scopepilot ao status my-project
+
+# spawn a supervised AO worker for a reserved ao-backend attempt
+python3 -m scopepilot --data-dir .scopepilot ao spawn-worker ATTEMPT_ID
+
+# operator resolution for a quarantined or spawn-lock-held attempt
+python3 -m scopepilot --data-dir .scopepilot ao resolve ATTEMPT_ID --session SESSION_ID
+python3 -m scopepilot --data-dir .scopepilot ao resolve ATTEMPT_ID --none
+```
+
+- `ao spawn-worker` maps a reserved `ao`-backend attempt with a current
+  fence to `ao spawn --project P --kind worker --harness H --branch
+  scopepilot/<attempt>/<base12> --base scopepilot/<attempt>-base
+  --name N --prompt <packet> --account <id>`. The attempt's verified
+  base ref is materialized first in the declared AO project repository
+  (`projects.policy["ao_repo_path"]`), and `--account` is exactly the
+  reserved account's enrolled `credential_ref` — AO 0.15.6 documents
+  per-session account binding for `claude-code`/`codex` only, so every
+  other harness is refused before spawn. Spawn stdout is never parsed:
+  the session id binds only from a post-spawn `ao session ls` diff
+  against a persisted pre-spawn snapshot — exactly ONE NEW live session
+  on the attempt's dedicated branch running the bound harness. Zero or
+  multiple new matches, an unreachable listing or a post-exec spawn
+  failure quarantines the attempt holding its slots.
+- `ao status` runs a read-only `ao session ls` and cross-checks it
+  against recorded attempt handles. The detection tick NEVER binds —
+  an unaccounted live session warns once (`ao.owner_alert`,
+  deduplicated per session id); only `ao spawn-worker`'s own post-spawn
+  listing or the operator's `ao resolve` records a session. A novel
+  session matching a spawn still resolving inside its window (lock
+  held) is pending, not warned.
+- `ao resolve ATTEMPT --session ID` verifies ID against a FRESH
+  listing — live, worker-role, on the attempt's dedicated branch and
+  harness, and absent from the persisted pre-spawn baseline — then
+  binds it, returning the attempt to `running` while its fence and
+  account stay current. `ao resolve ATTEMPT --none` requires ZERO
+  sessions on the attempt's branch in a fresh listing, then stops the
+  attempt and releases its slots — the only release path a
+  quarantined NULL-handle attempt has. While an AO attempt holds the
+  spawn lock or is quarantined without a recorded handle, every other
+  release path (`attempt stop`, `account revoke`, `attempt handoff`,
+  `decision ask`, `attempt submit`) refuses with a Conflict naming
+  `ao resolve`.
+- `attempt stop` on a recorded session is kill-then-confirm:
+  `ao session kill` must run and a fresh listing must show the session
+  gone before slots release; a failed kill or a still-live listing
+  quarantines, retaining slots.
+- Every `ao` call is an argv-list subprocess with a timeout — no shell,
+  no AO internals. Only three AO verbs are ever invoked: `spawn`,
+  `session ls`, `session kill`. A missing or failing `ao` is a clean
+  error; every ambiguous outcome quarantines rather than leaking an
+  untracked AO session.
+
+### Spawn-lock recovery and threat model
+
+At most one `ao spawn` per AO project is ever in flight: the
+reserved→running claim takes `flock(LOCK_EX)` on
+`<data>/locks/<project>.spawn.lock` in the same transaction, and the
+spawned `ao` child inherits the fd, so the kernel lock lives while
+EITHER the coordinator or the child lives. Recovery — `ao resolve`,
+the only path that frees a crashed spawn's lock — releases the row
+only when a non-blocking flock succeeds AND no recorded PID identity
+is positively seen alive. Anything unproven keeps the lock held; the
+design fails closed.
+
+A lock row written before the flock mechanism (no `flock_path`) is
+`legacy_unknown`: `ao status` reports it with a count and the operator
+action "manual investigation required; no automatic release" — it is
+never released automatically and `ao resolve` refuses it. The spawn
+lock directory must sit on a filesystem with reliable local flock
+semantics (ext2/3/4, XFS, tmpfs); anything else (NFS, FUSE, unknown)
+refuses the spawn with a clear error.
+
+Threat model: spawn-lock recovery protects against ACCIDENTAL faults
+only — a crashed or killed coordinator, a timed-out or orphaned `ao`
+child. Attackers with root or mount capability are out of scope.
+
 ## Tests
 
 ```sh
 python3 -m pytest tests/ -m "not live"   # everything non-live
 python3 -m pytest tests/ -m smoke        # S1 + live canary (skips unless enrolled)
-python3 -m pytest tests/ -m live         # acpx canary only
+python3 -m pytest tests/ -m live         # live canaries only
 ```
 
 Markers mirror spec §9: `smoke`, `unit`, `integration`, `live`.
@@ -480,10 +572,10 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
 
 ## Not done / caveats
 
-- The Orchestrator.inc (AO) runner is not implemented: `ao` 0.15.6 is
-  installed and its version is reported by `readiness`, but supervised
-  handoff remains operator-driven (spec §6.3; the AO runner is milestone
-  M2).
+- The Orchestrator.inc (AO) integration covers `ao status|spawn-worker|resolve`
+  against AO 0.15.6, but a supervised `AoRunner` backend handoff is still
+  pending: `run start` does not dispatch `ao` tasks; spawn them explicitly
+  with `ao spawn-worker`.
 - Verifier executes checks as the current uid with a scrubbed env
   (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
 - Live release evidence (real accounts, second-workstation AO handoff,

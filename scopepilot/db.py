@@ -4,6 +4,8 @@ import sqlite3
 import stat
 from contextlib import contextmanager
 
+from .errors import ScopePilotError
+
 DB_NAME = "scopepilot.db"
 
 SCHEMA_V1 = """
@@ -516,6 +518,51 @@ def _bind_legacy_holds(conn):
             (project_id, task, revision, question_id, project_id))
 
 
+SCHEMA_V10 = """
+-- D-58: at most one `ao spawn` per AO project in flight. The row is
+-- inserted in the same transaction as the reserved->running claim and
+-- deleted only when the post-spawn listing resolves (bind or
+-- quarantine) or the claim is undone. A crash leaves the row for the
+-- operator `ao resolve` path.
+CREATE TABLE ao_spawn_lock (
+    project_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+);
+"""
+
+SCHEMA_V11 = """
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_pid INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_start TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_start TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_stale INTEGER NOT NULL DEFAULT 0;
+"""
+
+# Historical migrations retain their columns so existing databases upgrade safely.
+# These old boot and timestamp fields are no longer used for recovery.
+SCHEMA_V12 = """
+ALTER TABLE ao_spawn_lock ADD COLUMN owner_pid_ns TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN spawn_pid_ns TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN boot_id TEXT;
+"""
+
+SCHEMA_V13 = "ALTER TABLE ao_spawn_lock ADD COLUMN created_at TEXT;"
+SCHEMA_V14 = "ALTER TABLE ao_spawn_lock ADD COLUMN observed_boot_id TEXT;"
+
+SCHEMA_V15 = """
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_path TEXT;
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_dev INTEGER;
+ALTER TABLE ao_spawn_lock ADD COLUMN flock_ino INTEGER;
+"""
+
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
+              5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
+              9: SCHEMA_V9, 10: SCHEMA_V10, 11: SCHEMA_V11,
+              12: SCHEMA_V12, 13: SCHEMA_V13, 14: SCHEMA_V14,
+              15: SCHEMA_V15}
+
+
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:
     out = sqlite3.connect(dest_path)
     conn.backup(out)
@@ -533,13 +580,36 @@ def connect(data_dir: str) -> sqlite3.Connection:
     return conn
 
 
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,)).fetchone() is not None
+
+
 def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
     now = str(clock.now()) if clock else ""
+    applied = set()
+    if _table_exists(conn, "schema_migrations"):
+        applied = {r[0] for r in conn.execute(
+            "SELECT version FROM schema_migrations")}
+    # Pre-merge M9 databases recorded the ao_spawn_lock lineage at
+    # versions 6-11, which this combined lineage uses for the M6
+    # migrations (the ao lineage now sits at 10-15). Continuing would
+    # mark M6 versions applied that never ran, so refuse before any
+    # write: ao_spawn_lock present, the M6 v8 reports table absent and
+    # nothing recorded beyond v11 is the pre-merge signature.
+    if (_table_exists(conn, "ao_spawn_lock")
+            and not _table_exists(conn, "reports")
+            and max(applied, default=0) <= 11):
+        raise ScopePilotError(
+            "database was built with the pre-merge M9 schema numbering"
+            " (ao_spawn_lock recorded at versions 6-11, no reports"
+            " table): refusing to migrate so M6 versions 6-9 are not"
+            " misrecorded — rebuild or export the data first")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations"
         " (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
     )
-    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
     ran = []
     conn.execute("BEGIN IMMEDIATE")
     try:
