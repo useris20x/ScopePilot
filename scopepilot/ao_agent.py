@@ -75,8 +75,10 @@ commit 65dfabd449b9, ``--help`` evidence captured 2026-11-28):
   ``ao spawn --help`` flag list: ``--project`` selects the registered
   project, ``--kind`` the session role (worker|orchestrator),
   ``--harness`` the agent, ``--model`` the agent model override for
-  this session only (``--help`` 2026-11-28; AC-M1': the model the
-  spend gate authorized and reserve() pinned), ``--branch``
+  this session only (``--help`` 2026-11-28; AC-M1'/D-135: the concrete
+  model the spend gate authorized — the attempt's
+  ``dispatch.authorized`` record, matched on task identity),
+  ``--branch``
   must be a new branch, ``--base`` starts that branch from the named
   branch, ``--name`` is required (max 100 chars), ``--prompt`` is the
   initial prompt, ``--account`` selects a Claude Code/Codex
@@ -131,10 +133,10 @@ import time
 from . import accounts, gitops
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
-from .scheduler import (_account_active, _bump_task_fence,
-                        _ensure_quarantined_slots, _release_and_finish,
-                        _recycle_task_if_unclaimed, packet_digest,
-                        release_slots, stop_attempt)
+from .scheduler import (DEFAULT_DISPATCH_MODEL, _account_active,
+                        _bump_task_fence, _ensure_quarantined_slots,
+                        _release_and_finish, _recycle_task_if_unclaimed,
+                        packet_digest, release_slots, stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
 # (AO 0.15.6 --help: "Claude Code or Codex account id to start on").
@@ -635,23 +637,36 @@ def _normalize_credential_ref(ref):
     return (ref or "").strip()
 
 
-def _reserved_model(conn, attempt_id):
-    """The model the spend gate authorized and reserve() pinned for
-    this attempt (AC-M1', D-43/F7): read from the durable
-    ``attempt.reserved`` record reserve() wrote inside the reservation
-    transaction — the same value the packet digest bound. It is NEVER
-    re-read from ``tasks.account_selector`` at launch, so a post-reserve
-    selector edit cannot substitute a different model."""
+def _authorized_model(conn, att):
+    """The concrete model this attempt's dispatch was authorized with
+    (AC-M1', D-135/M9K-F1): the ``dispatch.authorized`` event
+    _reserve_gated wrote inside the reservation transaction — the same
+    authorization the packet digest and the projected-spend charge
+    bound. It must name THIS attempt's task_id and task_revision, so
+    an authorization recorded for a different task identity never arms
+    this launch. Returns None when the event is missing, unparseable
+    or bound to another task identity — and for the
+    DEFAULT_DISPATCH_MODEL classification, which names the account's
+    backend default, not a model ``--model`` can pass (AC-M2'). The
+    value is NEVER re-read from ``tasks.account_selector`` at launch,
+    so a post-reserve selector edit cannot substitute a different
+    model."""
     row = conn.execute(
-        "SELECT payload FROM events WHERE kind='attempt.reserved'"
+        "SELECT payload FROM events WHERE kind='dispatch.authorized'"
         " AND attempt_id=? ORDER BY event_id DESC LIMIT 1",
-        (attempt_id,)).fetchone()
+        (att["attempt_id"],)).fetchone()
     if row is None:
         return None
     try:
-        return json.loads(row["payload"]).get("model")
+        data = json.loads(row["payload"])
     except ValueError:
         return None
+    if (not isinstance(data, dict)
+            or data.get("task_id") != att["task_id"]
+            or data.get("task_revision") != att["task_revision"]):
+        return None
+    model = data.get("model")
+    return None if model == DEFAULT_DISPATCH_MODEL else model
 
 
 def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
@@ -687,14 +702,16 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
        eligibility + fence recheck runs in its own transaction — an
        account disabled or a fence bumped before or during the claim
        rolls the claim back instead of launching (F10).
-    5. Immediately before `ao spawn` runs, the reserve-pinned model is
-       validated: packet["model"] comes from the durable
-       ``attempt.reserved`` record (the value the spend gate
-       authorized and the packet digest bound, D-43/F7) — NEVER
-       re-read from the task's account_selector at launch (AC-M1'). A
-       missing/blank pin fails closed through _undo_claim BEFORE the
-       session snapshot: no model-less spawn and no silent fallback to
-       AO's default (AC-M2'). The live session ids are then
+    5. Immediately before `ao spawn` runs, the authorized model is
+       validated: packet["model"] comes from the attempt's durable
+       ``dispatch.authorized`` record — the concrete model the spend
+       gate authorized, matched on the attempt's task_id and
+       task_revision (D-135/M9K-F1) — NEVER re-read from the task's
+       account_selector at launch (AC-M1'). A missing event, a task
+       identity mismatch or a record naming no concrete model fails
+       closed through _undo_claim BEFORE the session snapshot: no
+       model-less spawn and no silent fallback to AO's default
+       (AC-M2'). The live session ids are then
        snapshotted with the documented read-only ``ao session ls``
        (D-44). A snapshot failure launches nothing — the claim is
        undone like a pre-exec failure. `ao spawn` then runs with the
@@ -797,10 +814,11 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
     branch = _worker_branch(target_id, starting_sha)
     name = f"scopepilot-{att['task_id']}-{target_id}"[:100]
 
-    # AC-M1' (D-43/F7): the launched model is the value the spend gate
-    # authorized and reserve() pinned — read from the durable
-    # attempt.reserved record, never re-read from task.account_selector.
-    model = _reserved_model(conn, target_id)
+    # AC-M1' (D-135/M9K-F1): the launched model is the concrete model
+    # the spend gate authorized for THIS dispatch — read from the
+    # attempt's durable dispatch.authorized record matched on
+    # task_id/task_revision, never re-read from task.account_selector.
+    model = _authorized_model(conn, att)
 
     packet = {
         "attempt_id": target_id,
@@ -903,22 +921,25 @@ def spawn_worker(conn, attempt_id, *, project_id=None, harness=None,
                         "post-claim eligibility failed", now)
             raise
 
-        # AC-M1'/M2' (D-43/F7): packet["model"] must be present — the
-        # model the spend gate authorized and reserve() pinned (read
-        # from the durable attempt.reserved record, never re-read from
-        # task.account_selector). A missing/blank pin fails closed
-        # through _undo_claim BEFORE the session snapshot and before
-        # `ao spawn` ever runs: no model-less spawn and no silent
-        # fallback to AO's default. Post-exec failures stay on the
-        # D-44 ambiguous→quarantine path.
+        # AC-M1'/M2' (D-135/M9K-F1): packet["model"] must be a concrete
+        # model — the one the spend gate authorized for this dispatch,
+        # read from the attempt's dispatch.authorized record matched on
+        # task_id/task_revision. A missing event, an authorization
+        # bound to a different task identity, or a record naming no
+        # concrete model (blank, or the backend-default classification)
+        # fails closed through _undo_claim BEFORE the session snapshot
+        # and before `ao spawn` ever runs: no model-less spawn and no
+        # silent fallback to AO's default. Post-exec failures stay on
+        # the D-44 ambiguous→quarantine path.
         if (not isinstance(packet["model"], str)
                 or not packet["model"].strip()):
             _undo_claim(conn, att, target_id,
-                        "attempt pins no model at reserve time "
-                        "(D-43/F7); refusing a model-less spawn", now)
+                        "attempt has no dispatch-authorized model "
+                        "(D-135/M9K-F1); refusing a model-less spawn",
+                        now)
             raise Conflict(
-                f"attempt {target_id} has no reserve-pinned model; "
-                "refusing to spawn without --model")
+                f"attempt {target_id} has no dispatch-authorized "
+                "model; refusing to spawn without --model")
 
         spawn_argv = ["spawn", "--project", ao_project, "--kind", "worker",
                       "--harness", chosen_harness, "--model",

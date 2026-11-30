@@ -485,9 +485,10 @@ def test_owner_report_events_migrate_into_report_rows(tmp_path, monkeypatch):
     from scopepilot.db import record_event
     record_event(conn, 'owner.report', 'coordinator', project_id='p',
                  payload=payload, now=2)
-    # The upgrade applies v8's report backfill and the later hold migration
-    # in one migration transaction; a second run is a no-op.
-    assert db.migrate(conn) == [8, 9]
+    # The upgrade applies v8's report backfill and the later migrations
+    # through the merged target in one migration transaction; a second
+    # run is a no-op.
+    assert db.migrate(conn) == list(range(8, 16))
     assert db.migrate(conn) == []
     row = conn.execute('SELECT * FROM reports').fetchone()
     assert row['project_id'] == 'p'
@@ -682,7 +683,7 @@ def test_migrated_reask_report_for_all_roles_and_superseded_revision(tmp_path, m
     conn.execute("INSERT INTO projects(project_id,owner,goal_revision,created_at) VALUES('p','o','g','1')")
     for rev, status in [(1, 'waiting'), (2, 'waiting')]:
         conn.execute("INSERT INTO tasks(task_id,task_revision,project_id,goal_revision,milestone_revision,outcome_id,role,backend,account_selector,status,created_at) VALUES('t',?,'p','g','M1','o',?,'fake','{}',?,'1')", (rev, role, status))
-    assert migrate(conn) == [9]
+    assert migrate(conn) == list(range(9, 16))
     reports.transitions(conn, 'p', now=2)
     reports.transitions(conn, 'p', now=3)
     rows = reports.list_reports(conn, project_id='p')

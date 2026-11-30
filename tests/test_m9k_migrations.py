@@ -15,6 +15,7 @@
 import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,22 @@ from scopepilot.db import connect, migrate
 from scopepilot.errors import ScopePilotError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _m6_db():
+    """AC-T1: load M6's own db.py as it stood at the accepted merge
+    base (50ca060 — the M6 line ending at v9) so the v9 fixture is
+    built by the real M6 migrate(), never a replay of the merged
+    MIGRATIONS dict. The module is self-contained (stdlib imports
+    only), so it execs standalone."""
+    src = subprocess.run(
+        ["git", "show", "50ca060:scopepilot/db.py"],
+        capture_output=True, text=True, cwd=str(REPO_ROOT),
+        check=True).stdout
+    mod = types.ModuleType("scopepilot_db_m6")
+    mod.__file__ = "<50ca060:scopepilot/db.py>"
+    exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+    return mod
 
 
 def _apply_schema(conn, versions):
@@ -154,14 +171,16 @@ def test_ac_i4_fresh_database_migrates_to_v15(tmp_path):
 
 @pytest.mark.unit
 def test_ac_i4_m6_v9_database_upgrades_rows_intact(tmp_path):
-    """AC-I4 (upgrade): a database the M6 line's migrate() brought to
-    v9 upgrades to v15 — only the ao lineage is appended — with its
-    rows intact."""
+    """AC-I4/AC-T1 (upgrade): a database the M6 line's OWN migrate()
+    brought to v9 — _bind_legacy_holds and all — upgrades to v15,
+    appending only the ao lineage, with its rows intact."""
     conn = connect(str(tmp_path / "data"))
-    _schema_table(conn)
-    _apply_schema(conn, range(1, 10))
-    db._bind_legacy_holds(conn)  # what M6 migrate() ran at v9
-    # live rows under the M6 schema
+    m6db = _m6_db()
+    # the genuine M6 migrate() builds the v9 fixture (AC-T1): versions
+    # 1-9 as the accepted M6 line applied them
+    assert m6db.migrate(conn, FakeClock()) == list(range(1, 10))
+    # representative live rows under the M6 schema — a project, a v8
+    # report row and a v9 hold row
     conn.execute(
         "INSERT INTO projects (project_id, owner, goal_revision,"
         " created_at) VALUES ('p1', 'o', 'G1', 't0')")
@@ -169,6 +188,16 @@ def test_ac_i4_m6_v9_database_upgrades_rows_intact(tmp_path):
         "INSERT INTO reports (project_id, milestone_revision,"
         " report_key, notification_id, text, created_at)"
         " VALUES ('p1', 'M1', 'k1', 'n1', 'report body', 't0')")
+    conn.execute(
+        "INSERT INTO tasks (task_id, task_revision, project_id,"
+        " goal_revision, milestone_revision, outcome_id, role, backend,"
+        " account_selector, status, created_at)"
+        " VALUES ('t1', 1, 'p1', 'G1', 'M1', 'O1', 'worker', 'fake',"
+        " '{}', 'waiting', 't0')")
+    conn.execute(
+        "INSERT INTO holds (project_id, task_id, task_revision,"
+        " revision_id, generation, created_at)"
+        " VALUES ('p1', 't1', 1, 't1:1', 1, 't0')")
     assert _versions(conn) == list(range(1, 10))
 
     assert migrate(conn, FakeClock()) == [10, 11, 12, 13, 14, 15]
@@ -181,6 +210,9 @@ def test_ac_i4_m6_v9_database_upgrades_rows_intact(tmp_path):
     assert conn.execute(
         "SELECT text FROM reports WHERE report_key='k1'"
     ).fetchone()[0] == "report body"
+    assert conn.execute(
+        "SELECT revision_id FROM holds WHERE task_id='t1'"
+    ).fetchone()[0] == "t1:1"
     assert migrate(conn, FakeClock()) == []  # still idempotent
     conn.close()
 

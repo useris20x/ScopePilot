@@ -98,21 +98,48 @@ def test_unknown_filesystem_refused(tmp_path, monkeypatch):
     conn.close()
 
 
-def test_migration_preserves_legacy_lock(tmp_path):
+def test_migration_refuses_pre_merge_m9_numbering(tmp_path):
+    """AC-I5: a database recorded under the pre-merge M9 numbering —
+    the ao_spawn_lock lineage at versions 6-11, no reports table — is
+    refused by migrate() with a clear error and NO write: the legacy
+    lock row survives untouched and no M6 version is misrecorded."""
     conn = db.connect(str(tmp_path))
     conn.execute('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)')
-    for version in range(1, 7):
-        for stmt in db.MIGRATIONS[version].split(';'):
+
+    def apply(version, recorded=None):
+        stmts = db.MIGRATIONS[version]
+        if isinstance(stmts, str):
+            stmts = stmts.split(';')
+        for stmt in stmts:
             if stmt.strip():
                 conn.execute(stmt)
-        conn.execute('INSERT INTO schema_migrations VALUES (?, ?)', (version, ''))
-    conn.execute("INSERT INTO ao_spawn_lock VALUES ('p', 'a', '1')")
-    assert db.migrate(conn) == [7, 8, 9, 10, 11]
+        conn.execute('INSERT INTO schema_migrations VALUES (?, ?)',
+                     (recorded if recorded is not None else version, ''))
+
+    for version in range(1, 6):
+        apply(version)
+    # the old M9 ao lineage was recorded at 6-11; its SQL now sits at
+    # the combined lineage's 10-15 unchanged
+    for version in range(10, 16):
+        apply(version, recorded=version - 4)
+    conn.execute("INSERT INTO ao_spawn_lock (project_id, attempt_id,"
+                 " claimed_at) VALUES ('p', 'a', '1')")
+    recorded = [r[0] for r in conn.execute(
+        'SELECT version FROM schema_migrations')]
+    assert recorded == list(range(1, 12))
+
+    with pytest.raises(ScopePilotError, match='pre-merge M9'):
+        db.migrate(conn)
+    # fail closed, no data change: the legacy lock row and the recorded
+    # versions are exactly as they were
     row = conn.execute('SELECT * FROM ao_spawn_lock').fetchone()
-    assert row['flock_path'] is None
-    with pytest.raises(Conflict, match='legacy_unknown'):
-        ao_agent._check_resolve_lock(row, 'a', 0)
-    assert db.migrate(conn) == []
+    assert (row['project_id'], row['attempt_id'],
+            row['claimed_at'], row['flock_path']) == ('p', 'a', '1', None)
+    assert [r[0] for r in conn.execute(
+        'SELECT version FROM schema_migrations')] == recorded
+    assert conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table'"
+        " AND name='reports'").fetchone() is None
     conn.close()
 
 

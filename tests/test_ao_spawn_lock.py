@@ -331,19 +331,19 @@ def test_revoke_lock_held_refuses(env, fake_ao, tmp_path):
 
 
 def test_decisions_ask_lock_held_refuses(env, fake_ao, tmp_path):
-    """D-58: `decision ask` (execution not retained) hits the atomic
-    release_slots guard inside its own transaction — the whole ask
-    rolls back: no decision row, attempt still running, lock held."""
+    """D-58: `decision ask` (execution not retained) refuses at the
+    unresolved-spawn contract in its CLI pre-pass — the attempt
+    quarantines retaining its slots and the lock, and no decision row
+    is recorded."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
     _lock_held_attempt(env, att_id)
-    with pytest.raises(Conflict) as excinfo:
-        decisions.ask(env.conn, project_id="p1", decision_class="owner",
-                      owner="pm", affected_tasks=["t1"],
-                      stop_execution=True, now=env.clock.now())
-    _assert_ao_resolve_conflict(excinfo, att_id)
-    assert tao.attempt(env, att_id)["state"] == "running"
+    assert cli.main(["--data-dir", env.data_dir,
+                     "decision", "ask", "--project", "p1",
+                     "--class", "design_flaw", "--owner", "pm",
+                     "--task", "t1"]) == 2
+    assert tao.attempt(env, att_id)["state"] == "quarantined"
     assert _lock_row(env.conn, attempt_id=att_id) is not None
     assert tao.free_slots(env, "a1") == 0
     assert env.conn.execute(
@@ -440,11 +440,12 @@ def test_quarantined_null_release_refusals(env, fake_ao, tmp_path):
         scheduler.release_slots(env.conn, att_id)
     _assert_ao_resolve_conflict(excinfo, att_id)
 
-    with pytest.raises(Conflict) as excinfo:
-        decisions.ask(env.conn, project_id="p1", decision_class="owner",
-                      owner="pm", affected_tasks=["t1"],
-                      stop_execution=True, now=env.clock.now())
-    _assert_ao_resolve_conflict(excinfo, att_id)
+    # `decision ask` (execution not retained) refuses at the same
+    # unresolved-spawn contract in its CLI pre-pass
+    assert cli.main(["--data-dir", env.data_dir,
+                     "decision", "ask", "--project", "p1",
+                     "--class", "design_flaw", "--owner", "pm",
+                     "--task", "t1"]) == 2
     assert tao.free_slots(env, "a1") == 0
 
 
@@ -684,18 +685,24 @@ def test_revoke_atomic_against_claim_guard(env, fake_ao, tmp_path):
 
 def test_retain_execution_parked_attempt_still_blocked(
         env, fake_ao, tmp_path):
-    """C3/F15: decisions.ask --retain-execution rewrites a
-    quarantined-NULL claimed attempt to waiting_decision — escaping
-    the quarantined predicate — but every later release path still
-    refuses: the spawn outcome is unresolved whatever state parked it."""
+    """C3/F15: decisions.ask --retain-execution parks a claimed
+    NULL-handle attempt to waiting_decision — escaping the quarantined
+    predicate — but once its spawn lock resolves every later release
+    path still refuses: the spawn outcome is unresolved whatever state
+    parked it."""
     head, _ = tao._ao_env(env, fake_ao, tmp_path)
     tao.make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = tao.reserve_attempt(env)
-    _quarantined_null_attempt(env, att_id)
-    qid = decisions.ask(env.conn, project_id="p1", decision_class="owner",
+    _lock_held_attempt(env, att_id)
+    qid = decisions.ask(env.conn, project_id="p1",
+                        decision_class="design_flaw",
                         owner="pm", affected_tasks=["t1"],
                         stop_execution=False, now=env.clock.now())
     assert qid
+    # the ask parked the claimed attempt; drop the lock row the way a
+    # resolved spawn would so the guard must key on the parked claim
+    env.conn.execute(
+        "DELETE FROM ao_spawn_lock WHERE attempt_id=?", (att_id,))
     att = tao.attempt(env, att_id)
     assert att["state"] == "waiting_decision"
     assert att["runner"] == "ao"
@@ -873,7 +880,7 @@ def test_no_snapshot_each_path_refuses_or_quarantines(
 
     # decisions.ask --retain-execution parks (no release); the parked
     # attempt still cannot submit — the release inside that tx refuses
-    decisions.ask(env.conn, project_id="p1", decision_class="owner",
+    decisions.ask(env.conn, project_id="p1", decision_class="design_flaw",
                   owner="pm", affected_tasks=["t1"],
                   stop_execution=False, now=env.clock.now())
     assert tao.attempt(env, att_id)["state"] == "waiting_decision"

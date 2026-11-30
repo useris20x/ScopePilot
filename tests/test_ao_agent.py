@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import helpers
 from scopepilot import accounts, ao_agent, gitops, scheduler
+from scopepilot import policy as policy_mod
 from scopepilot.db import record_event, tx
 from scopepilot.errors import Conflict, FenceError, ScopePilotError
 
@@ -245,12 +246,12 @@ FAKE_ACCOUNTS = [
 _SPAWNABLE_HARNESS_ACCOUNTS = {"claude-code": "device-claude",
                                "codex": "device-codex"}
 
-# The model make_ao_task's selector carries by default: reserve() pins
-# it into the durable attempt.reserved record (D-43/F7) and spawn_worker
-# passes it as `ao spawn --model` (AC-M1'). It is a model DECLARED free
-# in the packaged default policy.toml — sibling suites dispatching
-# through dispatch_pass must clear the spend gate's fail-closed
-# [models] check.
+# The model make_ao_task's selector carries by default: _reserve_gated
+# writes it into the attempt's durable dispatch.authorized record
+# (D-135/M9K-F1) and spawn_worker passes it as `ao spawn --model`
+# (AC-M1'). It is a model DECLARED free in the packaged default
+# policy.toml — the gated reserve path clears the spend gate's
+# fail-closed [models] check.
 _TEST_MODEL = "swe-2-high"
 
 # fake-daemon AO project id -> repository path, mirrored into
@@ -421,10 +422,12 @@ def make_account(env, account_id, *, harness="claude-code",
 
 def make_ao_task(env, task_id="t1", account="a1", *, backend="ao",
                  base_sha=None, model=_TEST_MODEL, project_id="p1"):
-    """AO-bound task whose selector carries a model — the value
-    reserve() pins into the durable attempt.reserved record
-    (AC-M1'). model=None leaves the selector model-less, the
-    missing-pin refusal shape AC-M2' exercises."""
+    """AO-bound task whose selector carries a model — the value the
+    spend gate authorizes and _reserve_gated writes into the attempt's
+    dispatch.authorized record (AC-M1'). model=None leaves the
+    selector model-less — authorized only under the backend-default
+    classification, the no-concrete-model refusal shape AC-M2'
+    exercises (D-135/M9K-F1)."""
     selector = helpers.exact(account)
     if model is not None:
         selector = {**selector, "model": model}
@@ -471,29 +474,52 @@ def insert_ao_attempt(env, attempt_id, *, task_id="t1", state="reserved",
             "UPDATE tasks SET status='reserved' WHERE task_id=?"
             " AND task_revision=1", (task_id,))
     # Every attempt went through reserve() conceptually — record the
-    # same attempt.reserved pin (AC-M1': spawn_worker reads the bound
-    # model from this durable record, never the selector at launch).
+    # same attempt.reserved pin and, for the admission shape a gated
+    # dispatch leaves, the dispatch.authorized record spawn_worker
+    # binds --model from (D-135/M9K-F1: matched on task identity).
     sel = env.conn.execute(
         "SELECT account_selector FROM tasks WHERE task_id=?"
         " AND task_revision=1", (task_id,)).fetchone()
+    sel_model = (json.loads(sel["account_selector"]).get("model")
+                 if sel is not None else None)
     record_event(
         env.conn, "attempt.reserved", "coordinator",
         project_id="p1", attempt_id=attempt_id,
         payload=json.dumps(
             {"account_id": account_id, "fence": fence,
-             "model": (json.loads(sel["account_selector"]).get("model")
-                       if sel is not None else None)}),
+             "model": sel_model}),
+        now=env.clock.now())
+    record_event(
+        env.conn, "dispatch.authorized", "coordinator",
+        project_id="p1", attempt_id=attempt_id,
+        payload=json.dumps(
+            {"model": (sel_model if sel_model is not None
+                       else scheduler.DEFAULT_DISPATCH_MODEL),
+             "projected_usd": 0.0,
+             "task_id": task_id, "task_revision": 1}),
         now=env.clock.now())
 
 
 def reserve_attempt(env, task_id="t1"):
-    """scheduler.reserve -> a real 'reserved' attempt holding slots,
-    fence and dispatch intent — the only admission shape AC-1 allows."""
+    """scheduler._reserve_gated -> a real 'reserved' attempt holding
+    slots, fence, dispatch intent and the per-attempt
+    'dispatch.authorized' record (D-135/M9K-F1): the gated path is the
+    only reservation that arms an AO spawn — a plain reserve() leaves
+    no authorization and never reaches exec."""
     _sync_ao_repos(env)
-    task = helpers.task_row(env, task_id)
+    task = env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id=?"
+        " ORDER BY task_revision DESC LIMIT 1", (task_id,)).fetchone()
+    policy = policy_mod.load_policy()
+    model = json.loads(task["account_selector"]).get("model")
+    if model is not None:
+        # tests pin arbitrary model names; declare the pin free so the
+        # real spend gate admits it
+        policy.models.setdefault(model, {"paid": False})
     with tx(env.conn):
-        att, reason = scheduler.reserve(env.conn, task,
-                                        now=env.clock.now())
+        att, reason, _model, _notify = scheduler._reserve_gated(
+            env.conn, policy, task, scheduler._cap_bucket(task["role"]),
+            env.clock.now(), None)
     assert att is not None, reason
     return att["attempt_id"]
 
@@ -1324,7 +1350,8 @@ def test_ac1_eligibility_blocks_drained_account(env, fake_ao, tmp_path):
 
 def test_acm1_spawn_argv_carries_bound_model(env, fake_ao, tmp_path):
     """AC-M1': `ao spawn` argv carries ``--model`` with the exact model
-    reserve() pinned — passed verbatim, exactly once."""
+    the dispatch.authorized record bound — passed verbatim, exactly
+    once."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head, model="gpt-6.1-terra")
     att_id = reserve_attempt(env)
@@ -1337,11 +1364,11 @@ def test_acm1_spawn_argv_carries_bound_model(env, fake_ao, tmp_path):
 
 def test_acm1_selector_changed_after_reserve_keeps_bound_model(
         env, fake_ao, tmp_path):
-    """AC-M1'/AC-M3': the launched model is bound at reserve() — a
+    """AC-M1'/AC-M3': the launched model is bound at dispatch — a
     post-reserve edit of the task's account_selector (a different
     model, even a different account) cannot substitute it: argv still
-    carries the pinned value, proving the selector is never re-read
-    at launch."""
+    carries the authorized value from the dispatch.authorized record,
+    proving the selector is never re-read at launch."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head, model="bound-model-7")
     att_id = reserve_attempt(env)
@@ -1360,8 +1387,10 @@ def test_acm1_selector_changed_after_reserve_keeps_bound_model(
 
 def test_acm2_missing_packet_model_refused_pre_exec(
         env, fake_ao, tmp_path):
-    """AC-M2': reserve() pinned no model (the selector named none) —
-    the spawn is refused through _undo_claim BEFORE the session
+    """AC-M2'/D-135: the dispatch authorized NO concrete model — the
+    selector named none, so dispatch.authorized records the
+    backend-default classification, which is no model ``--model`` can
+    pass. The spawn is refused through _undo_claim BEFORE the session
     snapshot and before `ao spawn` ever runs: the attempt returns to
     'reserved' holding its slots, the intent is abandoned, the spawn
     lock frees, and no model-less spawn or AO-default fallback
@@ -1394,6 +1423,85 @@ def test_acm2_missing_packet_model_refused_pre_exec(
     with pytest.raises(Conflict):
         ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
     assert attempt(env, att_id)["state"] == "reserved"
+    assert not fake_ao.calls()
+
+
+def test_acm2_ungated_reservation_refused_pre_exec(
+        env, fake_ao, tmp_path):
+    """AC-M2'/D-135: a reservation that never passed _reserve_gated
+    carries NO dispatch.authorized record — spawn_worker refuses
+    through _undo_claim before `ao spawn` ever runs, and `ao` is never
+    exec'd at all: the attempt stays 'reserved' holding its slots."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    task = helpers.task_row(env, "t1")
+    with tx(env.conn):
+        att, reason = scheduler.reserve(env.conn, task,
+                                        now=env.clock.now())
+    assert att is not None, reason
+    att_id = att["attempt_id"]
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert "model" in str(ei.value)
+    att = attempt(env, att_id)
+    assert att["state"] == "reserved"
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0
+    assert not fake_ao.calls()          # ao never exec'd
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+
+
+@pytest.mark.parametrize("payload", [
+    {"model": _TEST_MODEL, "projected_usd": 0.0,
+     "task_id": "t2", "task_revision": 1},
+    {"model": _TEST_MODEL, "projected_usd": 0.0,
+     "task_id": "t1", "task_revision": 99},
+])
+def test_acm2_authorization_bound_to_other_task_refused(
+        env, fake_ao, tmp_path, payload):
+    """AC-M1'/D-135: a dispatch.authorized record bound to a different
+    task_id or task_revision never arms this attempt — the spawn
+    refuses through _undo_claim before exec exactly like a missing
+    record."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    env.conn.execute(
+        "UPDATE events SET payload=? WHERE kind='dispatch.authorized'"
+        " AND attempt_id=?", (json.dumps(payload), att_id))
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert "model" in str(ei.value)
+    att = attempt(env, att_id)
+    assert att["state"] == "reserved"
+    assert att["external_handle"] is None
+    assert free_slots(env, "a1") == 0
+    assert not fake_ao.calls()
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+
+
+def test_acm2_authorization_without_model_refused(
+        env, fake_ao, tmp_path):
+    """AC-M2'/D-135: a dispatch.authorized record for this task that
+    carries no model refuses through _undo_claim before exec — the
+    event's presence alone never arms a spawn."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    env.conn.execute(
+        "UPDATE events SET payload=? WHERE kind='dispatch.authorized'"
+        " AND attempt_id=?",
+        (json.dumps({"projected_usd": 0.0, "task_id": "t1",
+                     "task_revision": 1}), att_id))
+    with pytest.raises(Conflict) as ei:
+        ao_agent.spawn_worker(env.conn, att_id, now=env.clock.now())
+    assert "model" in str(ei.value)
+    assert attempt(env, att_id)["state"] == "reserved"
+    assert free_slots(env, "a1") == 0
     assert not fake_ao.calls()
 
 
@@ -1437,9 +1545,9 @@ def test_acm2_postexec_empty_listing_never_undone(
 def test_acm3_spawn_worker_cli_records_bound_model_argv(
         env, fake_ao, tmp_path):
     """AC-M3': end to end through the real CLI — `scopepilot ao
-    spawn-worker` on a reserve()d attempt records `ao spawn` argv at
-    the fake daemon whose --model is the pinned value, and the packet
-    embedded in --prompt carries packet["model"]."""
+    spawn-worker` on a gated reserved attempt records `ao spawn` argv
+    at the fake daemon whose --model is the dispatch-authorized value,
+    and the packet embedded in --prompt carries packet["model"]."""
     from scopepilot import cli
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head, model="e2e-model-3")
@@ -1695,6 +1803,20 @@ def test_ac1_binding_retained_while_prior_attempt_live(
     make_ao_task(env, "t1", "a1", base_sha=head)
     insert_ao_attempt(env, "att-live", account_id="a2",
                       state=live_state, base_sha=head, fence=6)
+    # M6H's latest-revision invariant (D-135/M9K-TESTFIX): att-live
+    # parks on r1 — for live_state='reserved' its task claim flips r1
+    # to 'reserved' — while the fixture reserve claims r2, the only
+    # revision reserve() is allowed to touch
+    env.conn.execute(
+        "INSERT INTO tasks (task_id,task_revision,project_id,"
+        "goal_revision,milestone_revision,outcome_id,role,backend,"
+        "base_sha,allowed_paths,mandatory_checks,dependencies,"
+        "criterion_ids,account_selector,status,created_at)"
+        " SELECT task_id,2,project_id,goal_revision,milestone_revision,"
+        "outcome_id,role,backend,base_sha,allowed_paths,"
+        "mandatory_checks,dependencies,criterion_ids,account_selector,"
+        "'eligible',created_at FROM tasks"
+        " WHERE task_id='t1' AND task_revision=1")
     accounts.set_enabled(env.conn, "a2", False, now=env.clock.now())
     att_id = reserve_attempt(env)
     with pytest.raises(Conflict) as ei:
@@ -2569,8 +2691,8 @@ def test_d44_cli_revoke_refused_when_orphan_survives(
 def test_d44_cli_decision_ask_kills_only_latest_session(
         env, fake_ao, tmp_path):
     """D-44: `decision ask` (execution not retained) kills the AO
-    session of the latest live attempt decisions.ask will stop — and
-    no other task's session — before the release."""
+    session of the latest live attempt the ask will quarantine — and
+    no other task's session — before the park."""
     from scopepilot import cli
     att_id = _spawned_attempt(env, fake_ao, tmp_path)
     head = attempt(env, att_id)["base_sha"]
@@ -2583,9 +2705,9 @@ def test_d44_cli_decision_ask_kills_only_latest_session(
         " WHERE attempt_id='att-other'")
     assert cli.main(["--data-dir", env.data_dir,
                      "decision", "ask", "--project", "p1",
-                     "--class", "owner", "--owner", "pm",
+                     "--class", "design_flaw", "--owner", "pm",
                      "--task", "t1"]) == 0
-    assert attempt(env, att_id)["state"] == "stopped"
+    assert attempt(env, att_id)["state"] == "quarantined"
     assert attempt(env, "att-other")["state"] == "running"
     kills = [c for c in fake_ao.calls() if c[:2] == ["session", "kill"]]
     assert kills == [["session", "kill", "sess-abc123",
@@ -2650,18 +2772,19 @@ def test_d44_cli_decision_ask_inflight_quarantines(
     set_live_sessions(fake_ao, [])
     assert cli.main(["--data-dir", env.data_dir,
                      "decision", "ask", "--project", "p1",
-                     "--class", "owner", "--owner", "pm",
+                     "--class", "design_flaw", "--owner", "pm",
                      "--task", "t1"]) == 2
     att = attempt(env, att_id)
     assert att["state"] == "quarantined"
     assert free_slots(env, "a1") == 0
 
 
-def test_d44_decision_ask_unclaimed_releases(
+def test_d44_decision_ask_unclaimed_quarantines(
         env, fake_ao, tmp_path):
     """F7 companion: a NULL-handle AO attempt spawn_worker never
-    claimed (runner != 'ao') provably launched nothing — ask stops
-    and releases it."""
+    claimed (runner != 'ao') provably launched nothing — the ask's
+    pre-pass confirms no session, then the park fences and quarantines
+    the attempt like any other (it held no slots to release)."""
     from scopepilot import cli
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
@@ -2669,9 +2792,9 @@ def test_d44_decision_ask_unclaimed_releases(
                       account_id="a1", base_sha=head, fence=2)
     assert cli.main(["--data-dir", env.data_dir,
                      "decision", "ask", "--project", "p1",
-                     "--class", "owner", "--owner", "pm",
+                     "--class", "design_flaw", "--owner", "pm",
                      "--task", "t1"]) == 0
-    assert attempt(env, "att-unclaimed")["state"] == "stopped"
+    assert attempt(env, "att-unclaimed")["state"] == "quarantined"
     assert free_slots(env, "a1") == 1
 
 

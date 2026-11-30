@@ -487,11 +487,14 @@ python3 -m scopepilot --data-dir .scopepilot ao resolve ATTEMPT_ID --none
 ```
 
 - `ao spawn-worker` maps a reserved `ao`-backend attempt with a current
-  fence to `ao spawn --project P --kind worker --harness H --branch
-  scopepilot/<attempt>/<base12> --base scopepilot/<attempt>-base
+  fence to `ao spawn --project P --kind worker --harness H --model M
+  --branch scopepilot/<attempt>/<base12> --base scopepilot/<attempt>-base
   --name N --prompt <packet> --account <id>`. The attempt's verified
   base ref is materialized first in the declared AO project repository
-  (`projects.policy["ao_repo_path"]`), and `--account` is exactly the
+  (`projects.policy["ao_repo_path"]`), `--model` is the concrete model
+  the dispatch was authorized with (the attempt's `dispatch.authorized`
+  record, matched on task identity — a missing or mismatched record
+  refuses before exec), and `--account` is exactly the
   reserved account's enrolled `credential_ref` — AO 0.15.6 documents
   per-session account binding for `claude-code`/`codex` only, so every
   other harness is refused before spawn. Spawn stdout is never parsed:
