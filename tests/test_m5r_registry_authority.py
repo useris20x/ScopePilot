@@ -58,3 +58,60 @@ def test_d156_local_inflight_start_vetoes_release_on_never(
     assert att['state'] == 'quarantined'
     assert helpers.free_account_slots(env, 'arch-1') == 0
     assert _worker_slot(env, aid) is not None
+
+
+def test_ac2_live_start_count_vetoes_never_release_unit(env):
+    """AC-2 (unit, single connection): a start still executing in THIS
+    process — live count nonzero at both registry edges — vetoes a
+    corroborated 'never' even with a settled, unchanged launch intent
+    and no durable handle: the registry only ever vetoes, so reconcile
+    quarantines and BOTH holds stay."""
+    _setup(env)
+    task = _plan_task(env, 'plan-architect', role='architect')
+    attempt, _ = _reserve(env, task)
+    aid = attempt['attempt_id']
+    env.runner._save({'handles': {}})
+    scheduler._write_launch_intent(env.conn, aid)
+    scheduler._settle_launch_intent(env.conn, aid)
+    with scheduler.track_start(aid):
+        rep = scheduler.reconcile(env.conn, {'fake': env.runner},
+                                  now=env.clock.now())
+    assert aid not in rep['released']
+    assert aid in rep['quarantined']
+    assert helpers.attempt_row(env, aid)['state'] == 'quarantined'
+    assert helpers.free_account_slots(env, 'arch-1') == 0
+    assert _worker_slot(env, aid) is not None
+
+
+def test_ac2_completed_start_mid_window_vetoes_never_release(
+        env, monkeypatch):
+    """AC-2 (unit, single connection): a start that begins AND ends
+    inside the probe window — the completed count changes between the
+    two registry edges — stales the 'never' even with a settled,
+    unchanged launch intent and no durable handle: the spawn may have
+    landed between the edges, so reconcile quarantines and BOTH holds
+    stay."""
+    _setup(env)
+    task = _plan_task(env, 'plan-architect', role='architect')
+    attempt, _ = _reserve(env, task)
+    aid = attempt['attempt_id']
+    env.runner._save({'handles': {}})
+    scheduler._write_launch_intent(env.conn, aid)
+    scheduler._settle_launch_intent(env.conn, aid)
+    probe = env.runner.probe
+    def start_completes_mid_sample(a):
+        result = probe(a)
+        assert result == 'never'
+        # a detached start for this attempt begins and ends inside the
+        # sample window — completed count 0 -> 1 between the edges
+        with scheduler.track_start(a):
+            pass
+        return result
+    monkeypatch.setattr(env.runner, 'probe', start_completes_mid_sample)
+    rep = scheduler.reconcile(env.conn, {'fake': env.runner},
+                              now=env.clock.now())
+    assert aid not in rep['released']
+    assert aid in rep['quarantined']
+    assert helpers.attempt_row(env, aid)['state'] == 'quarantined'
+    assert helpers.free_account_slots(env, 'arch-1') == 0
+    assert _worker_slot(env, aid) is not None

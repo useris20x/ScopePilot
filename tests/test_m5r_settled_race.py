@@ -31,6 +31,40 @@ def test_stale_never_before_foreign_settlement(env, monkeypatch):
     assert _worker_slot(env, aid) is not None
 
 
+def test_ac1_intent_settles_mid_probe_quarantines(env, monkeypatch):
+    """AC-1 (unit, single connection): a launch intent present at BOTH
+    probe edges whose settledness flips inside the window — a foreign
+    coordinator's start completing mid-sample — stales the 'never':
+    the sample predates the settled launch decision it would otherwise
+    trust, so reconcile quarantines and keeps BOTH holds. No runner-
+    side intent is written: the scheduler-intent binding alone vetoes.
+    """
+    _setup(env)
+    task = _plan_task(env, 'plan-architect', role='architect')
+    attempt, _ = _reserve(env, task)
+    aid = attempt['attempt_id']
+    env.runner._save({'handles': {}})
+    scheduler._write_launch_intent(env.conn, aid)
+    probe = env.runner.probe
+    def settle_mid_sample(a):
+        result = probe(a)
+        assert result == 'never'
+        # the foreign launch's 'settled' mark lands between the two
+        # intent samples — same record, new settledness and write
+        # identity (os.replace → new inode)
+        scheduler._settle_launch_intent(env.conn, a)
+        return result
+    monkeypatch.setattr(env.runner, 'probe', settle_mid_sample)
+    monkeypatch.setattr(scheduler, '_start_activity', lambda _: (0, 0))
+    rep = scheduler.reconcile(env.conn, {'fake': env.runner},
+                              now=env.clock.now())
+    assert aid not in rep['released']
+    assert aid in rep['quarantined']
+    assert helpers.attempt_row(env, aid)['state'] == 'quarantined'
+    assert helpers.free_account_slots(env, 'arch-1') == 0
+    assert _worker_slot(env, aid) is not None
+
+
 def test_ac3_settled_intent_then_never_releases_unit(env, monkeypatch):
     """AC-3 (unit): a SETTLED launch intent observed BEFORE the probe
     sample and identical at both edges leaves a corroborated 'never'
