@@ -181,11 +181,12 @@ class _TreeEvidence(dict):
     """Process-tree evidence plus conservative ambiguity markers."""
 
     def __init__(self, rows=(), *, incomplete=False, ambiguous=False,
-                 reasons=()):
+                 reasons=(), root_pid=None):
         super().__init__(rows)
         self.incomplete = incomplete
         self.ambiguous = ambiguous
         self.reasons = list(reasons)
+        self.root_pid = root_pid
 
 
 def _read_process_info(pid):
@@ -331,7 +332,7 @@ def _snapshot_process_tree(root_pid, root_identity, table=None):
     members = _process_tree_closure({root_pid}, table)
     return _TreeEvidence(
         members, incomplete=getattr(table, "incomplete", False),
-        reasons=getattr(table, "errors", ()))
+        reasons=getattr(table, "errors", ()), root_pid=root_pid)
 
 
 def _expand_process_tree(members, table=None):
@@ -353,7 +354,7 @@ def _expand_process_tree(members, table=None):
         incomplete=(getattr(members, "incomplete", False)
                     or getattr(table, "incomplete", False)),
         ambiguous=getattr(members, "ambiguous", False),
-        reasons=reasons)
+        reasons=reasons, root_pid=getattr(members, "root_pid", None))
     anchors = []
     for pid, info in members.items():
         recorded = dict(info)
@@ -392,6 +393,15 @@ def _expand_process_tree(members, table=None):
                 out.ambiguous = True
                 out.reasons.append(f"pid {pid}: reused inside tree lineage")
     return out
+
+
+def _with_tree_root(members, root_pid):
+    """Attach containment-root metadata without rejecting legacy/test doubles
+    that are plain dicts rather than _TreeEvidence."""
+    if isinstance(members, _TreeEvidence):
+        members.root_pid = root_pid
+        return members
+    return _TreeEvidence(members, root_pid=root_pid)
 
 
 def _tree_evidence_state(members):
@@ -446,17 +456,27 @@ def _current_group_member(pid, identity, pgid):
             and current["pgid"] == pgid)
 
 
-def _signal_process_tree(members, sig):
+def _signal_process_tree(members, sig, *, protect_pids=(),
+                         protected_pgids=()):
     """Signal every verified tree process group, then each verified member.
     Immediately before every killpg, an identity-matching live member must
     still belong to that same PGID. Numerically reused pids and stale or
-    recycled group/session numbers are never signal authority."""
+    recycled group/session numbers are never signal authority. Protected
+    pids/pgids are containment anchors (notably the supervisor) and are
+    never signalled here; members in a protected group are still signalled
+    individually after their own PID-reuse check."""
     _validate_tree_pgids(members)
+    protect_pids = set(protect_pids)
+    protected_pgids = set(protected_pgids)
     errors = []
     by_group = {}
     for pid, info in members.items():
+        if pid in protect_pids:
+            continue
         by_group.setdefault(info["pgid"], []).append((pid, info))
     for pgid, group_members in sorted(by_group.items()):
+        if pgid in protected_pgids:
+            continue
         if not any(_current_group_member(pid, info.get("identity"), pgid)
                    for pid, info in group_members):
             continue
@@ -467,6 +487,8 @@ def _signal_process_tree(members, sig):
         except (PermissionError, OSError) as e:
             errors.append(f"pgid {pgid}: {e}")
     for pid, info in members.items():
+        if pid in protect_pids:
+            continue
         if _owned_pid(pid, info.get("identity")) != "ours":
             continue
         try:
@@ -478,6 +500,20 @@ def _signal_process_tree(members, sig):
     if errors:
         raise RuntimeError("process tree signal failed: "
                            + "; ".join(errors))
+
+
+def _signal_identity_pid(pid, identity, sig):
+    """Signal one identity-verified process, never init or this coordinator.
+    This is used for the containment root only after descendant exit has
+    already been proven while that root was still alive."""
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        raise RuntimeError(f"refusing to signal unsafe process id: {pid}")
+    if _owned_pid(pid, identity) != "ours":
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 class Runner(Protocol):
@@ -671,8 +707,12 @@ def descendant_pids(rows):
 def kill_descendants():
     # The supervisor is still alive and is the subreaper, so ppid ancestry
     # is trustworthy here. Kill every observable descendant, then repeat:
-    # a fork during one scan is caught by the next scan before exit.
+    # a fork during one scan is caught by the next scan before exit. Empty
+    # evidence must remain empty across a short stable window: that closes
+    # the scan/signal window for a child created while its parent was being
+    # terminated, including a child that enters a new session.
     deadline = time.monotonic() + 2.0
+    empty_since = None
     while time.monotonic() < deadline:
         rows = scan_rows()
         if rows is None:
@@ -683,15 +723,20 @@ def kill_descendants():
             if state != "Z":
                 live.append((pid, start))
         if not live:
-            return True
-        for pid, start in live:
-            try:
-                with open(f"/proc/{pid}/stat") as f:
-                    parts = f.read().rsplit(")", 1)[1].split()
-                if parts[0] != "Z" and parts[19] == start:
-                    os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
+            if empty_since is None:
+                empty_since = time.monotonic()
+            elif time.monotonic() - empty_since >= 0.05:
+                return True
+        else:
+            empty_since = None
+            for pid, start in live:
+                try:
+                    with open(f"/proc/{pid}/stat") as f:
+                        parts = f.read().rsplit(")", 1)[1].split()
+                    if parts[0] != "Z" and parts[19] == start:
+                        os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
         time.sleep(0.02)
     return False
 
@@ -720,6 +765,65 @@ if rc < 0:
     os.kill(os.getpid(), -rc)
 sys.exit(rc)
 """
+
+
+def _covered_path(path, roots):
+    real = os.path.realpath(path)
+    return any(real == root or real.startswith(root + os.sep)
+               for root in roots)
+
+
+def _validate_launcher_path(path_value, controlled_roots=()):
+    """Validate the PATH used to resolve a local launcher.
+
+    Resolution happens in the coordinator before the child cwd or sandbox
+    is entered. Relative and empty entries are cwd-dependent and therefore
+    unsafe; entries inside the attempt's writable cwd/inbox/rw mounts are
+    worker-controlled and cannot authenticate a trusted launcher lookup.
+    Absolute entries are canonicalized so neither validation nor execution
+    depends on a symlinked or relative spelling."""
+    if not isinstance(path_value, str) or not path_value:
+        raise RuntimeError("local launcher PATH is empty")
+    roots = [os.path.realpath(p) for p in controlled_roots if p]
+    entries = []
+    for entry in path_value.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            raise RuntimeError(
+                f"local launcher PATH entry is relative or empty: "
+                f"{entry!r}")
+        canonical = os.path.realpath(entry)
+        if _covered_path(canonical, roots):
+            raise RuntimeError(
+                f"local launcher PATH entry is worker-writable: "
+                f"{entry!r}")
+        entries.append(canonical)
+    return os.pathsep.join(entries)
+
+
+def _resolve_launcher_executable(exe, path_value):
+    """Resolve argv[0] in the coordinator and return the validated absolute
+    executable that the child must exec. A slash-bearing relative path is
+    deliberately resolved against the COORDINATOR cwd at validation time;
+    the worker cwd is never consulted. PATH lookup uses only the validated
+    absolute entries from _validate_launcher_path."""
+    if not isinstance(exe, str) or not exe:
+        raise FileNotFoundError(
+            f"local launcher executable not found: {exe!r}")
+    if os.sep in exe:
+        candidate = exe if os.path.isabs(exe) else os.path.abspath(exe)
+    else:
+        candidate = shutil.which(exe, path=path_value)
+        if candidate is None:
+            raise FileNotFoundError(
+                f"local launcher executable not found: {exe!r}")
+    resolved = os.path.realpath(candidate)
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(
+            f"local launcher executable not found: {exe!r}")
+    if not os.access(resolved, os.X_OK):
+        raise PermissionError(
+            f"local launcher is not executable: {exe!r}")
+    return resolved
 
 
 class LocalRunner:
@@ -987,6 +1091,14 @@ class LocalRunner:
                 self._record_sandbox_disabled(
                     packet,
                     "operator override" if bwrap else "bwrap not found")
+            controlled_roots = []
+            if cwd_present:
+                controlled_roots.append(os.path.realpath(cwd))
+            if inbox:
+                controlled_roots.append(os.path.realpath(inbox))
+            controlled_roots.extend(os.path.realpath(p) for p in sandbox_rw)
+            validated_path = _validate_launcher_path(
+                os.environ.get("PATH", "/usr/bin:/bin"), controlled_roots)
             argv = []
             packet_file = None
             if "{packet_file}" in launcher:
@@ -1001,26 +1113,18 @@ class LocalRunner:
                             .replace("{packet_file}", packet_file or ""))
             if not argv:
                 raise RuntimeError("account has no launcher configured")
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            env = {"PATH": validated_path,
                    "HOME": os.environ.get("HOME", "/tmp"),
                    "TERM": os.environ.get("TERM", "xterm"),
                    "SCOPEPILOT_PACKET": json.dumps(packet)}
             # execvp failure must remain a proven non-spawn even though
             # bwrap/supervisor, not the launcher, is the spawned binary.
-            # A relative ./path is resolved against the child cwd.
-            exe = argv[0]
-            if os.sep in exe:
-                exe_path = (exe if os.path.isabs(exe) else os.path.join(
-                    cwd if cwd_present else os.getcwd(), exe))
-                if not os.path.exists(exe_path):
-                    raise FileNotFoundError(
-                        f"local launcher executable not found: {exe!r}")
-                if not os.access(exe_path, os.X_OK):
-                    raise PermissionError(
-                        f"local launcher is not executable: {exe!r}")
-            elif shutil.which(exe, path=env["PATH"]) is None:
-                raise FileNotFoundError(
-                    f"local launcher executable not found: {exe!r}")
+            # Resolve argv[0] HERE, in the coordinator and before either the
+            # worker cwd or the sandbox is entered, then execute only that
+            # validated absolute path. In particular a relative PATH entry
+            # can never validate one executable and exec another below the
+            # attempt worktree (M19-F3/T2).
+            argv[0] = _resolve_launcher_executable(argv[0], validated_path)
             if not sandbox_off:
                 argv = self._sandbox_argv(
                     bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
@@ -1139,6 +1243,7 @@ class LocalRunner:
     term_grace = 0.5
     kill_grace = 1.0
     tree_poll = 0.02
+    tree_stable_grace = 0.05
 
     def _alive(self, pid):
         return _pid_alive(pid)
@@ -1183,8 +1288,23 @@ class LocalRunner:
         """TERM then KILL a snapshotted tree, refreshing evidence while any
         recorded parent/group remains. Returns (verified_dead, evidence).
         Lack of a live member is never treated as death while the evidence
-        is unreadable, incomplete or ambiguous."""
+        is unreadable, incomplete or ambiguous.
+
+        Evidence carrying a root_pid uses the stronger supervisor-
+        containment protocol: the supervisor is the live subreaper anchor
+        that prevents any descendant — including one in a new session —
+        from being reparented outside the observable lineage. Non-root
+        members are signalled first; the root itself is signalled only
+        after two complete scans separated by tree_stable_grace both show
+        no live non-root member. That stable empty scan is the causal
+        termination proof: no live descendant remains that could fork, and
+        any child racing an ancestor's death is still inside the live
+        supervisor's subreaper lineage. The root is never sacrificed to
+        make the scan LOOK empty (M19-F1/T4)."""
         members = _expand_process_tree(members)
+        root_pid = getattr(members, "root_pid", None)
+        if root_pid is not None:
+            return self._terminate_tree_contained(members, root_pid)
         _validate_tree_pgids(members)
         for sig, grace in ((signal.SIGTERM, self.term_grace),
                            (signal.SIGKILL, self.kill_grace)):
@@ -1202,6 +1322,76 @@ class LocalRunner:
                 time.sleep(self.tree_poll)
         members = _expand_process_tree(members)
         return _tree_evidence_state(members) == "dead", members
+
+    def _terminate_tree_contained(self, members, root_pid):
+        """Terminate a tree while preserving its supervisor containment
+        anchor until descendant exit is causally proven. See _terminate_tree.
+        Any ambiguity — an unreadable scan, an unverifiable member, or loss
+        of the root before the stable empty proof — returns False so the
+        caller retains the quarantine rather than releasing slots."""
+        if root_pid not in members:
+            return False, members
+        descendants_clear = False
+        clear_since = None
+        started = time.monotonic()
+        term_until = started + self.term_grace
+        deadline = term_until + self.kill_grace
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            sig = (signal.SIGTERM if now < term_until
+                   else signal.SIGKILL)
+            members = _expand_process_tree(members)
+            root_info = members.get(root_pid)
+            if root_info is None:
+                return False, members
+            root_identity = root_info.get("identity")
+            root_state = _owned_pid(root_pid, root_identity)
+            scan_complete = (not getattr(members, "incomplete", False)
+                             and not getattr(members, "ambiguous", False))
+            if not descendants_clear:
+                if not scan_complete:
+                    clear_since = None
+                elif root_state != "ours":
+                    # Without a live subreaper anchor, a child created in
+                    # the scan/signal window can be reparented outside the
+                    # recorded lineage. A valid supervisor exit proof may
+                    # still save this cancellation in the caller; the scan
+                    # evidence by itself cannot.
+                    return False, members
+                else:
+                    live_nonroot = False
+                    unverifiable_nonroot = False
+                    for pid, info in members.items():
+                        if pid == root_pid:
+                            continue
+                        verdict = _owned_pid(pid, info.get("identity"))
+                        if verdict == "ours":
+                            live_nonroot = True
+                        elif verdict == "unverifiable":
+                            unverifiable_nonroot = True
+                    if live_nonroot:
+                        clear_since = None
+                        _signal_process_tree(
+                            members, sig, protect_pids={root_pid},
+                            protected_pgids={root_info["pgid"]})
+                    elif unverifiable_nonroot:
+                        clear_since = None
+                    else:
+                        if clear_since is None:
+                            clear_since = now
+                        elif now - clear_since >= self.tree_stable_grace:
+                            descendants_clear = True
+            if descendants_clear:
+                if root_state == "gone":
+                    # The empty-descendant proof was established while the
+                    # trusted subreaper was alive. No worker process existed
+                    # that could fork after it, and the trusted supervisor
+                    # itself creates no worker descendants while exiting.
+                    return True, members
+                if root_state == "ours":
+                    _signal_identity_pid(root_pid, root_identity, sig)
+            time.sleep(self.tree_poll)
+        return False, members
 
     def _tree_status(self, h):
         """Terminal status only from the recorded whole-tree evidence once
@@ -1221,7 +1411,9 @@ class LocalRunner:
             state = _tree_evidence_state(members)
             if state == "live":
                 return "running"
-            if state == "dead":
+            if state == "dead" and h.get("tree_exit_proof") in (
+                    "supervisor-empty-v1",
+                    "supervisor-contained-empty-scan-v1"):
                 return "exited"
             return "unknown"
         if h.get("termination_unknown"):
@@ -1318,8 +1510,16 @@ class LocalRunner:
                     incomplete=bool(h.get("tree_incomplete")),
                     ambiguous=bool(h.get("tree_ambiguous")),
                     reasons=h.get("tree_evidence_errors", ()))
+                members = _with_tree_root(members, pid)
                 members = _expand_process_tree(members)
-                dead = _tree_evidence_state(members) == "dead"
+                # Disappearance of the recorded identities is NOT whole-tree
+                # proof: the M19-F1 scan/signal window can hide a post-scan
+                # child behind dead ancestors. Only a durable proof marker
+                # from a nonce-bound supervisor exit or from the contained
+                # stable-empty scan may terminalise reused evidence.
+                dead = h.get("tree_exit_proof") in (
+                    "supervisor-empty-v1",
+                    "supervisor-contained-empty-scan-v1")
             if not dead:
                 if members is None:
                     members = _snapshot_process_tree(pid, ident)
@@ -1334,12 +1534,28 @@ class LocalRunner:
                     # nonce/pid-bound supervisor evidence; an empty /proc scan
                     # by itself is never proof.
                     dead = True
+                    h["tree_exit_proof"] = "supervisor-empty-v1"
                 else:
+                    members = _with_tree_root(members, pid)
                     self._remember_tree(h, members)
                     h["status"] = "cancelling"
                     h.pop("termination_unknown", None)
                     self._save(state)
                     dead, members = self._terminate_tree(members)
+                    if dead:
+                        h["tree_exit_proof"] = (
+                            "supervisor-contained-empty-scan-v1")
+                    else:
+                        # The supervisor may have won the race and exited
+                        # after its own still-alive subreaper cleanup. That
+                        # nonce/pid-bound empty proof is terminal evidence;
+                        # a bare dead scan is not.
+                        proof = self._exit_proof_tree(h)
+                        if proof is not None and not proof:
+                            if not members:
+                                members = proof
+                            dead = True
+                            h["tree_exit_proof"] = "supervisor-empty-v1"
         except Exception as e:
             if members is not None:
                 try:

@@ -86,7 +86,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import subprocess
 import threading
 import time
@@ -539,60 +538,50 @@ def _pushed_result(conn, attempt_id, role, *, data_dir, clock):
     return _parse_result(raw, role), True
 
 
-def _open_inbox_file(root, parts):
-    """Open a ref file beneath the worker-writable inbox without
-    following symlinks at the root, any directory component or the
-    final file. Returns an fd or None."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    directory = getattr(os, "O_DIRECTORY", 0)
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    dirfd = None
-    try:
-        dirfd = os.open(root, os.O_RDONLY | nofollow | directory)
-        for part in parts[:-1]:
-            nextfd = os.open(part, os.O_RDONLY | nofollow | directory,
-                             dir_fd=dirfd)
-            os.close(dirfd)
-            dirfd = nextfd
-        return os.open(parts[-1], os.O_RDONLY | nofollow | nonblock,
-                       dir_fd=dirfd)
-    except OSError:
-        return None
-    finally:
-        if dirfd is not None:
-            os.close(dirfd)
+def _read_inbox_ref(inbox, ref):
+    """Resolve a ref from the bare inbox's loose/packed ref files.
 
-
-def _read_inbox_file(root, parts, limit):
-    fd = _open_inbox_file(root, parts)
-    if fd is None:
-        return None
-    data = b""
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        while len(data) <= limit:
-            chunk = os.read(fd, limit + 1 - len(data))
-            if not chunk:
-                break
-            data += chunk
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if len(data) > limit:
-        return None
-    try:
-        return data.decode("ascii")
-    except UnicodeDecodeError:
-        return None
-
-
-def _oid(text):
-    value = (text or "").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{40}", value):
-        return value.lower()
-    return None
+    Returns (sha, invalid_detail):
+      - (sha, None) when resolved to a valid 40-hex OID
+      - (None, reason) when a present ref entry is nonregular, symlinked,
+        unreadable, oversized, non-ASCII, malformed or ambiguous (fail
+        closed, never falling back to packed-refs or canonical)
+      - (None, None) when the ref is genuinely absent
+    """
+    parts = ref.split("/")
+    if (not ref.startswith("refs/") or len(parts) < 2
+            or any(p in ("", ".", "..") for p in parts)):
+        return None, "invalid ref name"
+    loose_exists, loose = gitops._read_nofollow(inbox, parts, 128)
+    if loose_exists:
+        # A present loose ref is authoritative even when nonregular,
+        # unreadable or malformed: never fall back to packed-refs.
+        if loose is None:
+            return None, "invalid or unreadable loose ref"
+        oid = gitops._oid(loose)
+        if oid is None:
+            return None, "malformed loose ref"
+        return oid, None
+    packed_exists, packed = gitops._read_nofollow(
+        inbox, ["packed-refs"], 1024 * 1024)
+    if packed_exists:
+        if packed is None:
+            return None, "invalid or unreadable packed-refs"
+        matches = []
+        for line in packed.splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            fields = line.split()
+            if len(fields) >= 2 and fields[1] == ref:
+                matches.append(fields[0])
+        if len(matches) == 1:
+            oid = gitops._oid(matches[0])
+            if oid is None:
+                return None, "malformed packed ref"
+            return oid, None
+        if len(matches) > 1:
+            return None, "ambiguous packed ref"
+    return None, None
 
 
 def _inbox_ref_sha(inbox, ref):
@@ -602,23 +591,8 @@ def _inbox_ref_sha(inbox, ref):
     inbox-related host git in this flow is scheduler's canonical-side
     fetch. Symlink escapes are refused component by component, which
     prevents a canonical mirror file from masquerading as inbox state."""
-    parts = ref.split("/")
-    if (not ref.startswith("refs/")
-            or any(p in ("", ".", "..") for p in parts)):
-        return None
-    loose = _read_inbox_file(inbox, parts, 128)
-    if loose is not None:
-        return _oid(loose)
-    packed = _read_inbox_file(inbox, ["packed-refs"], 1024 * 1024)
-    if packed is None:
-        return None
-    for line in packed.splitlines():
-        if not line or line.startswith(("#", "^")):
-            continue
-        fields = line.split()
-        if len(fields) >= 2 and fields[1] == ref:
-            return _oid(fields[0])
-    return None
+    sha, _ = _read_inbox_ref(inbox, ref)
+    return sha
 
 
 def _trusted_rev_parse_or_none(repo, ref):
@@ -639,14 +613,21 @@ def _candidate_sha(canon, inbox, ref):
     NEVER a fallback, not even a surviving mirror. Fail closed on
     inconsistency too: an inbox missing a ref canonical still holds
     means the mirror is stale (e.g. the ref was deleted
-    sandbox-side) — never resurrect it."""
+    sandbox-side) — never resurrect it. An invalid or unreadable inbox
+    ref also fails closed and is reported explicitly."""
     if not os.path.isdir(inbox):
         return None, "candidate inbox missing"
-    inbox_sha = _inbox_ref_sha(inbox, ref)
+    inbox_sha, ref_err = _read_inbox_ref(inbox, ref)
     if inbox_sha is not None:
         return inbox_sha, None
     canon_sha = (_trusted_rev_parse_or_none(canon, ref)
                  if os.path.isdir(canon) else None)
+    if ref_err is not None:
+        if canon_sha is not None:
+            return None, (
+                f"candidate ref inconsistent ({ref_err}): canonical holds"
+                f" {ref} while the attempt inbox ref is invalid")
+        return None, f"candidate ref missing or invalid: {ref_err} ({ref})"
     if canon_sha is not None:
         return None, (f"candidate ref inconsistent: canonical holds"
                       f" {ref} the attempt inbox does not")
