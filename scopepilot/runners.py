@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import time
 from typing import Protocol
 
 from . import sandbox
+from .db import record_event
 
 OUTCOMES = ("completed", "needs_decision", "retryable_failure",
             "permanent_failure", "unknown")
@@ -323,17 +325,59 @@ class FakeRunner:
             raise
 
 
+# LocalRunner's detached parent. bwrap keeps --die-with-parent, but the
+# parent that must not die is this long-lived supervisor rather than the
+# short-lived coordinator/CLI process. It owns its own session, ignores
+# SIGHUP, forwards termination to the bwrap child, and exits with the
+# child's status. stderr is the already-open attempt log fd, and the
+# worker shares it for stdout/stderr.
+_LOCAL_SUPERVISOR_SCRIPT = r"""
+import json, os, signal, subprocess, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+proc = subprocess.Popen(sys.argv[2:], cwd=json.loads(sys.argv[1]),
+                        stdin=subprocess.DEVNULL,
+                        stdout=2, stderr=2, close_fds=True)
+
+def fwd(sig, frame):
+    try:
+        proc.send_signal(sig)
+    except Exception:
+        pass
+signal.signal(signal.SIGTERM, fwd)
+signal.signal(signal.SIGINT, fwd)
+rc = proc.wait()
+if rc < 0:
+    signal.signal(-rc, signal.SIG_DFL)
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+"""
+
+
 class LocalRunner:
     """Runs an enrolled localhost CLI (backend 'local'). The account's
     `launcher` is an argv template; `{packet}` inside an argument is
-    replaced by a short prompt, and the full packet JSON is always passed
-    as SCOPEPILOT_PACKET. Pids are tracked on disk for reconciliation."""
+    replaced by the packet's approved prompt (the short `_prompt`
+    summary only when the packet carries none), `{packet_file}` by a
+    JSON file holding that same prompt plus the packet, and the child
+    is spawned in `packet['cwd']` when the packet provides one. The
+    full packet JSON is always passed as SCOPEPILOT_PACKET. Pids are
+    tracked on disk for reconciliation.
+
+    M17: local workers run in a bubblewrap mount sandbox. The host root
+    is read-only, HOME and /tmp are private tmpfses, and only the
+    account's declared paths plus the attempt workdir/inbox are re-exposed
+    from the host. Worker output is appended to <data>/logs/<attempt>.log.
+    The sandboxed worker is parented to a detached supervisor, not the
+    coordinator, so --die-with-parent remains enforced without making a
+    short-lived CLI coordinator the worker's lifetime boundary.
+    """
 
     name = "local"
 
     def __init__(self, state_path: str):
         self.state_path = state_path
         self._intents = IntentStore(state_path + ".intents")
+        self.data_dir = os.path.dirname(os.path.abspath(state_path)) or "."
 
     def _prompt(self, packet: dict) -> str:
         return (f"Task {packet.get('task_id', '?')} "
@@ -342,22 +386,252 @@ class LocalRunner:
                 f"{packet.get('allowed_paths')}. Reply with the candidate "
                 f"git SHA and a worker report.")
 
+    @staticmethod
+    def _path_list(value, field):
+        if value is None:
+            return []
+        if isinstance(value, (str, bytes)):
+            raise RuntimeError(f"local packet: {field} must be a list")
+        try:
+            paths = list(value)
+        except TypeError as e:
+            raise RuntimeError(
+                f"local packet: {field} must be a list") from e
+        if any(not isinstance(p, str) or not os.path.isabs(p)
+               for p in paths):
+            raise RuntimeError(
+                f"local packet: {field} must contain absolute paths")
+        return paths
+
+    def _account_sandbox_paths(self, packet):
+        """T1 enrollment interface: sandbox_ro_paths/sandbox_rw_paths are
+        JSON columns on the account row. Packet keys of the same names (or
+        the short sandbox_ro/sandbox_rw aliases) win for direct runner use;
+        production packets carry only account_id, so read the enrollment
+        row from the data dir backing this runner state file."""
+        ro = rw = None
+        if "sandbox_ro_paths" in packet:
+            ro = packet["sandbox_ro_paths"]
+        elif "sandbox_ro" in packet:
+            ro = packet["sandbox_ro"]
+        if "sandbox_rw_paths" in packet:
+            rw = packet["sandbox_rw_paths"]
+        elif "sandbox_rw" in packet:
+            rw = packet["sandbox_rw"]
+        account_id = packet.get("account_id")
+        db_path = os.path.join(self.data_dir, "scopepilot.db")
+        if account_id and (ro is None or rw is None) \
+                and os.path.exists(db_path):
+            try:
+                conn = sqlite3.connect(db_path)
+                try:
+                    row = conn.execute(
+                        "SELECT sandbox_ro_paths, sandbox_rw_paths"
+                        " FROM accounts WHERE account_id=?",
+                        (account_id,)).fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error as e:
+                raise RuntimeError(
+                    f"local packet: sandbox paths for account "
+                    f"{account_id!r} unavailable: {e}") from e
+            if row:
+                if ro is None:
+                    ro = json.loads(row[0] or "[]")
+                if rw is None:
+                    rw = json.loads(row[1] or "[]")
+        return (self._path_list(ro, "sandbox_ro_paths"),
+                self._path_list(rw, "sandbox_rw_paths"))
+
+    def _record_sandbox_disabled(self, packet, reason):
+        """Audit the operator override on the attempt row's event stream
+        before any unsandboxed spawn. Direct runner use without a
+        coordinator DB has no attempt stream to write."""
+        db_path = os.path.join(self.data_dir, "scopepilot.db")
+        if not os.path.exists(db_path):
+            return
+        payload = json.dumps({
+            "override": "SCOPEPILOT_WORKER_SANDBOX=off",
+            "reason": reason})
+        try:
+            conn = sqlite3.connect(db_path)
+            try:
+                record_event(
+                    conn, "attempt.sandbox_disabled", "coordinator",
+                    project_id=packet.get("project_id"),
+                    attempt_id=packet.get("attempt_id"), payload=payload,
+                    now=time.time())
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            raise RuntimeError(
+                "local runner: could not record sandbox disablement") from e
+
+    def _resolve_inbox(self, packet, cwd):
+        """Locate the attempt push inbox without trusting the worker: an
+        explicit packet path first, then the conventional data-dir inbox,
+        then the clone's coordinator-owned origin push URL."""
+        attempt_id = packet["attempt_id"]
+        inbox = packet.get("inbox") or packet.get("push_inbox")
+        if inbox:
+            if not os.path.isabs(inbox) or not os.path.isdir(inbox):
+                raise RuntimeError(
+                    f"local packet: inbox is not a directory: {inbox!r}")
+            return os.path.realpath(inbox)
+        candidate = os.path.join(self.data_dir, "inbox",
+                                 f"{attempt_id}.git")
+        if os.path.isdir(candidate):
+            return os.path.realpath(candidate)
+        if cwd:
+            try:
+                out = subprocess.run(
+                    ["git", "-C", cwd, "remote", "get-url", "--push",
+                     "origin"], stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=10)
+                url = out.stdout.strip()
+                if url.startswith("file://"):
+                    url = url[7:]
+                if out.returncode == 0 and url and os.path.isdir(url):
+                    return os.path.realpath(url)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None
+
+    def _open_log(self, attempt_id):
+        if not _IDENT.match(str(attempt_id)):
+            raise RuntimeError(
+                f"local packet: unsafe attempt_id for log path: "
+                f"{attempt_id!r}")
+        logdir = os.path.join(self.data_dir, "logs")
+        # Output capture is operational evidence, not an AC-S3 spawn
+        # record: do not add a new durability barrier before the spawn.
+        os.makedirs(logdir, exist_ok=True)
+        os.chmod(logdir, 0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.path.join(logdir, f"{attempt_id}.log"),
+                     flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _covered(path, bound):
+        return any(path == b or path.startswith(b + os.sep) for b in bound)
+
+    def _sandbox_argv(self, *, bwrap, cwd, cwd_present, inbox, env,
+                      packet_file, sandbox_ro, sandbox_rw):
+        """Build the local-worker mount namespace. Broad masks come first
+        and specific re-exposures after them; rw workdir/inbox mounts come
+        last so an account-declared ro ancestor cannot make the attempt's
+        required outputs read-only. The canonical repos root is masked so
+        the inbox pre-receive hook takes its sandboxed no-op path and the
+        coordinator remains the only canonical writer."""
+        home = env.get("HOME")
+        if not isinstance(home, str) or not os.path.isabs(home) \
+                or home == os.sep:
+            raise RuntimeError(
+                f"local sandbox: HOME must be an absolute non-root path, "
+                f"got {home!r}")
+        argv = [bwrap, "--ro-bind", "/", "/",
+                "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc"]
+        repos = os.path.join(self.data_dir, "repos")
+        if os.path.isdir(repos):
+            argv += ["--tmpfs", repos]
+        home_tmpfs = os.path.realpath(home) != os.path.realpath("/tmp")
+        if home_tmpfs:
+            argv += ["--tmpfs", home]
+
+        mounts = []
+        seen = set()
+
+        def add_mount(mode, path):
+            if (mode, path) in seen:
+                return
+            seen.add((mode, path))
+            real = os.path.realpath(path)
+            mounts.append((real.count(os.sep), real,
+                           0 if mode == "--ro-bind" else 1, mode, path))
+
+        for path in sandbox_ro:
+            add_mount("--ro-bind", path)
+        bound_rw = []
+        for path in sandbox_rw:
+            add_mount("--bind", path)
+            bound_rw.append(os.path.realpath(path))
+        required_rw = []
+        if cwd_present:
+            required_rw.append(os.path.realpath(cwd))
+        if inbox:
+            required_rw.append(os.path.realpath(inbox))
+        for path in required_rw:
+            if path not in bound_rw:
+                add_mount("--bind", path)
+                bound_rw.append(path)
+
+        # Parents before children; when both modes name one target the rw
+        # bind is last. realpath is only an ordering key — the bind itself
+        # keeps the enrolled spelling P -> P.
+        mounts.sort(key=lambda m: (m[0], m[1], m[2]))
+        for _, _, _, mode, path in mounts:
+            argv += [mode, path, path]
+        packet_real = (os.path.realpath(packet_file)
+                       if packet_file else None)
+        if packet_real and not self._covered(packet_real, list(bound_rw)):
+            argv += ["--ro-bind", packet_real, packet_real]
+        if home_tmpfs:
+            # After every mountpoint under HOME exists: the privacy tmpfs
+            # itself is read-only, while the non-recursive remount leaves
+            # declared rw children and the attempt mounts writable.
+            argv += ["--remount-ro", home]
+        argv += ["--die-with-parent", "--new-session"]
+        if cwd_present:
+            argv += ["--chdir", os.path.realpath(cwd)]
+        argv.append("--")
+        return argv
+
     def start(self, packet: dict) -> str:
         attempt_id = packet["attempt_id"]
         # AC-S3: durable intent BEFORE any spawn — a crash between this
         # write and the durable handle leaves residue probe() must read
         # as 'unknown', never 'never'
         self._intents.write(attempt_id, "local")
+        log_fd = None
         try:
             launcher = packet.get("launcher")
             if not launcher:
                 raise RuntimeError("account has no launcher configured")
-            prompt = self._prompt(packet)
+            prompt = (packet["prompt"] if "prompt" in packet
+                      else self._prompt(packet))
+            cwd_present = "cwd" in packet
+            cwd = packet.get("cwd")
+            if cwd_present and (not isinstance(cwd, str) or not cwd
+                                or not os.path.isdir(cwd)):
+                raise RuntimeError(
+                    f"local packet: cwd is not a directory: {cwd!r}")
+            sandbox_ro, sandbox_rw = self._account_sandbox_paths(packet)
+            inbox = self._resolve_inbox(packet, cwd if cwd_present else None)
+            sandbox_off = os.environ.get(
+                "SCOPEPILOT_WORKER_SANDBOX") == "off"
+            bwrap = shutil.which("bwrap")
+            if not bwrap and not sandbox_off:
+                raise RuntimeError(
+                    "local sandbox: bwrap not found on PATH; set "
+                    "SCOPEPILOT_WORKER_SANDBOX=off only as an audited "
+                    "operator override")
+            if sandbox_off:
+                self._record_sandbox_disabled(
+                    packet,
+                    "operator override" if bwrap else "bwrap not found")
             argv = []
             packet_file = None
             if "{packet_file}" in launcher:
                 fd, packet_file = tempfile.mkstemp(
-                    dir=os.path.dirname(self.state_path) or ".",
+                    dir=inbox or os.path.dirname(self.state_path) or ".",
                     prefix="packet-", suffix=".json", text=True)
                 with os.fdopen(fd, "w") as f:
                     f.write(json.dumps(
@@ -365,24 +639,60 @@ class LocalRunner:
             for arg in shlex.split(launcher):
                 argv.append(arg.replace("{packet}", prompt)
                             .replace("{packet_file}", packet_file or ""))
+            if not argv:
+                raise RuntimeError("account has no launcher configured")
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                    "HOME": os.environ.get("HOME", "/tmp"),
                    "TERM": os.environ.get("TERM", "xterm"),
                    "SCOPEPILOT_PACKET": json.dumps(packet)}
+            # execvp failure must remain a proven non-spawn even though
+            # bwrap/supervisor, not the launcher, is the spawned binary.
+            # A relative ./path is resolved against the child cwd.
+            exe = argv[0]
+            if os.sep in exe:
+                exe_path = (exe if os.path.isabs(exe) else os.path.join(
+                    cwd if cwd_present else os.getcwd(), exe))
+                if not os.path.exists(exe_path):
+                    raise FileNotFoundError(
+                        f"local launcher executable not found: {exe!r}")
+                if not os.access(exe_path, os.X_OK):
+                    raise PermissionError(
+                        f"local launcher is not executable: {exe!r}")
+            elif shutil.which(exe, path=env["PATH"]) is None:
+                raise FileNotFoundError(
+                    f"local launcher executable not found: {exe!r}")
+            if not sandbox_off:
+                argv = self._sandbox_argv(
+                    bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
+                    inbox=inbox, env=env, packet_file=packet_file,
+                    sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
+            log_fd = self._open_log(attempt_id)
         except Exception:
             # every failure BEFORE the spawn call proves no child
             # exists — discharge the intent so probe may honestly
             # answer 'never'
+            if log_fd is not None:
+                try:
+                    os.close(log_fd)
+                except OSError:
+                    pass
             self._intents.clear(attempt_id)
             raise
         try:
             proc = subprocess.Popen(
-                argv, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                [sys.executable, "-c", _LOCAL_SUPERVISOR_SCRIPT,
+                 json.dumps(cwd if cwd_present else None)] + argv,
+                env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=log_fd,
+                start_new_session=True, close_fds=True)
         except OSError:
             # Popen's documented spawn-failure class (fork or exec
             # failure surfaces via the errpipe protocol) provably
             # leaves no child — non-spawn proven, intent discharged
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
             self._intents.clear(attempt_id)
             raise
         except Exception:
@@ -392,7 +702,15 @@ class LocalRunner:
             # 'unknown' — a false 'never' would free the reservation
             # under a possibly-live child. A harder death (SIGKILL,
             # SystemExit) also leaves the intent as 'unknown' residue.
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
             raise
+        try:
+            os.close(log_fd)
+        except OSError:
+            pass
         # the child exists: re-bind the intent with its pid so residue
         # from a crash before the durable handle identifies the orphan
         self._intents.update(attempt_id, "local",

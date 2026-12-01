@@ -1,4 +1,5 @@
 import json
+import os
 
 from .db import record_event, tx
 from .errors import Conflict, NotFound
@@ -6,16 +7,35 @@ from .errors import Conflict, NotFound
 ASSURANCE_ORDER = {"none": 0, "operator-attested": 1, "provider-verified": 2}
 
 
+def _json_path_list(paths, field):
+    if paths is None:
+        return "[]"
+    if isinstance(paths, (str, bytes)):
+        raise ValueError(f"{field} must be a list of path strings")
+    try:
+        values = list(paths)
+    except TypeError as e:
+        raise ValueError(f"{field} must be a list of path strings") from e
+    if any(not isinstance(path, str) or not os.path.isabs(path)
+           for path in values):
+        raise ValueError(f"{field} must be a list of absolute path strings")
+    return json.dumps(values)
+
+
 def enroll(conn, *, account_id, provider, harness, alias, owner,
-           credential_ref=None, capacity=1, teamrun_agent=None, now=None):
+           credential_ref=None, capacity=1, teamrun_agent=None,
+           sandbox_ro_paths=None, sandbox_rw_paths=None, now=None):
+    sandbox_ro_json = _json_path_list(sandbox_ro_paths, "sandbox_ro_paths")
+    sandbox_rw_json = _json_path_list(sandbox_rw_paths, "sandbox_rw_paths")
     try:
         conn.execute(
             "INSERT INTO accounts (account_id, provider, harness, alias,"
             " authorized_owner, credential_ref, capacity, teamrun_agent,"
-            " created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " sandbox_ro_paths, sandbox_rw_paths, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (account_id, provider, harness, alias, owner, credential_ref,
-             capacity, teamrun_agent or None, str(now or "")),
+             capacity, teamrun_agent or None, sandbox_ro_json,
+             sandbox_rw_json, str(now or "")),
         )
     except Exception as e:
         raise Conflict(f"account {account_id}: {e}") from e

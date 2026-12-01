@@ -6,13 +6,14 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 import uuid
 
 from . import accounts, gitops, notify
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
-from .runners import _write_durable
+from .runners import LocalRunner, _write_durable
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -52,23 +53,48 @@ esac
 # coordinator mirrors inbox -> canonical in submit_candidate/reconcile
 # (_mirror_attempt_inbox). The canonical update hook re-checks the
 # namespace; coordinator-owned refs stay unreachable from the worker.
+# D-204: the hook never invokes git in, or with GIT_DIR pointing at,
+# the worker-writable inbox. Incoming quarantined objects are exposed
+# to a host-created temporary bridge through git alternates; the bridge,
+# never the inbox, is the pushing repository. That ordering is specific
+# to pre-receive (the pushed refs do not exist yet); the later
+# coordinator mirror is the canonical fetch mandated by D-204.
 _INBOX_PRE_RECEIVE = """#!/bin/sh
 canon="__CANON__"
+inbox="__INBOX__"
 if [ -d "$canon" ]; then
-  # mirror BEFORE acceptance; objects stay visible via
-  # GIT_OBJECT_DIRECTORY, but GIT_QUARANTINE_PATH would make canon's
-  # receive-pack refuse the ref update — drop only the marker
-  unset GIT_QUARANTINE_PATH
+  quarantine=$GIT_OBJECT_DIRECTORY
+  cd / || exit 1
+  unset GIT_DIR GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES
   while read old new ref; do
     case "$ref" in
-      refs/scopepilot/attempts/__ATTEMPT_ID__/*)
-        if [ "$new" = "0000000000000000000000000000000000000000" ]; then
-          git push "$canon" ":$ref" || exit 1
-        else
-          git push "$canon" "+$new:$ref" || exit 1
-        fi ;;
+      refs/scopepilot/attempts/__ATTEMPT_ID__/*) ;;
       *) exit 1 ;;
     esac
+    tmp=$(mktemp -d /tmp/scopepilot-mirror.XXXXXX) || exit 1
+    git -c core.hooksPath=/dev/null init --bare -q "$tmp/repo.git" \
+      || { rm -rf "$tmp"; exit 1; }
+    mkdir -p "$tmp/repo.git/objects/info" || { rm -rf "$tmp"; exit 1; }
+    printf '%s\n' "$inbox/objects" \
+      > "$tmp/repo.git/objects/info/alternates" || { rm -rf "$tmp"; exit 1; }
+    if [ -n "$quarantine" ] && [ -d "$quarantine" ]; then
+      printf '%s\n' "$quarantine" \
+        >> "$tmp/repo.git/objects/info/alternates" \
+        || { rm -rf "$tmp"; exit 1; }
+    fi
+    if [ "$new" = "0000000000000000000000000000000000000000" ]; then
+      git -C "$tmp/repo.git" -c core.hooksPath=/dev/null \
+        push "$canon" ":$ref" \
+        || { rm -rf "$tmp"; exit 1; }
+    else
+      git -C "$tmp/repo.git" -c core.hooksPath=/dev/null \
+        update-ref "$ref" "$new" || { rm -rf "$tmp"; exit 1; }
+      git -C "$tmp/repo.git" -c core.hooksPath=/dev/null \
+        push "$canon" "+$new:$ref" \
+        || { rm -rf "$tmp"; exit 1; }
+    fi
+    rm -rf "$tmp"
   done
 fi
 exit 0
@@ -364,22 +390,51 @@ def _start_activity(attempt_id):
 _TERMINAL_STATUSES = {"exited", "cancelled", "finished"}
 
 
+def _termination_status(runner, handle):
+    if not handle:
+        return None
+    inspect = getattr(runner, "inspect", None)
+    if inspect is None:
+        return None
+    try:
+        return (inspect(handle) or {}).get("status")
+    except Exception:
+        return None
+
+
 def _termination_verified(runner, handle) -> bool:
     """Post-cancel proof of death (AC-S3/F2/F11): runner.cancel()
     returning only means the request was sent — LocalRunner.cancel()
     sends SIGTERM and returns without waiting, so the child may still
     be alive. Releasing the reservation therefore requires the
     runner's own inspect() to report a terminal status."""
-    if not handle:
+    return _termination_status(runner, handle) in _TERMINAL_STATUSES
+
+
+# SIGTERM delivery and the local supervisor's exit-after-child wait are
+# prompt, but neither is synchronous. Keep the stop bounded: no proof
+# inside this window is ambiguity, so the reservation quarantines instead
+# of being reused under a possibly-live worker (D-204/M16-F3).
+_LOCAL_STOP_TIMEOUT_S = 5.0
+_LOCAL_STOP_POLL_S = 0.02
+
+
+def _wait_for_termination(runner, handle) -> bool:
+    """Bounded post-cancel death evidence. 'gone' is never proof: it is
+    a missing runner record, so the child remains unaccounted for."""
+    if not handle or getattr(runner, "inspect", None) is None:
         return False
-    inspect = getattr(runner, "inspect", None)
-    if inspect is None:
-        return False
-    try:
-        status = (inspect(handle) or {}).get("status")
-    except Exception:
-        return False
-    return status in _TERMINAL_STATUSES
+    deadline = time.monotonic() + _LOCAL_STOP_TIMEOUT_S
+    while True:
+        status = _termination_status(runner, handle)
+        if status in _TERMINAL_STATUSES:
+            return True
+        if status == "gone":
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_LOCAL_STOP_POLL_S, remaining))
 
 
 def _task_field(task, key):
@@ -787,7 +842,19 @@ def launch(conn, runner, attempt, *, now=None):
     try:
         try:
             packet = _launch_packet(conn, attempt)
+            # D-204/M17-CRITIC-F1: key presence is authoritative at the
+            # scheduler boundary too. An invalid supplied cwd is a proven
+            # pre-spawn launch failure, never a runner-specific decision.
+            if "cwd" in packet:
+                cwd = packet["cwd"]
+                if (not isinstance(cwd, str) or not cwd
+                        or not os.path.isdir(cwd)):
+                    raise RuntimeError(
+                        f"launch packet: cwd is not a directory: {cwd!r}")
         except Exception as e:
+            # runner.start was never invoked; the common finally below
+            # discharges the durable launch-intent cover after the slots
+            # and dispatch intent have been resolved here.
             _fail_launch(conn, attempt, str(e), now)
             return None
         with tx(conn):
@@ -1181,12 +1248,13 @@ def _bind_attempt_push(canon, data_dir, workdir, attempt_id):
     inbox = os.path.join(data_dir, "inbox", f"{attempt_id}.git")
     if not os.path.isdir(inbox):
         os.makedirs(os.path.dirname(inbox), exist_ok=True)
-        gitops.git("init", "--bare", inbox)
+        gitops.git_no_hooks("init", "--bare", inbox)
         hooks = os.path.join(inbox, "hooks")
         for name, body in (("update", _INBOX_UPDATE_HOOK.replace(
                                "__ATTEMPT_ID__", attempt_id)),
                            ("pre-receive", _INBOX_PRE_RECEIVE.replace(
                                "__CANON__", canon).replace(
+                               "__INBOX__", inbox).replace(
                                "__ATTEMPT_ID__", attempt_id))):
             path = os.path.join(hooks, name)
             with open(path, "w") as f:
@@ -2033,7 +2101,8 @@ def spawn_in_flight(att) -> bool:
             and att["external_handle"] is None)
 
 
-def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
+def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
+                 runner=None):
     with tx(conn):
         att = _attempt(conn, attempt_id)
         if att["state"] in ("stopped", "failed", "abandoned",
@@ -2070,12 +2139,61 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
                              {"reason": f"stop-{att['state']}"}),
                          now=now)
         else:
-            _release_and_finish(conn, attempt_id, final_state, now)
-            # recycle only on the release path, and only when no other
-            # live attempt claims the task (F8): a quarantined attempt
-            # keeps the task reserved until reconcile resolves it
-            _recycle_task_if_unclaimed(
-                conn, att["task_id"], att["task_revision"], attempt_id)
+            cancel_error = None
+            if att["backend"] == "local":
+                # D-204/M16-F3: a local worker must be signalled through
+                # its runner, and its supervisor must report terminal
+                # death evidence, before the reservation can be reused.
+                # The conventional runner state path is the same one the
+                # CLI and autopilot construct for this data dir.
+                handle = att["external_handle"]
+                if handle is None:
+                    cancel_error = RuntimeError(
+                        "local stop: attempt has no external handle")
+                else:
+                    stop_runner = runner
+                    if stop_runner is None:
+                        data_dir = _data_dir(conn)
+                        try:
+                            stop_runner = (LocalRunner(os.path.join(
+                                data_dir, "local-runner.json"))
+                                if data_dir else None)
+                        except Exception as e:
+                            cancel_error = e
+                    cancel = getattr(stop_runner, "cancel", None)
+                    if cancel_error is None and cancel is None:
+                        cancel_error = RuntimeError(
+                            "local stop: runner cancellation unavailable")
+                    elif cancel_error is None:
+                        try:
+                            cancel(handle)
+                        except Exception as e:
+                            cancel_error = e
+                        else:
+                            if not _wait_for_termination(
+                                    stop_runner, handle):
+                                cancel_error = RuntimeError(
+                                    "local stop: worker termination "
+                                    "unverified")
+            if cancel_error is None:
+                _release_and_finish(conn, attempt_id, final_state, now)
+                # recycle only on the release path, and only when no other
+                # live attempt claims the task (F8): a quarantined attempt
+                # keeps the task reserved until reconcile resolves it
+                _recycle_task_if_unclaimed(
+                    conn, att["task_id"], att["task_revision"], attempt_id)
+            else:
+                conn.execute(
+                    "UPDATE attempts SET state='quarantined', updated_at=?"
+                    " WHERE attempt_id=?", (str(now), attempt_id))
+                _ensure_quarantined_slots(conn, att)
+                record_event(conn, "attempt.quarantined", "coordinator",
+                             project_id=att["project_id"],
+                             attempt_id=attempt_id,
+                             payload=json.dumps(
+                                 {"reason": "local-cancel-failed",
+                                  "error": str(cancel_error)}),
+                             now=now)
 
 
 def reconcile(conn, runners: dict, *, now=None, project_id=None):
@@ -2618,31 +2736,29 @@ def _mirror_attempt_inbox(conn, att, *, require_sha=None):
     """INTEG-F9: coordinator-side mirror of attempt refs from the
     per-attempt inbox into canonical. Inside the D-12 sandbox canonical
     is unmounted, so worker pushes land only in the inbox; the
-    coordinator publishes them here (canonical's update hook re-checks
-    the namespace). Fails closed: a failed push or a required SHA absent
-    from canonical raises."""
+    coordinator publishes them here; the fixed refspec confines the pull
+    to this attempt's namespace. Fails closed: a failed fetch or a
+    required SHA absent from canonical raises."""
     data_dir = _data_dir(conn)
     if not data_dir:
         return
     inbox = os.path.join(data_dir, "inbox", f"{att['attempt_id']}.git")
     canon = os.path.join(data_dir, "repos", f"{att['project_id']}.git")
     if os.path.isdir(inbox) and os.path.isdir(canon):
-        # a wildcard push fails when no refs match — check first
-        refs = gitops.git(
-            "for-each-ref",
-            f"refs/scopepilot/attempts/{att['attempt_id']}",
-            "--format=%(refname)", cwd=inbox)
-        if refs.strip():
-            try:
-                gitops.git(
-                    "push", canon,
-                    f"+refs/scopepilot/attempts/{att['attempt_id']}/*:"
-                    f"refs/scopepilot/attempts/{att['attempt_id']}/*",
-                    cwd=inbox)
-            except subprocess.CalledProcessError:
-                raise RuntimeError(
-                    "inbox mirror to canonical failed for "
-                    f"{att['attempt_id']}")
+        # D-204: canonical is the repository git runs in; the untrusted
+        # inbox is only a remote object source, never cwd or GIT_DIR.
+        # hooksPath is disabled explicitly and inherited by git's child
+        # transport processes. An empty namespace is a successful no-op.
+        refspec = (f"+refs/scopepilot/attempts/{att['attempt_id']}/*:"
+                   f"refs/scopepilot/attempts/{att['attempt_id']}/*")
+        try:
+            gitops.git(
+                "-C", canon, "-c", "core.hooksPath=/dev/null",
+                "fetch", "--no-tags", inbox, refspec)
+        except subprocess.CalledProcessError:
+            raise RuntimeError(
+                "inbox mirror to canonical failed for "
+                f"{att['attempt_id']}")
     if require_sha is not None and os.path.isdir(canon):
         if not gitops.has_commit(canon, require_sha):
             raise RuntimeError(
