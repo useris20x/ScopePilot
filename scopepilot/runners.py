@@ -20,6 +20,21 @@ OUTCOMES = ("completed", "needs_decision", "retryable_failure",
             "permanent_failure", "unknown")
 
 
+
+def _output_log_stats(log_path, err_path):
+    """Total bytes and newest mtime of sanitized runner output files."""
+    total = 0
+    newest = None
+    for path in (log_path, err_path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        total += st.st_size
+        newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
+    return {"log_bytes": total, "last_output_at": newest}
+
+
 def _fsync_dir(path):
     """fsync a directory so a just-created/removed entry in it is
     durable across a crash (AC-S3). Fails CLOSED: an open/fsync error
@@ -1195,16 +1210,25 @@ class AcpxRunner:
                 rc = None
         # provider output was sanitized by the supervisor before it
         # ever reached these files; classify on the recovered evidence
+        stats = _output_log_stats(h["log_path"], h["err_path"])
+        exit_signal = None
+        if isinstance(rc, int) and rc < 0:
+            try:
+                exit_signal = signal.Signals(-rc).name
+            except ValueError:
+                exit_signal = f"SIG{-rc}"
         if h.get("status") == "cancelled":
             return {"outcome": "permanent_failure", "handle": handle,
-                    "status": "cancelled", "pid": h["pid"]}
+                    "status": "cancelled", "pid": h["pid"],
+                    "exit_signal": exit_signal, **stats}
         events, malformed = self._read_events(h["log_path"])
         outcome, detail = _classify_events(
             events, malformed, exit_code=rc if rc is not None else -1)
         return {"outcome": outcome, "handle": handle, "status": "exited",
                 "pid": h["pid"], "exit_code": rc,
+                "exit_signal": exit_signal,
                 "events": len(events), "malformed_events": malformed,
-                "detail": detail}
+                "detail": detail, **stats}
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.

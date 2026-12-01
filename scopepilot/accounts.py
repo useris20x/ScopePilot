@@ -94,8 +94,10 @@ def revoke(conn, account_id, now=None):
             " 'quarantined')",
             (account_id,),
         ).fetchall()
+        from . import scheduler
         for att in live:
             _bump_fence(conn, att["task_id"], att["task_revision"], now)
+            scheduler.record_attempt_end(conn, att["attempt_id"], now=now)
             _release_slots(conn, att["attempt_id"])
             conn.execute(
                 "UPDATE attempts SET state='stopped', updated_at=?"
@@ -231,6 +233,121 @@ def eligibility(conn, account_id, *, project_id, role, backend,
         return "capacity-full"
     return None
 
+
+
+QUOTA_BLOCK_REASONS = {"health-cooldown", "limit-5h", "limit-week"}
+
+
+def eligibility_reasons(conn, account_id, *, project_id, role, backend,
+                        min_assurance="none", now=0.0):
+    """All independent reasons an account is ineligible (empty if eligible)."""
+    a = conn.execute(
+        "SELECT * FROM accounts WHERE account_id=?", (account_id,)
+    ).fetchone()
+    if a is None:
+        return ["not-enrolled"]
+    reasons = []
+    if not a["enabled"]:
+        reasons.append("disabled")
+    if a["lifecycle"] != "active":
+        reasons.append(f"lifecycle-{a['lifecycle']}")
+    if a["health"] == "expired":
+        reasons.append("health-expired")
+    if a["health"] == "cooldown" and (a["cooldown_until"] or 0) > now:
+        reasons.append("health-cooldown")
+    if ASSURANCE_ORDER[a["assurance"]] < ASSURANCE_ORDER[min_assurance]:
+        reasons.append("assurance-insufficient")
+    g = conn.execute(
+        "SELECT 1 FROM account_grants WHERE account_id=? AND project_id=?"
+        " AND role=? AND backend=?",
+        (account_id, project_id, role, backend),
+    ).fetchone()
+    if g is None:
+        reasons.append("no-grant")
+    if (a["limit_5h_seconds"] is not None
+            and usage_seconds(conn, account_id, 5 * 3600, now)
+            >= a["limit_5h_seconds"]):
+        reasons.append("limit-5h")
+    if (a["limit_week_seconds"] is not None
+            and usage_seconds(conn, account_id, 7 * 24 * 3600, now)
+            >= a["limit_week_seconds"]):
+        reasons.append("limit-week")
+    free = conn.execute(
+        "SELECT 1 FROM account_slots WHERE account_id=? AND attempt_id IS NULL",
+        (account_id,),
+    ).fetchone()
+    if free is None:
+        reasons.append("capacity-full")
+    return reasons
+
+
+def select_account_detailed(conn, selector, *, project_id, role, backend,
+                            min_assurance="none", now=0.0):
+    """select_account plus per-member complete ineligibility evidence."""
+    mode = selector.get("mode")
+    if mode == "exact":
+        account_id = selector["id"]
+        reasons = eligibility_reasons(
+            conn, account_id, project_id=project_id, role=role,
+            backend=backend, min_assurance=min_assurance, now=now)
+        return {"account_id": account_id if not reasons else None,
+                "reason": reasons[0] if reasons else None,
+                "evidence": {account_id: reasons}}
+    if mode == "pool":
+        members = conn.execute(
+            "SELECT account_id FROM pools WHERE pool_name=?",
+            (selector["name"],),
+        ).fetchall()
+        evidence = {}
+        for m in members:
+            acct = m["account_id"]
+            reasons = eligibility_reasons(
+                conn, acct, project_id=project_id, role=role,
+                backend=backend, min_assurance=min_assurance, now=now)
+            evidence[acct] = reasons
+            if not reasons:
+                return {"account_id": acct, "reason": None,
+                        "evidence": evidence}
+        return {"account_id": None,
+                "reason": "pool-empty" if not members else next(
+                    (r[0] for r in evidence.values() if r), "pool-empty"),
+                "evidence": evidence}
+    return {"account_id": None, "reason": "bad-selector", "evidence": {}}
+
+
+def select_with_fallback(conn, primary_selector, fallback_selectors, *,
+                         project_id, role, backend, min_assurance="none",
+                         now=0.0):
+    """Try policy-authorized fallbacks only for quota-only pool exhaustion."""
+    primary = dict(primary_selector)
+    first = select_account_detailed(
+        conn, primary, project_id=project_id, role=role, backend=backend,
+        min_assurance=min_assurance, now=now)
+    if first["account_id"] is not None:
+        return {"account_id": first["account_id"], "reason": None,
+                "selector": primary, "evidence": first["evidence"],
+                "fallback": None}
+    trigger = False
+    if primary.get("mode") == "pool" and first["evidence"]:
+        trigger = all(
+            reasons and set(reasons) <= QUOTA_BLOCK_REASONS
+            for reasons in first["evidence"].values())
+    if trigger:
+        for fallback_selector in fallback_selectors:
+            chosen = dict(fallback_selector)
+            picked = select_account_detailed(
+                conn, chosen, project_id=project_id, role=role,
+                backend=backend, min_assurance=min_assurance, now=now)
+            if picked["account_id"] is not None:
+                return {
+                    "account_id": picked["account_id"], "reason": None,
+                    "selector": chosen, "evidence": picked["evidence"],
+                    "fallback": {
+                        "primary": primary, "chosen": chosen,
+                        "quota_evidence": first["evidence"]}}
+    return {"account_id": None, "reason": first["reason"],
+            "selector": primary, "evidence": first["evidence"],
+            "fallback": None}
 
 def usage_report(conn, account_id=None, now=0.0):
     rows = conn.execute(

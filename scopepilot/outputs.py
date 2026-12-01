@@ -43,6 +43,7 @@ unexplained artifact is "incorrect_result" and counts.
 
 import json
 import re
+import signal
 from dataclasses import dataclass, replace
 
 from . import schemas
@@ -275,7 +276,7 @@ _LOG_SIGNATURES = (
 )
 
 
-def classify_failure(result, log_text):
+def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     """Classify a failed attempt and decide whether it consumes budget.
 
     `result` is the parse_output Result (or None when no output was
@@ -289,10 +290,19 @@ def classify_failure(result, log_text):
     if result is not None and result.error == BINDING_MISMATCH:
         return Failure("incorrect_result", True,
                        "output binds a different subject")
+    if exit_signal is None and isinstance(exit_code, int) and exit_code < 0:
+        try:
+            exit_signal = signal.Signals(-exit_code).name
+        except ValueError:
+            exit_signal = f"SIG{-exit_code}"
+    if exit_signal and not (log_text or "").strip():
+        return Failure("killed", False,
+                       f"terminated by {exit_signal} with an empty log")
     hit = _log_class(log_text)
     if hit:
         cls, pat = hit
-        return Failure(cls, False, f"backend log matches /{pat}/")
+        if cls != "quota" or exit_code != 0:
+            return Failure(cls, False, f"backend log matches /{pat}/")
     if result is not None and result.error is not None:
         return Failure("incorrect_result", True,
                        f"unusable role output ({result.error})")

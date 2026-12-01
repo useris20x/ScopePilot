@@ -149,10 +149,32 @@ def _failover_selector(task, policy):
     return routed if routed.get("mode") == "pool" else None
 
 
-def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
+def _attempt_diagnostics(col, info, output_text, log_text, now):
+    """Terminal process evidence exposed by the runner, with only
+    coordinator-derived fallbacks for the FakeRunner test double."""
+    def first(key):
+        val = col.get(key)
+        return info.get(key) if val is None else val
+    log_bytes = first("log_bytes")
+    if log_bytes is None and log_text is not None:
+        log_bytes = len(str(log_text).encode())
+    last_output = first("last_output_at")
+    if last_output is None and (output_text or log_text):
+        last_output = now
+    return {"exit_code": first("exit_code"),
+            "exit_signal": first("exit_signal"),
+            "last_output_at": last_output,
+            "log_bytes": log_bytes}
+
+
+def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
+                  diagnostics=None):
     """Classify a terminal but unusable attempt, charge or spare the task
     budget, then fail over inside the pool with the tried set."""
-    failure = outputs.classify_failure(res, log_text)
+    d = diagnostics or {}
+    failure = outputs.classify_failure(
+        res, log_text, exit_code=d.get("exit_code"),
+        exit_signal=d.get("exit_signal"))
     if att["account_id"]:
         if failure.error_class == "quota":
             accounts.set_health(conn, att["account_id"], "cooldown",
@@ -221,7 +243,7 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
 
 
 def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
-                    pending):
+                    pending, diagnostics=None):
     if col.get("outcome") == "completed" and res.ok:
         res = res.expect(
             project_id=project_id, task_id=att["task_id"],
@@ -233,13 +255,14 @@ def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
             return {"attempt_id": att["attempt_id"],
                     "task_id": att["task_id"], "role": "worker",
                     "candidate_sha": res.doc["candidate_sha"]}
-    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id,
+                            now, diagnostics=diagnostics)
     return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
             "role": "worker", "error_class": failure.error_class}
 
 
 def _collect_critic(conn, att, res, col, log_text, policy, project_id, now,
-                    pending):
+                    pending, diagnostics=None):
     # convention: critic tasks are named critic-<task>-r<rev>-<attempt>,
     # reviewing the submission made by that worker attempt
     m = _CRITIC_TASK.match(att["task_id"])
@@ -272,13 +295,15 @@ def _collect_critic(conn, att, res, col, log_text, policy, project_id, now,
             return {"attempt_id": att["attempt_id"],
                     "task_id": att["task_id"], "role": "critic",
                     "verdict": res.doc["verdict"]}
-    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id,
+                            now, diagnostics=diagnostics)
     return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
             "role": "critic", "error_class": failure.error_class}
 
 
 def _finish_critic_attempt(conn, att, now):
     with tx(conn):
+        scheduler.record_attempt_end(conn, att["attempt_id"], now=now)
         conn.execute(
             "UPDATE attempts SET state='completed', updated_at=?"
             " WHERE attempt_id=?", (str(now), att["attempt_id"]))
@@ -961,13 +986,19 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                     else info.get("log", ""))
         if att["role"] not in ("worker", "critic"):
             continue
+        diagnostics = _attempt_diagnostics(
+            col, info, output_text, log_text, now)
+        scheduler.record_attempt_end(conn, att["attempt_id"], now=now,
+                                     diagnostics=diagnostics)
         res = outputs.parse_output(att["role"], output_text)
         if att["role"] == "worker":
             entry = _collect_worker(conn, att, res, col, log_text, policy,
-                                    project_id, now, pending_workers)
+                                    project_id, now, pending_workers,
+                                    diagnostics=diagnostics)
         else:
             entry = _collect_critic(conn, att, res, col, log_text, policy,
-                                    project_id, now, pending_critics)
+                                    project_id, now, pending_critics,
+                                    diagnostics=diagnostics)
         report.collected.append(entry)
 
     # 4. submission receipts for valid worker output
@@ -977,7 +1008,8 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                 conn, attempt_id=att["attempt_id"],
                 candidate_sha=res.doc["candidate_sha"],
                 idempotency_key=f"autopilot-{att['attempt_id']}",
-                report_digest=scheduler.packet_digest(res.doc), now=now)
+                report_digest=scheduler.packet_digest(res.doc), report=res.doc,
+                now=now)
         except ScopePilotError as e:
             # superseded revision or stale fence: the attempt can never
             # submit, so finish it and free its slots instead of

@@ -7,7 +7,7 @@ import shutil
 import sys
 
 from . import accounts, ao_adapter, ao_agent, contracts, cutover, decisions
-from . import gates, gitops, handoff, milestone, planner, policy, promotion
+from . import gates, gitops, handoff, lessons, milestone, planner, policy, promotion
 from . import readiness, scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
@@ -120,6 +120,17 @@ def main(argv=None):
     c.add_argument("--checks", default="[]")
     c.add_argument("--dependencies", default="[]")
     c.add_argument("--criteria", default="[]")
+    c.add_argument("--tier", choices=["A", "B", "C"])
+    c.add_argument("--threats", help="comma-separated tier-A threat IDs")
+
+    sp = sub.add_parser("lesson")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("add")
+    c.add_argument("text")
+    c.add_argument("--paths", action="append", default=[])
+    c.add_argument("--tags", action="append", default=[])
+    c.add_argument("--source")
+    ssub.add_parser("list")
 
     sp = sub.add_parser("plan")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -201,6 +212,9 @@ def main(argv=None):
     c.add_argument("--candidate", required=True)
     c.add_argument("--idempotency-key", required=True)
     c.add_argument("--report-digest", default="")
+    c.add_argument("--report-json", help="worker report JSON object")
+    c = ssub.add_parser("show")
+    c.add_argument("id")
     c = ssub.add_parser("stop")
     c.add_argument("--id", required=True)
     c = ssub.add_parser("handoff")
@@ -510,8 +524,17 @@ def _dispatch(args, conn, clock):
             allowed_paths=json.loads(args.allowed_paths),
             mandatory_checks=json.loads(args.checks),
             dependencies=json.loads(args.dependencies),
-            criterion_ids=json.loads(args.criteria), now=now)
+            criterion_ids=json.loads(args.criteria), risk=args.tier,
+            threats=args.threats, now=now)
         return {"task_id": args.id, "status": "proposed"}
+
+    if args.cmd == "lesson":
+        if args.sub == "add":
+            return {"lesson_id": lessons.add_lesson(
+                conn, args.text, paths=args.paths, tags=args.tags,
+                source=args.source, now=now)}
+        if args.sub == "list":
+            return lessons.list_lessons(conn)
 
     if args.cmd == "plan" and args.sub == "approve":
         return {"eligible": contracts.approve_plan(
@@ -614,11 +637,21 @@ def _dispatch(args, conn, clock):
         return out
 
     if args.cmd == "attempt" and args.sub == "submit":
+        report = json.loads(args.report_json) if args.report_json else None
+        if report is not None and not isinstance(report, dict):
+            raise ScopePilotError("--report-json must be a JSON object")
         sid = scheduler.submit_candidate(
             conn, attempt_id=args.id, candidate_sha=args.candidate,
             idempotency_key=args.idempotency_key,
-            report_digest=args.report_digest, now=now)
+            report_digest=args.report_digest, report=report, now=now)
         return {"submission_id": sid}
+
+    if args.cmd == "attempt" and args.sub == "show":
+        row = conn.execute(
+            "SELECT * FROM attempts WHERE attempt_id=?", (args.id,)).fetchone()
+        if row is None:
+            raise ScopePilotError(f"attempt {args.id}: not found")
+        return dict(row)
 
     if args.cmd == "attempt" and args.sub == "stop":
         # D-44: a recorded AO session is killed + confirmed via

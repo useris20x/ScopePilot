@@ -137,6 +137,7 @@ from .scheduler import (DEFAULT_DISPATCH_MODEL, _account_active,
                         _bump_task_fence, _ensure_quarantined_slots,
                         _orphaned_mark_prior, _release_and_finish,
                         _recycle_task_if_unclaimed, packet_digest,
+                        record_attempt_end,
                         release_slots, stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
@@ -2048,6 +2049,7 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
             # mirrors stop_attempt
             _bump_task_fence(
                 conn, att["task_id"], att["task_revision"], now)
+        record_attempt_end(conn, attempt_id, now=now)
         conn.execute(
             "UPDATE attempts SET state='stopped', updated_at=?"
             " WHERE attempt_id=?", (str(now), attempt_id))

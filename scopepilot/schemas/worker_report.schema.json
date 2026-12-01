@@ -17,6 +17,11 @@
                       "description": "Subject revision, e.g. T-save-r2."},
     "attempt_id": {"type": "string", "minLength": 1},
     "candidate_sha": {"type": "string", "minLength": 1},
+    "threat_map": {
+      "type": "object",
+      "additionalProperties": {"type": "string"},
+      "description": "Optional threat-checklist clearance by threat ID; tier-A completeness is enforced outside the schema."
+    },
     "summary": {"type": "string"},
     "changed_files": {
       "type": "array",

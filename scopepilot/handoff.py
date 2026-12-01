@@ -3,8 +3,8 @@ import json
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound
 from .scheduler import (_ensure_quarantined_slots, _fence_current,
-                        new_attempt_id, packet_digest, release_slots,
-                        spawn_in_flight)
+                        new_attempt_id, packet_digest, record_attempt_end,
+                        release_slots, spawn_in_flight)
 
 
 def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
@@ -82,6 +82,8 @@ def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
             (fence, att["task_id"], att["task_revision"]))
         if not unresolved:
             release_slots(conn, attempt_id)
+        if not unresolved:
+            record_attempt_end(conn, attempt_id, now=now)
         conn.execute(
             "UPDATE attempts SET state=?, updated_at=?"
             " WHERE attempt_id=?",

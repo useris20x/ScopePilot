@@ -90,6 +90,51 @@ def _num(v):
         and math.isfinite(v)
 
 
+def _parse_fallback_entries(role, value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise PolicyError(f"roles.{role}.fallback: must be a list")
+    out = []
+    for i, entry in enumerate(value):
+        path = f"roles.{role}.fallback.{i}"
+        if not isinstance(entry, dict):
+            raise PolicyError(f"{path}: must be a table")
+        model = entry.get("model")
+        if model is not None and (not isinstance(model, str) or not model):
+            raise PolicyError(f"{path}.model: must be a non-empty string")
+        est = entry.get("est_usd")
+        if est is not None and (not _num(est) or est < 0):
+            raise PolicyError(f"{path}.est_usd: must be a non-negative number")
+        extras = {}
+        if model is not None:
+            extras["model"] = model
+        if est is not None:
+            extras["est_usd"] = est
+        mode = entry.get("mode")
+        if mode == "pool":
+            for k in entry:
+                if k not in ("mode", "name", "model", "est_usd"):
+                    raise PolicyError(f"{path}.{k}: unknown key")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise PolicyError(f"{path}.name: pool mode requires a non-empty pool name")
+            out.append({"mode": "pool", "name": name, **extras})
+        elif mode == "exact":
+            for k in entry:
+                if k not in ("mode", "account", "id", "model", "est_usd"):
+                    raise PolicyError(f"{path}.{k}: unknown key")
+            if ("account" in entry) == ("id" in entry):
+                raise PolicyError(f"{path}.account: exact mode requires exactly one of 'account' or 'id'")
+            val = entry.get("account", entry.get("id"))
+            if not isinstance(val, str) or not val:
+                raise PolicyError(f"{path}.account: exact mode requires a non-empty account id")
+            out.append({"mode": "exact", "id": val, "account": val, **extras})
+        else:
+            raise PolicyError(f"{path}.mode: must be 'pool' or 'exact'")
+    return out
+
+
 def _parse_roles(table):
     if not isinstance(table, dict) or not table:
         raise PolicyError("roles: required non-empty table")
@@ -117,7 +162,7 @@ def _parse_roles(table):
             extras["est_usd"] = est
         if mode == "pool":
             for k in entry:
-                if k not in ("mode", "name", "model", "est_usd"):
+                if k not in ("mode", "name", "model", "est_usd", "fallback"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             name = entry.get("name")
             if not isinstance(name, str) or not name:
@@ -128,7 +173,7 @@ def _parse_roles(table):
         elif mode == "exact":
             for k in entry:
                 if k not in ("mode", "account", "id", "model",
-                             "est_usd"):
+                             "est_usd", "fallback"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             if ("account" in entry) == ("id" in entry):
                 raise PolicyError(
@@ -144,6 +189,9 @@ def _parse_roles(table):
         else:
             raise PolicyError(
                 f"roles.{role}.mode: must be 'pool' or 'exact'")
+        fallback = _parse_fallback_entries(role, entry.get("fallback"))
+        if fallback is not None:
+            roles[role]["fallback"] = fallback
     return roles
 
 
@@ -318,7 +366,10 @@ def route(policy, role):
     """Return a copy of the account selector configured for role."""
     if role not in policy.roles:
         raise PolicyError(f"roles.{role}: unknown role")
-    return dict(policy.roles[role])
+    routed = dict(policy.roles[role])
+    if "fallback" in routed:
+        routed["fallback"] = [dict(x) for x in routed["fallback"]]
+    return routed
 
 
 def critic_pool(policy, tier):

@@ -3,12 +3,13 @@ import hashlib
 import json
 import os
 import sqlite3
+import signal
 import stat
 import subprocess
 import threading
 import uuid
 
-from . import accounts, gitops, notify
+from . import accounts, gitops, lessons, notify, threats
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
@@ -100,6 +101,50 @@ _TASK_SPEC_CANDIDATES = (
 )
 
 
+def _selector_for_attempt(conn, task, attempt_id):
+    """The dispatch selector durable for this attempt, falling back to
+    the task selector for pre-M20 rows."""
+    row = conn.execute(
+        "SELECT account_selector FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if row is not None and row["account_selector"]:
+        try:
+            return json.loads(row["account_selector"])
+        except (TypeError, json.JSONDecodeError):
+            pass
+    return json.loads(task["account_selector"])
+
+
+def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
+    """Fill terminal-attempt death evidence without overwriting the
+    first durable observation."""
+    att = _attempt(conn, attempt_id)
+    try:
+        wall = max(0.0, float(now or 0) - float(att["created_at"]))
+    except (TypeError, ValueError):
+        wall = None
+    d = diagnostics or {}
+    exit_code = d.get("exit_code")
+    exit_signal = d.get("exit_signal")
+    if isinstance(exit_code, int) and exit_code < 0:
+        if exit_signal is None:
+            try:
+                exit_signal = signal.Signals(-exit_code).name
+            except ValueError:
+                exit_signal = f"SIG{-exit_code}"
+        exit_code = None
+    conn.execute(
+        "UPDATE attempts SET ended_at=COALESCE(ended_at, ?),"
+        " exit_code=COALESCE(exit_code, ?),"
+        " exit_signal=COALESCE(exit_signal, ?),"
+        " wall_seconds=COALESCE(wall_seconds, ?),"
+        " last_output_at=COALESCE(last_output_at, ?),"
+        " log_bytes=COALESCE(log_bytes, ?)"
+        " WHERE attempt_id=?",
+        (now, exit_code, exit_signal, wall, d.get("last_output_at"),
+         d.get("log_bytes"), attempt_id))
+
+
 def _contract_fields(conn, task, *, attempt_id, account_id, fence,
                      deadline_at):
     """The immutable contract bound into the dispatch intent digest
@@ -138,6 +183,10 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
         "deadline_at": deadline_at,
         "fence": fence, "account_id": account_id,
     }
+    required_threats = threats.required_threat_ids(task)
+    if required_threats:
+        packet["threats"] = required_threats
+        packet["threat_checklist"] = threats.checklist_text()
     # the selector's declared model is digest-bound too — the model the
     # spend gate authorized is the model the runner receives. When the
     # selector names none the packet omits "model" BY DESIGN (M5M
@@ -148,7 +197,7 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
     # classification level. The reserved name is never written into
     # the selector or this packet: both carry only real model names,
     # so nothing invented reaches the runner.
-    model = json.loads(task["account_selector"]).get("model")
+    model = _selector_for_attempt(conn, task, attempt_id).get("model")
     if model is not None:
         packet["model"] = model
     return packet
@@ -422,7 +471,7 @@ def _attempt_needs_worker_slot(conn, att):
 
 
 def reserve(conn, task, *, min_assurance="none", now=None,
-            runner_name=None, policy=None):
+            runner_name=None, policy=None, selector_override=None):
     """Atomically: select account, claim account + worker slots, allocate
     fence, insert attempt and dispatch intent. Runs inside the caller's
     transaction; a slot-claim failure must abort the whole reserve.
@@ -431,7 +480,7 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     the packet digest binds it and launch reads the stored value — the
     model is never re-resolved downstream."""
     _restore_pending_quarantines(conn)
-    selector = json.loads(task["account_selector"])
+    selector = dict(selector_override or json.loads(task["account_selector"]))
     account_id, reason = accounts.select_account(
         conn, selector, project_id=task["project_id"], role=task["role"],
         backend=task["backend"], min_assurance=min_assurance, now=now or 0)
@@ -470,22 +519,24 @@ def reserve(conn, task, *, min_assurance="none", now=None,
                 routed_model = None
         if routed_model is not None:
             selector = {**selector, "model": routed_model}
-            conn.execute(
-                "UPDATE tasks SET account_selector=? WHERE task_id=?"
-                " AND task_revision=?",
-                (json.dumps(selector), task["task_id"],
-                 task["task_revision"]))
-            task = {k: task[k] for k in task.keys()}
-            task["account_selector"] = json.dumps(selector)
+            if selector_override is None:
+                conn.execute(
+                    "UPDATE tasks SET account_selector=? WHERE task_id=?"
+                    " AND task_revision=?",
+                    (json.dumps(selector), task["task_id"],
+                     task["task_revision"]))
+                task = {k: task[k] for k in task.keys()}
+                task["account_selector"] = json.dumps(selector)
     attempt_id = new_attempt_id()
     ts = str(now)
     conn.execute(
         "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
-        " role, backend, account_id, state, base_sha, created_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " role, backend, account_id, state, base_sha, created_at, updated_at,"
+        " account_selector)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (attempt_id, task["project_id"], task["task_id"], task["task_revision"],
          task["role"], task["backend"], account_id, "reserved",
-         task["base_sha"], ts, ts))
+         task["base_sha"], ts, ts, json.dumps(selector)))
     slot = conn.execute(
         "UPDATE account_slots SET attempt_id=?"
         " WHERE account_id=? AND ordinal=("
@@ -904,6 +955,7 @@ def _fail_launch(conn, attempt, error, now):
             (str(now), attempt["attempt_id"]))
         if cur.rowcount == 0:
             return
+        record_attempt_end(conn, attempt["attempt_id"], now=now)
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=?", (attempt["attempt_id"],))
@@ -1087,6 +1139,8 @@ def _launch_packet(conn, attempt):
             "digest persisted in the dispatch intent")
     packet["packet_digest"] = attempt["packet_digest"]
     packet["candidate_ref"] = gitops.attempt_ref(attempt["attempt_id"])
+    packet["lessons"] = lessons.lessons_for_paths(
+        conn, packet.get("allowed_paths") or [], limit=20)
     packet["prompt"] = _prompt(packet)
     cwd = _attempt_workspace(conn, attempt)
     if cwd:
@@ -1137,6 +1191,18 @@ def _prompt(packet):
                      "verifier): " + "; ".join(rendered) + ".")
     if packet.get("dependencies"):
         lines.append(f"Dependency tasks: {packet['dependencies']}.")
+    if packet.get("threat_checklist"):
+        lines.append(
+            "Tier-A threat checklist. Return threat_map in the worker "
+            "report; every listed ID must be `n/a: <reason>` or "
+            "`mitigated: <file:line>; test: <test name>`.\n"
+            + packet["threat_checklist"])
+    if packet.get("lessons"):
+        rendered = []
+        for row in packet["lessons"]:
+            rendered.append(f"- {row['text']}")
+        lines.append("Relevant lessons from prior work:\n"
+                     + "\n".join(rendered))
     if packet.get("deadline_at") is not None:
         lines.append(f"Deadline: {packet['deadline_at']}.")
     lines.append(
@@ -1605,15 +1671,46 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
             and _live_bucket_count(conn, task["project_id"], bucket)
             >= limit):
         return None, f"cap-{bucket}", None, ()
+    selector_override = None
+    fallback = None
+    if policy is not None:
+        try:
+            routed = policy_mod.route(policy, task["role"])
+        except ScopePilotError:
+            routed = {}
+        fallbacks = routed.get("fallback") or []
+        if fallbacks:
+            choice = accounts.select_with_fallback(
+                conn, json.loads(task["account_selector"]), fallbacks,
+                project_id=task["project_id"], role=task["role"],
+                backend=task["backend"], now=now or 0)
+            if choice.get("fallback") is not None:
+                selector_override = choice["selector"]
+                fallback = choice["fallback"]
+    spend_task = task
+    if selector_override is not None:
+        spend_task = {k: task[k] for k in task.keys()}
+        spend_task["account_selector"] = json.dumps(selector_override)
     try:
-        model, projected = _check_dispatch_spend(conn, policy, task)
+        model, projected = _check_dispatch_spend(conn, policy, spend_task)
     except policy_mod.SpendRefused:
         return (None, "spend-refused", None,
-                _escalate_spend_refusal(conn, policy, task, now))
+                _escalate_spend_refusal(conn, policy, spend_task, now))
     attempt, reason = reserve(conn, task, now=now,
-                              runner_name=runner_name, policy=policy)
+                              runner_name=runner_name, policy=policy,
+                              selector_override=selector_override)
     if attempt is not None:
         _charge_reserved_spend(conn, task, attempt, model, projected, now)
+        if fallback is not None:
+            record_event(
+                conn, "role.fallback", "coordinator",
+                project_id=task["project_id"],
+                attempt_id=attempt["attempt_id"],
+                payload=json.dumps({
+                    "role": task["role"], "primary": fallback["primary"],
+                    "chosen": fallback["chosen"],
+                    "quota_evidence": fallback["quota_evidence"]}),
+                now=now)
         if model is not None:
             # M5M/F15: the authorized classification commits atomically
             # with the reservation — a crash or a later launch failure
@@ -1963,23 +2060,26 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
 
 
 def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
-                     report_digest="", now=None):
+                     report_digest="", report=None, now=None):
     """Validate live submission authority (fence + state), then commit a
     submission receipt. Identical retries return the original receipt."""
     with tx(conn):
         att = _attempt(conn, attempt_id)
+        report_json = (json.dumps(report, sort_keys=True, separators=(",", ":"))
+                       if report is not None else None)
         existing = conn.execute(
             "SELECT * FROM submissions WHERE idempotency_key=?",
             (idempotency_key,)).fetchone()
         if existing is not None:
             if (existing["attempt_id"] == att["attempt_id"]
                     and existing["candidate_sha"] == candidate_sha
-                    and existing["report_digest"] == report_digest):
+                    and existing["report_digest"] == report_digest
+                    and existing["report_json"] == report_json):
                 return existing["submission_id"]
             raise Conflict(
                 f"idempotency key {idempotency_key} reused with new contents")
         task = conn.execute(
-            "SELECT active_fence FROM tasks WHERE task_id=? AND task_revision=?",
+            "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
             (att["task_id"], att["task_revision"])).fetchone()
         latest = conn.execute(
             "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?",
@@ -1993,6 +2093,11 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         if att["fence"] != task["active_fence"]:
             raise FenceError(
                 f"attempt {attempt_id} holds stale fence {att['fence']}")
+        required_threats = threats.required_threat_ids(task)
+        if required_threats:
+            threats.validate_threat_map(
+                report.get("threat_map") if isinstance(report, dict) else None,
+                required_threats)
         # INTEG-F9: inside the D-12 sandbox the candidate was pushed to
         # the attempt's inbox only; mirror it into canonical before
         # recording the submission so verification always finds the
@@ -2001,14 +2106,15 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         submission_id = f"sub-{attempt_id}"
         conn.execute(
             "INSERT INTO submissions (submission_id, idempotency_key,"
-            " attempt_id, candidate_sha, report_digest, fence, created_at)"
-            " VALUES (?,?,?,?,?,?,?)",
+            " attempt_id, candidate_sha, report_digest, report_json, fence,"
+            " created_at) VALUES (?,?,?,?,?,?,?,?)",
             (submission_id, idempotency_key, attempt_id, candidate_sha,
-             report_digest, att["fence"], str(now)))
+             report_digest, report_json, att["fence"], str(now)))
         # D-58: release BEFORE marking 'submitted' — the
         # unresolved-AO-spawn guard inside release_slots keys on the
         # pre-submit state; releasing after the state update would
         # hide a claimed NULL-handle attempt behind a terminal state.
+        record_attempt_end(conn, attempt_id, now=now)
         release_slots(conn, attempt_id)
         conn.execute(
             "UPDATE attempts SET state='submitted', updated_at=?"
@@ -2472,6 +2578,7 @@ def _bump_task_fence(conn, task_id, task_revision, now):
 
 
 def _release_and_finish(conn, attempt_id, state, now):
+    record_attempt_end(conn, attempt_id, now=now)
     release_slots(conn, attempt_id)
     conn.execute(
         "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?",
