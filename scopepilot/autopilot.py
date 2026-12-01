@@ -153,18 +153,31 @@ def _attempt_diagnostics(col, info, output_text, log_text, now):
     """Terminal process evidence exposed by the runner, with only
     coordinator-derived fallbacks for the FakeRunner test double."""
     def first(key):
-        val = col.get(key)
-        return info.get(key) if val is None else val
+        return col[key] if key in col else info.get(key)
+
+    unknown_reasons = {}
+    for evidence in (col, info):
+        reasons = evidence.get("unknown_reasons")
+        if not isinstance(reasons, dict):
+            continue
+        for key in ("exit_code", "exit_signal", "last_output_at", "log_bytes"):
+            if reasons.get(key):
+                unknown_reasons.setdefault(key, reasons[key])
     log_bytes = first("log_bytes")
-    if log_bytes is None and log_text is not None:
+    if (log_bytes is None and log_text is not None
+            and "log_bytes" not in unknown_reasons):
         log_bytes = len(str(log_text).encode())
     last_output = first("last_output_at")
-    if last_output is None and (output_text or log_text):
+    if (last_output is None and (output_text or log_text)
+            and "last_output_at" not in unknown_reasons):
         last_output = now
-    return {"exit_code": first("exit_code"),
-            "exit_signal": first("exit_signal"),
-            "last_output_at": last_output,
-            "log_bytes": log_bytes}
+    out = {"exit_code": first("exit_code"),
+           "exit_signal": first("exit_signal"),
+           "last_output_at": last_output,
+           "log_bytes": log_bytes}
+    if unknown_reasons:
+        out["unknown_reasons"] = unknown_reasons
+    return out
 
 
 def _primary_pool_selector(conn, task):

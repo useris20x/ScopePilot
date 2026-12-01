@@ -1,0 +1,643 @@
+# ScopePilot agent catalog (M21 / D-212).
+# Source of truth: team-run lines 101-212 and M21 milestone brief.
+# Malformed entries fail closed when loaded by scopepilot.agent_catalog.
+
+worker_order = [
+    "local",
+    "opencode-free",
+    "agy",
+    "numes",
+    "devin",
+    "devin-kk",
+    "go",
+    "copilot",
+]
+
+[agents.codex]
+binary = "codex"
+argv = ["codex", "exec", "--model", "{model}", "--dangerously-bypass-approvals-and-sandbox", "{packet}"]
+provider = "openai"
+harness = "codex-cli"
+teamrun_agent = "codex"
+roles = ["lead", "critic"]
+default_model = "gpt-6.1-terra"
+capacity = 1
+enabled = true
+
+[agents.codex.models."gpt-6.1-terra"]
+tier = "free"
+paid = false
+roles = ["lead", "critic"]
+
+[agents.codex.models."gpt-6-luna"]
+tier = "free"
+paid = false
+
+[agents.codex.models."gpt-6.1-sol"]
+tier = "free"
+paid = false
+roles = ["lead", "critic"]
+
+[agents.codex.accounts.codex-personal]
+home_dir = "~/.codex-personal"
+env = { CODEX_HOME = "~/.codex-personal" }
+sandbox_rw_paths = ["~/.codex-personal"]
+enabled = true
+
+[agents.codex.accounts.codex-work]
+home_dir = "~/.codex-work"
+env = { CODEX_HOME = "~/.codex-work" }
+sandbox_rw_paths = ["~/.codex-work"]
+enabled = true
+
+[agents.codex.accounts.codex-vss]
+home_dir = "~/.codex-vss"
+env = { CODEX_HOME = "~/.codex-vss" }
+sandbox_rw_paths = ["~/.codex-vss"]
+enabled = true
+
+
+[agents.devin]
+binary = "devin"
+argv = ["devin", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
+provider = "cognition"
+harness = "devin"
+teamrun_agent = "devin"
+roles = ["worker"]
+fallback_roles = ["lead"]
+default_model = "swe-2-1-high"
+capacity = 2
+enabled = true
+
+[agents.devin.models."swe-2-1-high"]
+tier = "free"
+paid = false
+
+[agents.devin.models."swe-2-flash-high"]
+tier = "free"
+paid = false
+
+[agents.devin.models."swe-2-high"]
+tier = "free"
+paid = false
+
+[agents.devin.models."swe-2-medium"]
+tier = "free"
+paid = false
+
+[agents.devin.models."swe-2-flash-medium"]
+tier = "free"
+paid = false
+
+[agents.devin.models."swe-2-high-lightning"]
+tier = "paid"
+paid = true
+
+[agents.devin.models."glm-5-3-high"]
+tier = "paid"
+paid = true
+
+[agents.devin.models."gemini-3-8-flash-high"]
+tier = "paid"
+paid = true
+
+[agents.devin.models."gpt-6-luna-medium"]
+tier = "paid"
+paid = true
+
+[agents.devin.accounts.devin]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.devin", "~/.local/share/devin"]
+capacity = 2
+enabled = true
+
+
+[agents.devin-kk]
+binary = "devin-kk"
+argv = ["devin-kk", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
+provider = "cognition"
+harness = "devin"
+teamrun_agent = "devin-kk"
+roles = ["worker"]
+default_model = "swe-2-1-high"
+capacity = 1
+enabled = true
+
+[agents.devin-kk.models."swe-2-1-high"]
+tier = "free"
+paid = false
+
+[agents.devin-kk.models."swe-2-flash-high"]
+tier = "free"
+paid = false
+
+[agents.devin-kk.models."swe-2-high"]
+tier = "free"
+paid = false
+
+[agents.devin-kk.models."swe-2-medium"]
+tier = "free"
+paid = false
+
+[agents.devin-kk.models."swe-2-flash-medium"]
+tier = "free"
+paid = false
+
+[agents.devin-kk.accounts.devin-kk]
+home_dir = "~/.devin-kk"
+env = {}
+sandbox_rw_paths = ["~/.devin-kk"]
+capacity = 1
+enabled = true
+
+
+[agents.agy]
+binary = "agy"
+argv = ["agy", "--model", "{model}", "--dangerously-skip-permissions", "--print", "{packet}"]
+model_list_argv = ["agy", "models"]
+provider = "google"
+harness = "agy"
+teamrun_agent = "agy"
+roles = ["worker"]
+default_model = "gemini-4-hydrogen-high"
+capacity = 1
+enabled = true
+
+[agents.agy.models."gemini-4-hydrogen-low"]
+tier = "free"
+paid = false
+
+[agents.agy.models."gemini-4-hydrogen-medium"]
+tier = "free"
+paid = false
+
+[agents.agy.models."gemini-4-hydrogen-high"]
+tier = "free"
+paid = false
+
+[agents.agy.models."gemini-4-hydrogen-xhigh"]
+tier = "free"
+paid = false
+
+[agents.agy.models."gemini-4-hydrogen-sonar"]
+tier = "free"
+paid = false
+
+[agents.agy.accounts.agy-useris20x]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = []
+enabled = true
+
+[agents.agy.accounts."agy-andrius.daranda"]
+home_dir = "~/.agy-accounts/andrius.daranda"
+env = { HOME = "~/.agy-accounts/andrius.daranda" }
+sandbox_rw_paths = ["~/.agy-accounts/andrius.daranda"]
+enabled = true
+
+[agents.agy.accounts."agy-studio.bars2"]
+home_dir = "~/.agy-accounts/studio.bars2"
+env = { HOME = "~/.agy-accounts/studio.bars2" }
+sandbox_rw_paths = ["~/.agy-accounts/studio.bars2"]
+enabled = true
+
+[agents.agy.accounts.agy-sentiqra]
+home_dir = "~/.agy-accounts/sentiqra"
+env = { HOME = "~/.agy-accounts/sentiqra" }
+sandbox_rw_paths = ["~/.agy-accounts/sentiqra"]
+enabled = true
+
+[agents.agy.accounts.agy-aegis20x]
+home_dir = "~/.agy-accounts/aegis20x"
+env = { HOME = "~/.agy-accounts/aegis20x" }
+sandbox_rw_paths = ["~/.agy-accounts/aegis20x"]
+enabled = false
+disabled_reason = "Google eligibility pending"
+
+
+[agents.local]
+binary = "opencode"
+argv = ["opencode", "run", "--agent", "local-worker", "-m", "ollama/qwen3.5:9b-32k", "--format", "json", "{packet}"]
+provider = "ollama"
+harness = "opencode"
+teamrun_agent = "local"
+roles = ["worker"]
+allowed_tiers = ["C"]
+default_model = "qwen3.5:9b"
+capacity = 1
+enabled = true
+
+[agents.local.models."qwen3.5:9b"]
+tier = "free"
+paid = false
+
+[agents.local.accounts.local]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.config/opencode", "~/.local/share/opencode"]
+capacity = 1
+enabled = true
+
+
+[agents.go]
+binary = "opencode"
+argv = ["opencode", "run", "-m", "opencode-go/{model}", "--format", "json", "{packet}"]
+provider = "opencode-go"
+harness = "opencode"
+teamrun_agent = "go"
+roles = ["worker", "critic"]
+fallback_roles = ["lead"]
+default_model = "kimi-k2.7-code"
+capacity = 1
+enabled = true
+
+[agents.go.models."gemini-4-argon"]
+tier = "free"
+paid = false
+roles = ["worker", "critic", "lead"]
+
+[agents.go.models."grok-4.7"]
+tier = "free"
+paid = false
+roles = ["worker", "critic", "lead"]
+
+[agents.go.models."kimi-k3.1-pro"]
+tier = "free"
+paid = false
+roles = ["worker", "critic", "lead"]
+
+[agents.go.models."qwen3.8-max"]
+tier = "free"
+paid = false
+roles = ["worker", "critic"]
+
+[agents.go.models."deepseek-v4-pro"]
+tier = "free"
+paid = false
+roles = ["worker", "critic"]
+
+[agents.go.models."kimi-k3"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."kimi-k2.7-code"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."glm-5.3"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."glm-5.2"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."glm-5.3-flash"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."qwen3.8-flash"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."qwen3.7-plus"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."mimo-v2.6-pro"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."mimo-v2.6-flash"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."mimo-v2.5-pro"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."mimo-v2.5"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."minimax-m3"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."minimax-m3.1-flash"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."hy4"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."hy4-preview"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."hy3"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."step-5-preview"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."longcat-2.0"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."gpt-6-luna"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."gpt-5.6-luna"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."claude-haiku-5-5"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."deepseek-v4.1-flash"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.models."beam-free"]
+tier = "free"
+paid = false
+roles = ["worker"]
+
+[agents.go.accounts.go]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.config/opencode", "~/.local/share/opencode"]
+enabled = true
+
+
+[agents.opencode-free]
+binary = "opencode"
+argv = ["opencode", "run", "-m", "{model}", "--format", "json", "{packet}"]
+provider = "opencode"
+harness = "opencode"
+teamrun_agent = "opencode"
+roles = ["worker"]
+default_model = "opencode/big-pickle"
+capacity = 1
+enabled = true
+
+[agents.opencode-free.models."opencode/big-pickle"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/deepseek-v4.1-flash-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/glm-5.3-flash-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/mimo-v2.6-flash-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/nemotron-3.5-lightning-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/longcat-2.5-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/flint-40b-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/beam-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.models."opencode/inkling-2-small-free"]
+tier = "free"
+paid = false
+
+[agents.opencode-free.accounts.opencode]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.config/opencode", "~/.local/share/opencode"]
+enabled = true
+
+
+[agents.numes]
+binary = "opencode"
+argv = ["opencode", "run", "--agent", "local-worker", "-m", "numes/{model}", "--format", "json", "{packet}"]
+provider = "numes"
+harness = "opencode"
+teamrun_agent = "numes"
+roles = ["worker"]
+allowed_tiers = ["B", "C"]
+default_model = "z-ai/glm-5.3"
+capacity = 1
+enabled = true
+
+[agents.numes.models."z-ai/glm-5.3"]
+tier = "free"
+paid = false
+
+[agents.numes.models."moonshotai/kimi-k3.1-pro"]
+tier = "free"
+paid = false
+
+[agents.numes.models."deepseek/deepseek-v4.1-flash"]
+tier = "free"
+paid = false
+
+[agents.numes.accounts.numes]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.config/opencode", "~/.local/share/opencode"]
+enabled = true
+
+
+[agents.copilot]
+binary = "copilot"
+argv = ["copilot", "--model", "{model}", "--allow-all-tools", "--allow-all-paths", "-s", "-p", "{packet}"]
+provider = "github"
+harness = "copilot"
+teamrun_agent = "copilot"
+roles = ["worker"]
+default_model = "mai-code-2-flash"
+capacity = 2
+enabled = true
+
+[agents.copilot.models."mai-code-2-flash"]
+tier = "free"
+paid = false
+
+[agents.copilot.models."auto"]
+tier = "free"
+paid = false
+
+[agents.copilot.accounts.copilot]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.copilot"]
+capacity = 2
+enabled = true
+
+
+[agents.mimo-code]
+binary = "mimo-code"
+argv = ["mimo-code", "run", "-m", "{model}", "--format", "json", "{packet}"]
+provider = "xiaomi"
+harness = "mimo-code"
+teamrun_agent = "mimo-code"
+roles = ["worker"]
+default_model = "mimo-v2.6-pro"
+capacity = 1
+enabled = false
+disabled_reason = "paid since 2026-07-26; spend limit 0; MiMo models are already reachable through Go Plus mimo-v2.6-pro"
+
+[agents.mimo-code.models."mimo-v2.6-pro"]
+tier = "paid"
+paid = true
+
+[agents.mimo-code.models."mimo-v2.6-flash"]
+tier = "paid"
+paid = true
+
+[agents.mimo-code.accounts.mimo]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = []
+enabled = false
+disabled_reason = "paid since 2026-07-26; spend limit 0; MiMo models are already reachable through Go Plus mimo-v2.6-pro"
+
+
+[agents.kiro]
+binary = "kiro-cli"
+argv = ["kiro-cli", "chat", "--no-interactive", "--trust-all-tools", "--model", "{model}", "{packet}"]
+provider = "aws"
+harness = "kiro"
+teamrun_agent = "kiro"
+roles = ["worker"]
+default_model = "auto"
+capacity = 1
+enabled = false
+disabled_reason = "owner 2026-12-01: temporarily disabled"
+
+[agents.kiro.models."auto"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."claude-sonnet-4.5"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."claude-haiku-4.5"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."deepseek-3.2"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."minimax-m2.5"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."minimax-m2.1"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."glm-5"]
+tier = "paid"
+paid = true
+
+[agents.kiro.models."qwen3-coder-next"]
+tier = "paid"
+paid = true
+
+[agents.kiro.accounts.kiro]
+home_dir = "~"
+env = {}
+sandbox_rw_paths = ["~/.kiro"]
+enabled = false
+disabled_reason = "owner 2026-12-01: temporarily disabled"
+
+
+[agents.claude-worker]
+binary = "claude-worker"
+argv = ["claude-worker", "--model", "{model}", "-p", "{packet}"]
+provider = "anthropic"
+harness = "claude-code"
+teamrun_agent = "claude-worker"
+roles = ["worker"]
+default_model = "claude-sonnet-5-5"
+capacity = 1
+enabled = false
+disabled_reason = "paused by owner 2026-11-30"
+
+[agents.claude-worker.models."claude-sonnet-5-5"]
+tier = "free"
+paid = false
+
+[agents.claude-worker.accounts.claude-worker]
+home_dir = "~/.claude-worker"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-worker" }
+sandbox_rw_paths = ["~/.claude-worker"]
+enabled = false
+disabled_reason = "paused by owner 2026-11-30"
+
+
+[agents.claude-writer]
+binary = "claude-writer"
+argv = ["claude-writer", "--model", "{model}", "--permission-mode", "acceptEdits", "-p", "{packet}"]
+provider = "anthropic"
+harness = "claude-code"
+teamrun_agent = "claude-writer"
+roles = []
+default_model = "claude-sonnet-5-5"
+capacity = 1
+enabled = false
+disabled_reason = "owner 2026-11-24 20:00: not used"
+
+[agents.claude-writer.models."claude-sonnet-5-5"]
+tier = "free"
+paid = false
+
+[agents.claude-writer.models."claude-opus-5-5"]
+tier = "free"
+paid = false
+
+[agents.claude-writer.accounts.claude-writer]
+home_dir = "~/.claude-writer"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-writer" }
+sandbox_rw_paths = ["~/.claude-writer"]
+enabled = false
+disabled_reason = "owner 2026-11-24 20:00: not used"

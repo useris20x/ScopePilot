@@ -216,10 +216,20 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
         "last_output_at": d.get("last_output_at"),
         "log_bytes": d.get("log_bytes"),
     }
+    provisional = d.get("provisional_diagnostics")
+    if not isinstance(provisional, dict):
+        provisional = {}
+    for key in provisional:
+        if key in fields:
+            fields[key] = None
+    evidence_reasons = dict(d.get("unknown_reasons") or {})
+    for key in provisional:
+        if key in fields:
+            evidence_reasons.setdefault(key, "running_at_terminal_record")
     is_acpx = (_task_field(att, "runner") == "acpx"
                or _task_field(att, "backend") == "acpx")
     null_reasons = _diagnostic_null_reasons(
-        fields, d.get("unknown_reasons"),
+        fields, evidence_reasons,
         last_output_default=("log_unavailable" if is_acpx
                              else "runner supplied no last-output timestamp"),
         log_bytes_default=("log_unavailable" if is_acpx
@@ -240,13 +250,16 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
          None if exit_known else exit_signal, wall,
          fields["last_output_at"], fields["log_bytes"], attempt_id))
     if first_end:
+        payload = {
+            "diagnostics": fields,
+            "null_reasons": null_reasons,
+        }
+        if provisional:
+            payload["provisional_diagnostics"] = provisional
         record_event(
             conn, "attempt.ended", "coordinator",
             project_id=att["project_id"], attempt_id=attempt_id,
-            payload=json.dumps({
-                "diagnostics": fields,
-                "null_reasons": null_reasons,
-            }), now=now)
+            payload=json.dumps(payload), now=now)
 
 
 def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
@@ -265,9 +278,11 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
         for err in errors:
             for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
                 reasons.setdefault(key, err)
+    runner_keys = set()
     for key, value in runner_evidence.items():
         if result.get(key) is None:
             result[key] = value
+            runner_keys.add(key)
     for key, rsn in runner_reasons.items():
         if result.get(key) is None:
             reasons.setdefault(key, rsn)
@@ -277,6 +292,12 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
     elif (_task_field(att, "backend") != "ao"
           and running_reason and observed_status == "running"):
         reason = running_reason
+        provisional = {
+            key: result[key] for key in sorted(runner_keys)
+            if result.get(key) is not None
+        }
+        if provisional:
+            result["provisional_diagnostics"] = provisional
     if reason:
         code = result.get("exit_code")
         sig = result.get("exit_signal")
@@ -748,6 +769,33 @@ def _attempt_needs_worker_slot(conn, att):
     return task is not None and _needs_worker_slot(task)
 
 
+def _routed_role_config(policy, role):
+    """The role's policy route, or {} when the role has no valid route."""
+    if policy is None:
+        return {}
+    try:
+        return policy_mod.route(policy, role)
+    except ScopePilotError:
+        return {}
+
+
+def _effective_dispatch_selector(task, policy, selector_override=None):
+    """The selector whose model authorization must govern account choice."""
+    selector = dict(selector_override or json.loads(task["account_selector"]))
+    if selector.get("model") is None:
+        routed_model = _routed_role_config(policy, task["role"]).get("model")
+        if routed_model is not None:
+            selector["model"] = routed_model
+    return selector
+
+
+def _selection_constraints(policy, task):
+    """Risk-tier and spend inputs account selection must enforce."""
+    spend_limit = (policy_mod.spend_limit(policy, task["project_id"])
+                   if policy is not None else None)
+    return threats.task_tier(task["risk"]), spend_limit
+
+
 def reserve(conn, task, *, min_assurance="none", now=None,
             runner_name=None, policy=None, selector_override=None):
     """Atomically: select account, claim account + worker slots, allocate
@@ -758,10 +806,13 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     the packet digest binds it and launch reads the stored value — the
     model is never re-resolved downstream."""
     _restore_pending_quarantines(conn)
-    selector = dict(selector_override or json.loads(task["account_selector"]))
+    selector = _effective_dispatch_selector(task, policy, selector_override)
+    tier, spend_limit = _selection_constraints(policy, task)
     account_id, reason = accounts.select_account(
         conn, selector, project_id=task["project_id"], role=task["role"],
-        backend=task["backend"], min_assurance=min_assurance, now=now or 0)
+        backend=task["backend"], min_assurance=min_assurance, now=now or 0,
+        model=selector.get("model"), tier=tier,
+        spend_limit_usd=spend_limit)
     if account_id is None:
         return None, reason
     # The eligible-task claim is conditional and runs inside the same
@@ -781,30 +832,18 @@ def reserve(conn, task, *, min_assurance="none", now=None,
         (task["task_id"], task["task_revision"]))
     if cur.rowcount == 0:
         raise Conflict("task-not-eligible")
-    # D-43/F7: resolve the authorized model once — selector's explicit
-    # model, else the role's routed policy model — and pin it into the
-    # durable selector. The dispatch packet built below binds it into
-    # the digest, and _launch_packet/_digest_intact re-derive it from
-    # this stored value: the model the spend gate authorized is exactly
-    # what the runner receives, and nothing re-resolves it later.
-    if selector.get("model") is None:
-        routed_model = None
-        if policy is not None:
-            try:
-                routed_model = policy_mod.route(
-                    policy, task["role"]).get("model")
-            except ScopePilotError:
-                routed_model = None
-        if routed_model is not None:
-            selector = {**selector, "model": routed_model}
-            if selector_override is None:
-                conn.execute(
-                    "UPDATE tasks SET account_selector=? WHERE task_id=?"
-                    " AND task_revision=?",
-                    (json.dumps(selector), task["task_id"],
-                     task["task_revision"]))
-                task = {k: task[k] for k in task.keys()}
-                task["account_selector"] = json.dumps(selector)
+    # D-43/F7: the effective authorized model was resolved before account
+    # selection. Pin that same value into the durable selector; the packet
+    # digest binds it and launch never re-resolves it downstream.
+    if (selector_override is None
+            and selector != json.loads(task["account_selector"])):
+        conn.execute(
+            "UPDATE tasks SET account_selector=? WHERE task_id=?"
+            " AND task_revision=?",
+            (json.dumps(selector), task["task_id"],
+             task["task_revision"]))
+        task = {k: task[k] for k in task.keys()}
+        task["account_selector"] = json.dumps(selector)
     attempt_id = new_attempt_id()
     ts = str(now)
     conn.execute(
@@ -1967,20 +2006,21 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
         return None, f"cap-{bucket}", None, ()
     selector_override = None
     fallback = None
+    tier, spend_limit = _selection_constraints(policy, task)
     if policy is not None:
-        try:
-            routed = policy_mod.route(policy, task["role"])
-        except ScopePilotError:
-            routed = {}
+        routed = _routed_role_config(policy, task["role"])
         fallbacks = routed.get("fallback") or []
         if fallbacks:
+            primary_selector = _effective_dispatch_selector(task, policy)
             choice = accounts.select_with_fallback(
-                conn, json.loads(task["account_selector"]), fallbacks,
+                conn, primary_selector, fallbacks,
                 project_id=task["project_id"], role=task["role"],
-                backend=task["backend"], now=now or 0)
+                backend=task["backend"], now=now or 0,
+                tier=tier, spend_limit_usd=spend_limit)
             if choice.get("fallback") is not None:
                 selector_override = choice["selector"]
-                fallback = choice["fallback"]
+                fallback = dict(choice["fallback"])
+                fallback["primary"] = json.loads(task["account_selector"])
     spend_task = task
     if selector_override is not None:
         spend_task = {k: task[k] for k in task.keys()}

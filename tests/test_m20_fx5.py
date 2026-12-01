@@ -494,11 +494,18 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
     keep_row = attempt_row(env, atts["t-keep"]["attempt_id"])
     assert keep_row["exit_code"] is None
     assert keep_row["exit_signal"] is None
-    assert keep_row["last_output_at"] == t0 - 1
-    assert keep_row["log_bytes"] == 25
-    assert _end_event(env.conn, atts["t-keep"]["attempt_id"])["null_reasons"] == {
+    assert keep_row["last_output_at"] is None
+    assert keep_row["log_bytes"] is None
+    keep_ev = _end_event(env.conn, atts["t-keep"]["attempt_id"])
+    assert keep_ev["provisional_diagnostics"] == {
+        "last_output_at": t0 - 1,
+        "log_bytes": 25,
+    }
+    assert keep_ev["null_reasons"] == {
         "exit_code": "running_at_terminal_record",
         "exit_signal": "running_at_terminal_record",
+        "last_output_at": "running_at_terminal_record",
+        "log_bytes": "running_at_terminal_record",
     }
 
     # (d) Reconcile while still running does not invent exit/signal or emit backfill.
@@ -513,8 +520,8 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
         assert [k for k, _ in _diag_events(env.conn, atts[tid]["attempt_id"])] == [
             "attempt.ended"]
 
-    # (b) Processes end: reconcile fills NULL fields and records backfill events;
-    # (c) pre-existing known values are never overwritten.
+    # (b) Processes end: reconcile fills NULL fields with final evidence and
+    # records backfill events; (c) once filled, known final values are never overwritten.
     env.clock.advance(5)
     t_done = env.clock.now()
     state = env.runner._load()
@@ -527,7 +534,8 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
     # t-ho ended without providing exit/log evidence -> honest unavailable reasons.
     state["handles"][atts["t-ho"]["external_handle"]].update(
         status="finished")
-    # t-keep now finished with changed log_bytes/last_output_at; only NULL exit_code fills.
+    # t-keep now finishes with changed final log_bytes/last_output_at; the
+    # earlier live values were provisional, so every NULL terminal field fills.
     state["handles"][atts["t-keep"]["external_handle"]].update(
         status="finished", exit_code=7, last_output_at=9999.0, log_bytes=888)
     env.runner._save(state)
@@ -580,11 +588,12 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
     r_keep = attempt_row(env, atts["t-keep"]["attempt_id"])
     assert r_keep["exit_code"] == 7
     assert r_keep["exit_signal"] is None
-    assert r_keep["last_output_at"] == t0 - 1
-    assert r_keep["log_bytes"] == 25
+    assert r_keep["last_output_at"] == 9999.0
+    assert r_keep["log_bytes"] == 888
     ev_keep = _diag_events(env.conn, atts["t-keep"]["attempt_id"])
     assert ev_keep[-1][0] == "attempt.diagnostics_backfilled"
-    assert ev_keep[-1][1]["filled"] == {"exit_code": 7}
+    assert ev_keep[-1][1]["filled"] == {
+        "exit_code": 7, "last_output_at": 9999.0, "log_bytes": 888}
 
     # Mutate runner state and re-run reconcile -> non-NULLs stay unchanged and idempotent.
     state["handles"][atts["t-keep"]["external_handle"]].update(
@@ -594,18 +603,21 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
     rep_again = scheduler.reconcile(
         env.conn, {"fake": env.runner}, now=t_done + 5)
     assert rep_again["backfilled"] == []
-    assert attempt_row(env, atts["t-keep"]["attempt_id"])["exit_code"] == 7
-    assert attempt_row(env, atts["t-keep"]["attempt_id"])["exit_signal"] is None
+    keep_after = attempt_row(env, atts["t-keep"]["attempt_id"])
+    assert keep_after["exit_code"] == 7
+    assert keep_after["exit_signal"] is None
+    assert keep_after["last_output_at"] == 9999.0
+    assert keep_after["log_bytes"] == 888
     assert len(_diag_events(env.conn, atts["t-ho"]["attempt_id"])) == 2
 
 
 @pytest.mark.integration
 def test_ac_d1_f3_r3_integration_acpx_cli_stop_and_reconcile_backfill(
         env, tmp_path, monkeypatch):
-    """AC-D1-F3-R3: real AcpxRunner + CLI `attempt stop` while running records
-    durable log_bytes/last_output_at + running_at_terminal_record for exit/signal,
-    then after process termination CLI `reconcile` backfills exit_signal without
-    overwriting pre-existing log_bytes/last_output_at."""
+    """AC-D1-F3-R3/F9: real AcpxRunner + CLI `attempt stop` while running keeps
+    live log_bytes/last_output_at provisional rather than terminal; after process
+    termination CLI `reconcile` installs the final values and never overwrites
+    those known terminal values later."""
     from test_acpx_runner import require_sandbox
 
     require_sandbox()
@@ -649,13 +661,17 @@ def test_ac_d1_f3_r3_integration_acpx_cli_stop_and_reconcile_backfill(
         assert row_running["state"] == "stopped"
         assert row_running["exit_code"] is None
         assert row_running["exit_signal"] is None
-        orig_bytes = row_running["log_bytes"]
-        orig_mtime = row_running["last_output_at"]
-        assert orig_bytes > 0
-        assert orig_mtime is not None
-        assert _end_event(env.conn, att_id)["null_reasons"] == {
+        assert row_running["log_bytes"] is None
+        assert row_running["last_output_at"] is None
+        end_ev = _end_event(env.conn, att_id)
+        provisional = end_ev["provisional_diagnostics"]
+        assert provisional["log_bytes"] > 0
+        assert provisional["last_output_at"] is not None
+        assert end_ev["null_reasons"] == {
             "exit_code": "running_at_terminal_record",
             "exit_signal": "running_at_terminal_record",
+            "last_output_at": "running_at_terminal_record",
+            "log_bytes": "running_at_terminal_record",
         }
 
         # Reconcile while still running preserves NULL exit/signal.
@@ -671,7 +687,8 @@ def test_ac_d1_f3_r3_integration_acpx_cli_stop_and_reconcile_backfill(
         (Path(rec["cwd"]) / "done.flag").write_text("go\n")
 
     _wait_exited(runner, handle)
-    assert runner.collect(handle)["log_bytes"] > orig_bytes
+    final_stats = runner.collect(handle)
+    assert final_stats["log_bytes"] > provisional["log_bytes"]
     res_rec2 = subprocess.run(
         [sys.executable, "-m", "scopepilot", "--data-dir", env.data_dir,
          "reconcile"],
@@ -686,16 +703,22 @@ def test_ac_d1_f3_r3_integration_acpx_cli_stop_and_reconcile_backfill(
     assert res_show.returncode == 0, res_show.stderr
     shown = json.loads(res_show.stdout)
     assert shown["exit_code"] == 7
-    assert shown["log_bytes"] == orig_bytes
-    assert shown["last_output_at"] == orig_mtime
+    assert shown["log_bytes"] == final_stats["log_bytes"]
+    assert shown["last_output_at"] == pytest.approx(
+        final_stats["last_output_at"])
+    assert shown["log_bytes"] != provisional["log_bytes"]
 
     row_after = attempt_row(env, att_id)
     assert row_after["exit_code"] == 7
     assert row_after["exit_signal"] is None
-    assert row_after["log_bytes"] == orig_bytes
-    assert row_after["last_output_at"] == orig_mtime
+    assert row_after["log_bytes"] == final_stats["log_bytes"]
+    assert row_after["last_output_at"] == pytest.approx(
+        final_stats["last_output_at"])
     events = _diag_events(env.conn, att_id)
     assert events[-1][0] == "attempt.diagnostics_backfilled"
-    assert events[-1][1]["filled"] == {"exit_code": 7}
+    assert events[-1][1]["filled"]["exit_code"] == 7
+    assert events[-1][1]["filled"]["log_bytes"] == final_stats["log_bytes"]
+    assert events[-1][1]["filled"]["last_output_at"] == pytest.approx(
+        final_stats["last_output_at"])
     assert events[-1][1]["null_reasons"] == {
         "exit_signal": "process ended with an exit code"}

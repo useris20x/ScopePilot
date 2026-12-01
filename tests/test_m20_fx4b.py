@@ -371,9 +371,10 @@ def test_ac_d1_f3_r2_cancelled_acpx_preserves_nonnegative_exit_and_unknown(
 @pytest.mark.integration
 def test_ac_d1_f3_r2_running_acpx_exposes_logs_without_inventing_exit(
         env, tmp_path, monkeypatch):
-    """AC-D1-F3-R2: a still-running AcpxRunner exposes durable log_bytes,
-    last_output_at, and sanitized bounded tails while keeping exit_code and
-    exit_signal None, and CLI stop records accurate null reasons."""
+    """AC-D1-F3-R2/F9: a still-running AcpxRunner exposes live log_bytes,
+    last_output_at, and sanitized bounded tails as provisional evidence while
+    keeping every terminal diagnostic NULL, and CLI stop records accurate null
+    reasons."""
     from test_acpx_runner import require_sandbox
 
     require_sandbox()
@@ -429,18 +430,22 @@ def test_ac_d1_f3_r2_running_acpx_exposes_logs_without_inventing_exit(
         assert row["state"] == "stopped"
         assert row["exit_code"] is None
         assert row["exit_signal"] is None
-        assert row["log_bytes"] > _OUTPUT_TAIL_BYTES
-        assert row["last_output_at"] is not None
+        assert row["log_bytes"] is None
+        assert row["last_output_at"] is None
         assert row["wall_seconds"] is not None
 
         ev = _end_event(env, att_id)
         assert ev["diagnostics"]["exit_code"] is None
         assert ev["diagnostics"]["exit_signal"] is None
-        assert ev["diagnostics"]["log_bytes"] > _OUTPUT_TAIL_BYTES
-        assert ev["diagnostics"]["last_output_at"] is not None
+        assert ev["diagnostics"]["log_bytes"] is None
+        assert ev["diagnostics"]["last_output_at"] is None
+        assert ev["provisional_diagnostics"]["log_bytes"] > _OUTPUT_TAIL_BYTES
+        assert ev["provisional_diagnostics"]["last_output_at"] is not None
         assert ev["null_reasons"] == {
             "exit_code": "running_at_terminal_record",
             "exit_signal": "running_at_terminal_record",
+            "last_output_at": "running_at_terminal_record",
+            "log_bytes": "running_at_terminal_record",
         }
     finally:
         runner.cancel(handle)

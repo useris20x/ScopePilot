@@ -21,7 +21,7 @@ exclude = ["scopepilot.__pycache__", "scopepilot.*.__pycache__"]
 namespaces = true
 
 [tool.setuptools.package-data]
-"scopepilot" = ["ao_rules.md", "threats.md"]
+"scopepilot" = ["ao_rules.md", "threats.md", "agents.toml"]
 "scopepilot.schemas" = ["*.schema.json"]
 "scopepilot.templates" = ["policy.toml"]
 
