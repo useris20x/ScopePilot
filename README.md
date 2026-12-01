@@ -463,6 +463,21 @@ python3 -m scopepilot.autopilot --data-dir .scopepilot --project notes-b --inter
 - Full walkthrough of every command is in the repo history (`git log`)
 and exercised end-to-end by `tests/test_d_release.py` and `tests/test_m3_tick.py`.
 
+## Running real workers
+
+Enroll a local account with a `project:worker:local` grant and a launcher
+argv template. For example:
+
+```text
+devin --model swe-2-flash-high --permission-mode dangerous --respect-workspace-trust false --print {packet}
+codex exec --full-auto {packet}
+```
+
+`{packet}` receives the approved worker prompt. The launcher runs in the
+attempt's clone, whose `origin` points to its per-attempt push inbox. The
+worker pushes `HEAD` to the candidate ref named in the prompt; the inbox
+mirrors the candidate into the canonical repository for submission and checks.
+
 ## Use ScopePilot with Orchestrator.inc workers
 
 ScopePilot works with AO 0.15.6 in two ways. As the orchestrator,

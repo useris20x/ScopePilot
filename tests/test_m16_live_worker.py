@@ -1,0 +1,90 @@
+"""Opt-in real local worker canary (AC-W3)."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+
+
+@pytest.mark.live
+@pytest.mark.skipif(os.environ.get("SCOPEPILOT_LIVE_WORKER") != "1",
+                    reason="set SCOPEPILOT_LIVE_WORKER=1 to run the real worker")
+def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
+    data = tmp_path / "data"
+
+    def cli(*args):
+        proc = subprocess.run([sys.executable, "-m", "scopepilot", "--data-dir",
+                               str(data), *args], text=True, capture_output=True,
+                              timeout=60)
+        assert proc.returncode == 0, f"{args}: {proc.stderr}\n{proc.stdout}"
+        return json.loads(proc.stdout)
+
+    goal = ("Add canary.py containing def add(a, b) that returns a + b, "
+            "and tests/test_canary.py with pytest tests for add. "
+            "Only change those two files, commit them, then push the candidate.")
+    cli("project", "create", "--id", "canary", "--owner", "operator",
+        "--goal-rev", "G1", "--outcome", goal)
+    canon = data / "repos" / "canary.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(canon), str(seed)], check=True,
+                   capture_output=True)
+    subprocess.run(["git", "-c", "user.name=Canary", "-c", "user.email=canary@example.invalid",
+                    "commit", "--allow-empty", "-m", "base"], cwd=seed,
+                   check=True, capture_output=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+    subprocess.run(["git", "fetch", str(seed), "HEAD:refs/heads/staging"], cwd=canon,
+                   check=True, capture_output=True)
+    cli("account", "enroll", "--id", "devin-canary", "--alias", "devin-canary",
+        "--provider", "cognition", "--harness", "devin", "--owner", "operator",
+        "--grant", "canary:worker:local", "--launcher",
+        "devin --model swe-2-flash-high --permission-mode dangerous --respect-workspace-trust false --print {packet}")
+    cli("account", "verify", "--id", "devin-canary", "--assurance", "operator-attested")
+    cli("check", "define", "--id", "pytest-canary", "--project", "canary",
+        "--argv", json.dumps([sys.executable, "-m", "pytest", "-q", "tests/test_canary.py"]))
+    cli("task", "add", "--id", "canary-task", "--project", "canary",
+        "--goal-rev", "G1", "--milestone-rev", "M1", "--outcome-id", "O1",
+        "--role", "worker", "--backend", "local", "--selector",
+        json.dumps({"mode": "exact", "id": "devin-canary"}), "--base-sha", base,
+        "--allowed-paths", json.dumps(["canary.py", "tests/test_canary.py"]),
+        "--checks", '["pytest-canary@1"]', "--criteria", '["AC-add"]')
+    cli("plan", "approve", "--project", "canary", "--milestone-rev", "M1")
+    launch = cli("run", "start", "--project", "canary", "--worker-slots", "1")
+    assert len(launch["launched"]) == 1, launch
+    attempt = launch["launched"][0]
+    ref = f"refs/scopepilot/attempts/{attempt}/candidate"
+    sha = None
+    try:
+        deadline = time.monotonic() + 1200
+        while time.monotonic() < deadline:
+            status = cli("run", "status", "--project", "canary")
+            assert any(a["attempt_id"] == attempt for a in status["attempts"])
+            result = subprocess.run(["git", "rev-parse", "--verify", ref], cwd=canon,
+                                    text=True, capture_output=True)
+            if result.returncode == 0:
+                sha = result.stdout.strip()
+                break
+            time.sleep(5)
+        assert sha, "candidate ref absent after 20 minutes (worker output is not captured)"
+        cli("attempt", "submit", "--id", attempt, "--candidate", sha,
+            "--idempotency-key", "canary-submission")
+        verification = cli("submission", "verify", "--attempt", attempt, "--project", "canary")
+        assert verification["problems"] == [], verification
+        assert len(verification["check_results"]) == 1
+        # Query the recorded trusted result, bound to the delivered SHA.
+        db_path = next(data.glob("*.db"))
+        with sqlite3.connect(db_path) as db:
+            row = db.execute("SELECT sha, exit_status FROM check_results WHERE result_id=?",
+                             (verification["check_results"][0],)).fetchone()
+        assert row == (sha, 0)
+        verdict = cli("gate", "verdict", "--review-job", "canary-review",
+                      "--gate", "task", "--project", "canary", "--subject", "canary-task-r1",
+                      "--criteria-rev", "1", "--verdict", "PASS", "--candidate-sha", sha,
+                      "--evidence", json.dumps({"AC-add": verification["check_results"]}))
+        assert verdict["verdict_id"]
+        print(f"candidate={sha} trusted_check=passed attempt={attempt} verdict={verdict['verdict_id']}")
+    finally:
+        if sha is None:
+            cli("attempt", "stop", "--id", attempt)

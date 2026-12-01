@@ -326,8 +326,12 @@ class FakeRunner:
 class LocalRunner:
     """Runs an enrolled localhost CLI (backend 'local'). The account's
     `launcher` is an argv template; `{packet}` inside an argument is
-    replaced by a short prompt, and the full packet JSON is always passed
-    as SCOPEPILOT_PACKET. Pids are tracked on disk for reconciliation."""
+    replaced by the packet's approved prompt (the short `_prompt`
+    summary only when the packet carries none), `{packet_file}` by a
+    JSON file holding that same prompt plus the packet, and the child
+    is spawned in `packet['cwd']` when the packet provides one. The
+    full packet JSON is always passed as SCOPEPILOT_PACKET. Pids are
+    tracked on disk for reconciliation."""
 
     name = "local"
 
@@ -352,7 +356,12 @@ class LocalRunner:
             launcher = packet.get("launcher")
             if not launcher:
                 raise RuntimeError("account has no launcher configured")
-            prompt = self._prompt(packet)
+            prompt = (packet["prompt"] if "prompt" in packet
+                      else self._prompt(packet))
+            cwd = packet.get("cwd")
+            if cwd is not None and not os.path.isdir(cwd):
+                raise RuntimeError(
+                    f"local packet: cwd is not a directory: {cwd!r}")
             argv = []
             packet_file = None
             if "{packet_file}" in launcher:
@@ -377,7 +386,7 @@ class LocalRunner:
             raise
         try:
             proc = subprocess.Popen(
-                argv, env=env, stdin=subprocess.DEVNULL,
+                argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             # Popen's documented spawn-failure class (fork or exec
