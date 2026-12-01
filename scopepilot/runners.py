@@ -26,6 +26,8 @@ def _output_log_stats(log_path, err_path):
     total = 0
     newest = None
     for path in (log_path, err_path):
+        if not path:
+            continue
         try:
             st = os.stat(path)
         except OSError:
@@ -39,10 +41,15 @@ _OUTPUT_TAIL_BYTES = 64 * 1024
 
 
 def _output_log_tails(output_path, log_path):
-    """Read bounded tails from the already-sanitized durable runner files."""
+    """Read bounded tails from the already-sanitized durable runner files.
+
+    Preserves three states per file: None when the path is unset, missing,
+    or unreadable; "" when the file exists and is zero bytes; and decoded
+    tail text (<= 64 KiB) when nonempty.
+    """
     def tail(path):
         if not path:
-            return ""
+            return None
         try:
             with open(path, "rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -50,7 +57,7 @@ def _output_log_tails(output_path, log_path):
                 f.seek(start)
                 data = f.read(_OUTPUT_TAIL_BYTES)
         except OSError:
-            return ""
+            return None
         if start > 0:
             i = 0
             while i < 3 and i < len(data) and (data[i] & 0xC0) == 0x80:
@@ -1219,40 +1226,51 @@ class AcpxRunner:
             return {"outcome": "unknown", "handle": handle,
                     "status": "gone"}
         self._sync_capture(h)
+        log_path = h.get("log_path")
+        err_path = h.get("err_path")
+        if self._alive(handle, h):
+            stats = _output_log_stats(log_path, err_path)
+            tails = _output_log_tails(log_path, err_path)
+            return {"outcome": "unknown", "handle": handle,
+                    "status": "running", "pid": h.get("pid"),
+                    "exit_code": None, "exit_signal": None,
+                    **stats, **tails}
         proc = self._procs.get(handle)
         rc = proc.poll() if proc is not None else None
-        if self._alive(handle, h):
-            return {"outcome": "unknown", "handle": handle,
-                    "status": "running", "pid": h["pid"]}
         # the supervisor durably recorded the child's exit code — a
         # reconstructed runner after coordinator death recovers it here
         # instead of classifying on rc=None (F1)
         if rc is None:
-            try:
-                with open(os.path.join(h["attempt_dir"], "exit_code")
-                          ) as f:
-                    rc = int(f.read().strip())
-            except (OSError, ValueError):
-                rc = None
+            attempt_dir = h.get("attempt_dir")
+            if attempt_dir:
+                try:
+                    with open(os.path.join(attempt_dir, "exit_code")) as f:
+                        rc = int(f.read().strip())
+                except (OSError, ValueError):
+                    rc = None
         # provider output was sanitized by the supervisor before it
         # ever reached these files; classify on the recovered evidence
-        stats = _output_log_stats(h["log_path"], h["err_path"])
-        tails = _output_log_tails(h["log_path"], h["err_path"])
+        stats = _output_log_stats(log_path, err_path)
+        tails = _output_log_tails(log_path, err_path)
         exit_signal = None
-        if isinstance(rc, int) and rc < 0:
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc < 0:
             try:
                 exit_signal = signal.Signals(-rc).name
             except ValueError:
                 exit_signal = f"SIG{-rc}"
         if h.get("status") == "cancelled":
+            exit_code = (
+                rc if isinstance(rc, int) and not isinstance(rc, bool)
+                and rc >= 0 else None)
             return {"outcome": "permanent_failure", "handle": handle,
-                    "status": "cancelled", "pid": h["pid"],
-                    "exit_signal": exit_signal, **stats, **tails}
-        events, malformed = self._read_events(h["log_path"])
+                    "status": "cancelled", "pid": h.get("pid"),
+                    "exit_code": exit_code, "exit_signal": exit_signal,
+                    **stats, **tails}
+        events, malformed = self._read_events(log_path)
         outcome, detail = _classify_events(
             events, malformed, exit_code=rc if rc is not None else -1)
         return {"outcome": outcome, "handle": handle, "status": "exited",
-                "pid": h["pid"], "exit_code": rc,
+                "pid": h.get("pid"), "exit_code": rc,
                 "exit_signal": exit_signal,
                 "events": len(events), "malformed_events": malformed,
                 "detail": detail, **stats, **tails}
@@ -1447,6 +1465,8 @@ class AcpxRunner:
     @staticmethod
     def _read_events(path):
         events, malformed = [], 0
+        if not path:
+            return events, malformed
         try:
             with open(path, errors="replace") as f:
                 for line in f:

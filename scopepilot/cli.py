@@ -657,8 +657,10 @@ def _dispatch(args, conn, clock):
     if args.cmd == "attempt" and args.sub == "stop":
         # D-44: a recorded AO session is killed + confirmed via
         # ao session ls before slots release; other attempts keep
-        # scheduler.stop_attempt semantics.
-        ao_agent.stop_session(conn, args.id, now=now)
+        # scheduler.stop_attempt semantics while supplying runner evidence.
+        ao_agent.stop_session(
+            conn, args.id, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))
         return {"attempt_id": args.id, "state": "stopped"}
 
     if args.cmd == "attempt" and args.sub == "handoff":

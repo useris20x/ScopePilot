@@ -1043,10 +1043,8 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         if (col.get("outcome") == "unknown"
                 and info.get("status") == "running"):
             continue                                # still running
-        output_text = (col.get("output") if col.get("output") is not None
-                       else info.get("output", ""))
-        log_text = (col.get("log") if col.get("log") is not None
-                    else info.get("log", ""))
+        output_text = col["output"] if "output" in col else info.get("output")
+        log_text = col["log"] if "log" in col else info.get("log")
         if att["role"] not in ("worker", "critic"):
             continue
         diagnostics = _attempt_diagnostics(
@@ -1087,7 +1085,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                              now=now)
             bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
             _fail_attempt(
-                conn, att, bad, "", policy, project_id, now,
+                conn, att, bad, None, policy, project_id, now,
                 diagnostics=collected_diagnostics.get(att["attempt_id"]),
                 runner=runners.get(att["runner"] or att["backend"]),
                 failure=outputs.Failure(
@@ -1241,7 +1239,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                               "error": str(e)}), now=now)
             bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
             _fail_attempt(
-                conn, att, bad, "", policy, project_id, now,
+                conn, att, bad, None, policy, project_id, now,
                 diagnostics=collected_diagnostics.get(att["attempt_id"]),
                 runner=runners.get(att["runner"] or att["backend"]))
             continue

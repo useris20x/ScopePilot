@@ -282,7 +282,8 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
 
     `result` is the parse_output Result (or None when no output was
     captured); `log_text` is the backend/adapter log, not the role
-    output itself. A valid-but-misbound artifact is always
+    output itself (`None` means unavailable evidence; `""` means a
+    known-empty log). A valid-but-misbound artifact is always
     incorrect_result — log noise cannot excuse it. Otherwise an
     evidenced provider-side cause wins over output shape and does not
     count against the budget; an unusable artifact or an unexplained
@@ -291,16 +292,18 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     if result is not None and result.error == BINDING_MISMATCH:
         return Failure("incorrect_result", True,
                        "output binds a different subject")
-    if exit_signal is None and type(exit_code) is int and exit_code < 0:
+    if log_text is None:
+        return Failure("unknown", True, "unavailable backend log")
+    if not exit_signal and type(exit_code) is int and exit_code < 0:
         try:
             exit_signal = signal.Signals(-exit_code).name
         except ValueError:
             exit_signal = f"SIG{-exit_code}"
-    if exit_signal and not (log_text or "").strip():
-        return Failure("killed", False,
-                       f"terminated by {exit_signal} with an empty log")
-    if log_text is None or not str(log_text).strip():
-        return Failure("unknown", True, "missing or empty backend log")
+    if not str(log_text).strip():
+        if exit_signal:
+            return Failure("killed", False,
+                           f"terminated by {exit_signal} with an empty log")
+        return Failure("unknown", True, "empty backend log")
     if type(exit_code) is not int:
         return Failure("unknown", True,
                        "missing or non-integer exit status")

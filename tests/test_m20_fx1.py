@@ -84,9 +84,9 @@ def test_ac_d1_f1_quota_text_requires_known_nonzero_integer_exit():
     assert killed_sig.error_class == "killed"
     assert not killed_sig.counts_against_budget
 
-    killed_neg = classify_failure(bad_output, None, exit_code=-15)
-    assert killed_neg.error_class == "killed"
-    assert not killed_neg.counts_against_budget
+    unavailable_neg = classify_failure(bad_output, None, exit_code=-15)
+    assert unavailable_neg.error_class == "unknown"
+    assert unavailable_neg.counts_against_budget
 
     quota = classify_failure(
         bad_output, "HTTP 429 rate limit exceeded", exit_code=1)
@@ -161,8 +161,8 @@ def test_ac_d1_f2_sanitized_output_log_tails_are_bounded(tmp_path):
     assert "\ufffd" not in tails["output"]
     assert tails["log"] == "rate limit <redacted>\n"
     assert _output_log_tails(str(output_path), str(tmp_path / "missing"))[
-        "log"] == ""
-    assert _output_log_tails(None, None) == {"output": "", "log": ""}
+        "log"] is None
+    assert _output_log_tails(None, None) == {"output": None, "log": None}
 
     unreadable = tmp_path / "unreadable.log"
     unreadable.write_text("secret\n")
@@ -170,7 +170,7 @@ def test_ac_d1_f2_sanitized_output_log_tails_are_bounded(tmp_path):
     try:
         if os.geteuid() != 0:
             assert _output_log_tails(str(output_path), str(unreadable))[
-                "log"] == ""
+                "log"] is None
     finally:
         unreadable.chmod(0o600)
 
@@ -232,7 +232,7 @@ def test_ac_d1_f2_acpx_logs_reach_scheduler_and_missing_logs_stay_unknown(
     missing_result = runner.collect(missing_handle)
     assert missing_result["outcome"] == "unknown"
     assert missing_result["exit_code"] == 1
-    assert missing_result["log"] == ""
+    assert missing_result["log"] is None
 
     tick(env.conn, "p1", {"acpx": runner}, now=env.clock.now(),
          policy=load_policy())
@@ -308,7 +308,7 @@ def test_ac_d1_f1_f2_acpx_unreadable_log_and_missing_exit_stay_unknown(
             unreadable_result = reconstructed.collect(unreadable_handle)
             assert unreadable_result["outcome"] == "unknown"
             assert unreadable_result["exit_code"] == 1
-            assert unreadable_result["log"] == ""
+            assert unreadable_result["log"] is None
 
         unknown_exit_result = reconstructed.collect(unknown_exit_handle)
         assert unknown_exit_result["exit_code"] is None
