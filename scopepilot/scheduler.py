@@ -2158,6 +2158,20 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             _probe_start_evidence(conn, runner, row["attempt_id"])
         with tx(conn):
             att = _attempt(conn, row["attempt_id"])
+            if (att["state"] != att0["state"]
+                    or att["fence"] != bumped):
+                # D-181: an operator or a second pass committed between
+                # this pass's mark and its decision — the row is no
+                # longer what the pass marked, so it decides nothing:
+                # no writes (the release paths update by attempt_id
+                # alone), no attempt.reconciled event, and the pre-mark
+                # fence is restored only while our own mark still sits
+                # on the row (a foreign bump is left alone).
+                conn.execute(
+                    "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                    " AND fence=?",
+                    (prior, att["attempt_id"], bumped))
+                continue
             # INTEG-F9: pull any refs a sandboxed worker pushed into its
             # inbox while canonical was unreachable for it
             try:

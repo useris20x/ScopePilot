@@ -879,3 +879,164 @@ def test_ac_x1_f2_stop_between_mark_and_stale_write_stays_stopped(
     assert helpers.free_account_slots(env, "f1") == 1
     assert scheduler.status(env.conn)["worker_slots_free"] == 2
     _no_reconciled_event(env, aid)
+
+
+# --------------------------- AC-X1-G: decision-transaction ownership guard
+# (D-181)
+
+
+def _reserved_fake_attempt(env):
+    """A fake-backend worker attempt freshly reserved: the account and
+    worker slot rows bound, the task 'reserved', the dispatch intent
+    pending."""
+    helpers.make_account(env, "f1", grants=[("p1", "worker", "fake")])
+    helpers.make_task(env, "tf", selector=helpers.exact("f1"),
+                      backend="fake")
+    task = env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id='tf'").fetchone()
+    with tx(env.conn):
+        att, _reason = scheduler.reserve(
+            env.conn, task, now=env.clock.now())
+    return att["attempt_id"]
+
+
+def _foreign_mark_during_probe(env, monkeypatch, att_id):
+    """A second reconcile pass's committed fence mark landing inside
+    this pass's probe window — after its own mark committed, before
+    its decision transaction opens (the same seam the F5 tests use).
+    Returns the dict the foreign fence is recorded into."""
+    real_probe = scheduler._probe_start_evidence
+    foreign = {}
+
+    def pass2_marks(*args, **kwargs):
+        monkeypatch.setattr(
+            scheduler, "_probe_start_evidence", real_probe)
+        cur = env.conn.execute(
+            "INSERT INTO fences (attempt_id, created_at) VALUES (?, ?)",
+            (att_id, str(env.clock.now())))
+        foreign["fence"] = cur.lastrowid
+        env.conn.execute(
+            "UPDATE attempts SET fence=? WHERE attempt_id=?",
+            (cur.lastrowid, att_id))
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler, "_probe_start_evidence", pass2_marks)
+    return foreign
+
+
+def _assert_pass_wrote_nothing(env, rep, att_id, state, foreign):
+    """AC-X1-G (D-181): the guarded pass decided nothing — the row is
+    what the foreign mark left (its state, the foreign fence), its
+    holds are untouched, no report entry was recorded and no
+    attempt.reconciled event exists for it."""
+    assert att_id not in rep["released"]
+    assert att_id not in rep["quarantined"]
+    assert att_id not in rep["reattached"]
+    att = helpers.attempt_row(env, att_id)
+    assert att["state"] == state
+    assert att["fence"] == foreign["fence"]
+    assert helpers.free_account_slots(env, "f1") == 0
+    assert scheduler.status(env.conn)["worker_slots_free"] == 1
+    _no_reconciled_event(env, att_id)
+
+
+def test_ac_x1_g1_never_release_guarded_by_foreign_mark(
+        env, monkeypatch):
+    """AC-X1-G1 (D-181): a corroborated 'never' heads for the release
+    path, whose writes key on attempt_id alone — the ownership guard
+    is its only fence discipline. A second pass's committed mark
+    landing inside the probe window means the row is no longer what
+    this pass marked: nothing is released, the foreign mark and the
+    reservation's holds stand, no event is recorded."""
+    aid = _reserved_fake_attempt(env)
+    env.runner._save({"handles": {}})          # probe -> 'never'
+    foreign = _foreign_mark_during_probe(env, monkeypatch, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    _assert_pass_wrote_nothing(env, rep, aid, "reserved", foreign)
+    # the task is not recycled and the pending intent is untouched
+    assert helpers.task_row(env, "tf")["status"] == "reserved"
+    assert env.conn.execute(
+        "SELECT 1 FROM dispatch_intents WHERE attempt_id=?"
+        " AND status='pending'", (aid,)).fetchone() is not None
+
+
+def test_ac_x1_g2_stale_launched_release_guarded_by_foreign_mark(
+        env, monkeypatch):
+    """AC-X1-G2 (D-181): the stale-launched release proof would pass —
+    durable handle, cancellation verified terminal — but the release
+    writes key on attempt_id alone, so the guard is its only fence
+    discipline. The foreign mark in the probe window leaves the row
+    quarantined under the foreign fence: no release, no slot freeing,
+    no cancel sent, no event."""
+    aid = _reserved_fake_attempt(env)
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+    # held quarantined while ambiguous — stale at decision
+    env.conn.execute(
+        "UPDATE attempts SET state='quarantined' WHERE attempt_id=?",
+        (aid,))
+    foreign = _foreign_mark_during_probe(env, monkeypatch, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    _assert_pass_wrote_nothing(env, rep, aid, "quarantined", foreign)
+    # cancel was never even sent — the child is still live evidence
+    assert env.runner.inspect(f"fake-{aid}")["status"] == "running"
+    assert helpers.task_row(env, "tf")["status"] == "reserved"
+
+
+def test_ac_x1_g3_stale_launched_quarantine_guarded_by_foreign_mark(
+        env, monkeypatch):
+    """AC-X1-G3 (D-181): stale-launched with termination UNVERIFIED
+    heads for the quarantine write — the guard also covers it. The
+    foreign mark in the probe window leaves the row reserved under
+    the foreign fence: no quarantine write, no slot re-hold, no
+    report entry, no event."""
+    aid = _reserved_fake_attempt(env)
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+
+    def bad_cancel(handle):
+        raise RuntimeError("cannot verify termination")
+    env.runner.cancel = bad_cancel
+    # superseded while ambiguous: the task's active fence no longer
+    # names this attempt's reservation fence
+    scheduler._bump_task_fence(env.conn, "tf", 1, env.clock.now())
+    foreign = _foreign_mark_during_probe(env, monkeypatch, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    _assert_pass_wrote_nothing(env, rep, aid, "reserved", foreign)
+
+
+def test_ac_x1_g4_ambiguous_quarantine_guarded_by_foreign_mark(
+        env, monkeypatch):
+    """AC-X1-G4 (D-181): an unsettled launch intent degrades the
+    'never' probe to 'unknown' — the ambiguous quarantine write. The
+    foreign mark in the probe window leaves the row reserved under
+    the foreign fence: no quarantine write, no re-hold, no event."""
+    aid = _reserved_fake_attempt(env)
+    env.runner._save({"handles": {}})          # probe -> 'never'
+    scheduler._write_launch_intent(env.conn, aid)   # -> 'unknown'
+    foreign = _foreign_mark_during_probe(env, monkeypatch, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    _assert_pass_wrote_nothing(env, rep, aid, "reserved", foreign)
+
+
+def test_ac_x1_g5_reattach_guarded_by_foreign_mark(env, monkeypatch):
+    """AC-X1-G5 (D-181): 'launched' with a live task fence heads for
+    the reattach write — the guard also covers it. The foreign mark
+    in the probe window leaves the row reserved under the foreign
+    fence: no running write, no launched intent, no task promotion,
+    no event."""
+    aid = _reserved_fake_attempt(env)
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+    foreign = _foreign_mark_during_probe(env, monkeypatch, aid)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    _assert_pass_wrote_nothing(env, rep, aid, "reserved", foreign)
+    att = helpers.attempt_row(env, aid)
+    assert att["external_handle"] is None
+    assert helpers.task_row(env, "tf")["status"] == "reserved"
+    assert env.conn.execute(
+        "SELECT 1 FROM dispatch_intents WHERE attempt_id=?"
+        " AND status='pending'", (aid,)).fetchone() is not None
