@@ -2257,47 +2257,73 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 # D-146: the pre-bump fence is restored with the state —
                 # submission authority returns exactly as it was, and
                 # only while our mark is still the fence on record.
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE attempts SET state='running', external_handle=?,"
                     " heartbeat_at=?, updated_at=?, fence=?"
-                    " WHERE attempt_id=? AND fence=?",
+                    " WHERE attempt_id=? AND state=? AND fence=?",
                     (handle, now, str(now), prior, att["attempt_id"],
-                     bumped))
-                conn.execute(
-                    "UPDATE dispatch_intents SET status='launched'"
-                    " WHERE attempt_id=?", (att["attempt_id"],))
-                conn.execute(
-                    "UPDATE tasks SET status='in_progress' WHERE task_id=?"
-                    " AND task_revision=? AND active_fence=?",
-                    (att["task_id"], att["task_revision"], prior))
-                # D-139/F8: a launched planning attempt re-binds the
-                # worker hold (and any account hold) that was stripped
-                # while its fate was ambiguous — best effort, only
-                # free rows are claimed
-                _ensure_quarantined_slots(conn, att)
-                report["reattached"].append(att["attempt_id"])
-            else:
-                # probe "unknown": fate ambiguous — hold the reservation
-                conn.execute(
-                    "UPDATE attempts SET state='quarantined', updated_at=?"
-                    " WHERE attempt_id=?", (str(now), att["attempt_id"]))
-                if att["backend"] == "ao":
-                    # AC-X1/D-58: a quarantined AO attempt resolves ONLY
-                    # through `ao resolve`, which authenticates the
-                    # attempt by att.fence == tasks.active_fence — our
-                    # D-146 mark persisting would orphan that check
-                    # forever. Drop the mark we wrote (CAS: a concurrent
-                    # actor's own bump is left alone); 'quarantined'
-                    # itself, not the fence, is the no-authority gate
-                    # for AO attempts. A superseded task still fails
-                    # the check: prior != the new active_fence.
+                     att0["state"], bumped))
+                if cur.rowcount == 0:
+                    # D-178/F5: an operator acted between the committed
+                    # mark and this write — the row is no longer what
+                    # the pass saw at its mark. Drop only our own mark
+                    # (a concurrent actor's bump is left alone); never
+                    # reattach over their resolution.
                     conn.execute(
                         "UPDATE attempts SET fence=? WHERE attempt_id=?"
                         " AND fence=?",
                         (prior, att["attempt_id"], bumped))
-                _ensure_quarantined_slots(conn, att)
-                if att["attempt_id"] not in report["quarantined"]:
-                    report["quarantined"].append(att["attempt_id"])
+                else:
+                    conn.execute(
+                        "UPDATE dispatch_intents SET status='launched'"
+                        " WHERE attempt_id=?", (att["attempt_id"],))
+                    conn.execute(
+                        "UPDATE tasks SET status='in_progress' WHERE task_id=?"
+                        " AND task_revision=? AND active_fence=?",
+                        (att["task_id"], att["task_revision"], prior))
+                    # D-139/F8: a launched planning attempt re-binds the
+                    # worker hold (and any account hold) that was stripped
+                    # while its fate was ambiguous — best effort, only
+                    # free rows are claimed
+                    _ensure_quarantined_slots(conn, att)
+                    report["reattached"].append(att["attempt_id"])
+            else:
+                # probe "unknown": fate ambiguous — hold the reservation
+                cur = conn.execute(
+                    "UPDATE attempts SET state='quarantined', updated_at=?"
+                    " WHERE attempt_id=? AND state=? AND fence=?",
+                    (str(now), att["attempt_id"], att0["state"], bumped))
+                if cur.rowcount == 0:
+                    # D-178/F5: an operator acted between the committed
+                    # mark and this write (e.g. `ao resolve --none`
+                    # stopped the attempt) — the row is no longer what
+                    # the pass saw at its mark. Drop only our own mark
+                    # (a concurrent actor's bump is left alone): never
+                    # resurrect their resolution, never re-hold the
+                    # slots they released, record no quarantine.
+                    conn.execute(
+                        "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                        " AND fence=?",
+                        (prior, att["attempt_id"], bumped))
+                else:
+                    if att["backend"] == "ao":
+                        # AC-X1/D-58: a quarantined AO attempt resolves
+                        # ONLY through `ao resolve`, which authenticates
+                        # the attempt by att.fence == tasks.active_fence
+                        # — our D-146 mark persisting would orphan that
+                        # check forever. Drop the mark we wrote (CAS: a
+                        # concurrent actor's own bump is left alone);
+                        # 'quarantined' itself, not the fence, is the
+                        # no-authority gate for AO attempts. A
+                        # superseded task still fails the check:
+                        # prior != the new active_fence.
+                        conn.execute(
+                            "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                            " AND fence=?",
+                            (prior, att["attempt_id"], bumped))
+                    _ensure_quarantined_slots(conn, att)
+                    if att["attempt_id"] not in report["quarantined"]:
+                        report["quarantined"].append(att["attempt_id"])
             record_event(conn, "attempt.reconciled", "coordinator",
                          project_id=att["project_id"],
                          attempt_id=att["attempt_id"],

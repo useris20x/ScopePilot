@@ -386,6 +386,9 @@ def _assert_resolve_untouched(env, att_id):
     assert env.conn.execute(
         "SELECT 1 FROM events WHERE kind='ao.session_bound'"
         " AND attempt_id=?", (att_id,)).fetchone() is None
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.resolved'"
+        " AND attempt_id=?", (att_id,)).fetchone() is None
     return att
 
 
@@ -550,3 +553,251 @@ def test_ac_x1_f4_mark_restored_mid_verify_resolves_running(
     assert att["external_handle"] == "sess-abc123"
     assert att["fence"] == live == task["active_fence"]
     assert task["status"] == "in_progress"
+
+
+# --------------------------- AC-X1-F5: resolve --none vs reconcile mark
+
+
+def _resolve_none_during_verify(env, monkeypatch, att_id, during):
+    """`ao resolve --none` with `during()` run in the verify window —
+    the `_session_ls` seam is the only code point between the
+    attempt-row capture at the top of resolve_attempt and the stop
+    transaction at the bottom of _resolve_none. One-shot: the real
+    listing is restored before `during()` runs."""
+    real_ls = ao_agent._session_ls
+
+    def ls(project):
+        monkeypatch.setattr(ao_agent, "_session_ls", real_ls)
+        rows = real_ls(project)
+        during()
+        return rows
+
+    monkeypatch.setattr(ao_agent, "_session_ls", ls)
+    return ao_agent.resolve_attempt(
+        env.conn, att_id, none=True, now=env.clock.now())
+
+
+def _assert_none_released(env, att_id):
+    """The --none resolution landed completely: stopped, slots freed,
+    the spawn lock row and the pending intent gone, the resolution
+    event recorded."""
+    att = attempt(env, att_id)
+    assert att["state"] == "stopped"
+    assert free_slots(env, "a1") == 1
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is None
+    assert env.conn.execute(
+        "SELECT 1 FROM dispatch_intents WHERE attempt_id=?"
+        " AND status='pending'", (att_id,)).fetchone() is None
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.resolved'"
+        " AND attempt_id=?", (att_id,)).fetchone() is not None
+    return att
+
+
+def test_ac_x1_f5_mark_then_none_refuses_retry_stops_and_releases(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F5a (integration, D-178): `ao resolve --none` gets the
+    same in-transaction guard as --session — a committed reconcile
+    mark sitting on the row makes the captured fence evidence stale
+    (the orphan-mark check sees the attempt's live fence under it), so
+    --none writes nothing, keeps the spawn lock and refuses retryably.
+    Once the dead pass's mark is unwrapped and restored the retry
+    stops the attempt and releases its slots."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    set_live_sessions(fake_ao, [])          # nothing on the branch
+    live = helpers.task_row(env, "t1")["active_fence"]
+    _orphan_mark(env, att_id, monkeypatch)
+    assert attempt(env, att_id)["fence"] != live
+    with pytest.raises(Conflict) as ei:
+        ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                 now=env.clock.now())
+    assert "retry" in str(ei.value)
+    att = _assert_resolve_untouched(env, att_id)
+    assert att["fence"] != live             # the mark stayed on the row
+    # the real machinery unorphans and restores the live fence
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert rep["quarantined"] == [att_id]
+    assert attempt(env, att_id)["fence"] == live
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    _assert_none_released(env, att_id)
+
+
+def test_ac_x1_f5_mark_lands_during_none_verify_refuses(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F5a (unit, D-178): a reconcile mark landing BETWEEN the
+    attempt-row capture and the --none transaction is caught by fence
+    inequality — the captured fence differs from the on-record mark —
+    so --none refuses retryably with nothing written and the lock
+    retained. The retry stops and releases."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    set_live_sessions(fake_ao, [])
+    live = helpers.task_row(env, "t1")["active_fence"]
+
+    def take_mark():
+        _orphan_mark(env, att_id, monkeypatch)   # crash after the bump
+
+    with pytest.raises(Conflict) as ei:
+        _resolve_none_during_verify(env, monkeypatch, att_id, take_mark)
+    assert "retry" in str(ei.value)
+    att = _assert_resolve_untouched(env, att_id)
+    assert att["fence"] != live
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert rep["quarantined"] == [att_id]
+    out = ao_agent.resolve_attempt(env.conn, att_id, none=True,
+                                   now=env.clock.now())
+    assert out["state"] == "stopped"
+    _assert_none_released(env, att_id)
+
+
+def test_ac_x1_f5_none_between_mark_and_write_stays_stopped(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F5b (integration, D-178): the operator's --none commits
+    its stop between reconcile's committed mark and the pass's
+    ambiguous write — here the attempt was already superseded through
+    the real stop path (ownerless task fence), so the guard has no
+    orphaned mark to refuse on. The conditional UPDATE sees the row
+    no longer matches what the pass marked, so reconcile drops only
+    its own mark, re-holds no slots and records no quarantine: the
+    attempt stays stopped and its slots stay released."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    set_live_sessions(fake_ao, [])
+    live = helpers.task_row(env, "t1")["active_fence"]
+    # supersede through the REAL stop path: the task fence is revoked
+    # to an ownerless value while the attempt keeps 'quarantined'
+    # holding its slots — the shape where --none may still commit
+    # under a live mark (the live fence is not this attempt's own,
+    # so there is no orphaned mark to unwrap)
+    scheduler.stop_attempt(env.conn, att_id, now=env.clock.now())
+    active = helpers.task_row(env, "t1")["active_fence"]
+    assert active != live
+    assert _fence_owner(env, active)["attempt_id"] is None
+    assert attempt(env, att_id)["state"] == "quarantined"
+
+    real_probe = scheduler._probe_start_evidence
+
+    def none_between_mark_and_write(*args, **kwargs):
+        # runs after the pass's fence-bump committed and before its
+        # decision transaction opens — exactly the F5 window
+        monkeypatch.setattr(
+            scheduler, "_probe_start_evidence", real_probe)
+        out = ao_agent.resolve_attempt(
+            env.conn, att_id, none=True, now=env.clock.now())
+        assert out["state"] == "stopped"
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler, "_probe_start_evidence", none_between_mark_and_write)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    # no quarantine was recorded: the pass's ambiguous write saw the
+    # operator's committed stop and dropped only its own mark
+    assert att_id not in rep["quarantined"]
+    att = _assert_none_released(env, att_id)
+    assert att["fence"] == live             # the pass's mark dropped
+    assert scheduler.status(env.conn)["worker_slots_free"] == 2
+
+
+def test_ac_x1_f5_reattach_refuses_over_concurrent_mark(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F5 (unit, D-178, tier-A concurrency): a second reconcile
+    pass's committed mark landing inside this pass's probe window is
+    "the operator acted" case for the reattach write — the row's fence
+    no longer matches the mark this pass left, so the conditioned
+    UPDATE writes nothing, the pass drops only its own mark (the
+    foreign bump is left alone) and records no reattach."""
+    helpers.make_account(env, "f1", grants=[("p1", "worker", "fake")])
+    helpers.make_task(env, "tf", selector=helpers.exact("f1"),
+                      backend="fake")
+    task = env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id='tf'").fetchone()
+    with tx(env.conn):
+        att, _reason = scheduler.reserve(
+            env.conn, task, now=env.clock.now())
+    aid = att["attempt_id"]
+    # durable handle so the pass's probe reads 'launched'
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+
+    real_probe = scheduler._probe_start_evidence
+    foreign_mark = {}
+
+    def pass2_marks(*args, **kwargs):
+        # a concurrent coordinator's own committed fence bump, taken
+        # between this pass's mark and its decision transaction
+        monkeypatch.setattr(
+            scheduler, "_probe_start_evidence", real_probe)
+        cur = env.conn.execute(
+            "INSERT INTO fences (attempt_id, created_at) VALUES (?, ?)",
+            (aid, str(env.clock.now())))
+        foreign_mark["fence"] = cur.lastrowid
+        env.conn.execute(
+            "UPDATE attempts SET fence=? WHERE attempt_id=?",
+            (cur.lastrowid, aid))
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler, "_probe_start_evidence", pass2_marks)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    # no reattach over the foreign mark: nothing was written — the
+    # attempt keeps the concurrent pass's fence, its 'reserved' state
+    # and its unrecorded handle
+    assert aid not in rep["reattached"]
+    assert aid not in rep["quarantined"]
+    att = helpers.attempt_row(env, aid)
+    assert att["fence"] == foreign_mark["fence"]
+    assert att["state"] == "reserved"
+    assert att["external_handle"] is None
+    assert helpers.task_row(env, "tf")["status"] == "reserved"
+
+
+def test_ac_x1_f5_reattach_refuses_over_concurrent_state_change(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F5 (unit, D-178): the reattach write's state condition —
+    a concurrent claim moved the row 'reserved'->'running' BETWEEN the
+    pass's mark and its decision write while the mark's fence still
+    sits on the row, so only the state clause sees the row changed:
+    the conditioned UPDATE writes nothing, the pass drops its own
+    mark and the concurrent claim's outcome is left alone."""
+    helpers.make_account(env, "f1", grants=[("p1", "worker", "fake")])
+    helpers.make_task(env, "tf", selector=helpers.exact("f1"),
+                      backend="fake")
+    task = env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id='tf'").fetchone()
+    with tx(env.conn):
+        att, _reason = scheduler.reserve(
+            env.conn, task, now=env.clock.now())
+    aid = att["attempt_id"]
+    live = helpers.task_row(env, "tf")["active_fence"]
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+
+    real_probe = scheduler._probe_start_evidence
+
+    def claim_lands(*args, **kwargs):
+        # a concurrent launch claim committed inside the probe window:
+        # 'reserved' -> 'running' with a not-yet-recorded handle — the
+        # fence still carries this pass's mark
+        monkeypatch.setattr(
+            scheduler, "_probe_start_evidence", real_probe)
+        env.conn.execute(
+            "UPDATE attempts SET state='running' WHERE attempt_id=?",
+            (aid,))
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler, "_probe_start_evidence", claim_lands)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert aid not in rep["reattached"]
+    assert aid not in rep["quarantined"]
+    att = helpers.attempt_row(env, aid)
+    # the claim's outcome is untouched — its 'running' state and its
+    # still-unrecorded handle — and only the pass's mark was dropped
+    assert att["state"] == "running"
+    assert att["external_handle"] is None
+    assert att["fence"] == live

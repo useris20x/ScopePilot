@@ -2011,7 +2011,7 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
             "or kill it first; refusing --none")
     with tx(conn):
         cur = conn.execute(
-            "SELECT state, external_handle FROM attempts"
+            "SELECT * FROM attempts"
             " WHERE attempt_id=?", (attempt_id,)).fetchone()
         lock = conn.execute(
             "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
@@ -2023,6 +2023,19 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
             raise Conflict(
                 f"attempt {attempt_id} resolved concurrently "
                 f"(state={None if cur is None else cur['state']})")
+        # AC-X1/F5 (D-178): same in-transaction guard as --session —
+        # a reconcile fence-before-probe mark on the fresh row, or any
+        # fence change since `att` was captured, makes the captured
+        # authority evidence stale: stopping now could interleave with
+        # the pass's ambiguous write, so refuse retryably — nothing
+        # written, spawn lock retained.
+        if (cur["fence"] != att["fence"]
+                or _orphaned_mark_prior(conn, cur) is not None):
+            raise Conflict(
+                f"attempt {attempt_id}: its fence changed while the "
+                "session listing was verified — a scheduler reconcile "
+                "pass holds or held a mark on the row; nothing written "
+                "and the spawn lock stays held — retry `ao resolve`")
         _clear_spawn_lock(conn, attempt_id)
         # the spawn is resolved as 'nothing launched' — the pending
         # intent must die with it or _restore_pending_quarantines
