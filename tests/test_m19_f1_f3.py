@@ -14,6 +14,7 @@ import shutil
 import signal
 import stat
 import sys
+import threading
 import time
 
 import pytest
@@ -21,7 +22,7 @@ import pytest
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.runners import (LocalRunner, _TreeEvidence, _owned_pid,
-                                _proc_identity)
+                                _proc_identity, _process_tree_closure)
 import scopepilot.runners as runners
 
 from helpers import (attempt_row, exact, free_account_slots, make_task,
@@ -50,85 +51,77 @@ def _kill_verified_pid(pid, identity):
 
 
 @pytest.mark.unit
-def test_m19_f1_unit_root_is_not_signalled_until_stable_empty_scan(
+def test_m19_f1_unit_mixed_time_ancestry_empty_scan_is_not_proof(
         tmp_path, monkeypatch):
-    """M19-F1/T4: non-root members are signalled under root protection;
-    the containment root itself is signalled only after the empty scan has
-    remained stable, never as part of the first scan/signal wave."""
+    """M19-F1/T4: the critic's mixed-time /proc ancestry counterexample.
+    A child sampled with a dead parent can be omitted from the closure even
+    though it survived and was reparented. Repeated scans that merely LOOK
+    empty must not terminate containment while the nonce-bound ECHILD proof
+    is unavailable."""
+    mixed_table = {
+        100: {"ppid": 1, "pgid": 100, "sid": 100, "state": "S",
+              "identity": ("boot", "root")},
+        # Parent 101 exited before its own row was sampled. Child 102 was
+        # sampled with that stale parent, so parent/child evidence appears
+        # disconnected even though the child may still be a live descendant.
+        102: {"ppid": 101, "pgid": 102, "sid": 102, "state": "S",
+              "identity": ("boot", "hidden-child")},
+    }
+    assert 102 not in _process_tree_closure({100}, mixed_table)
+
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner.term_grace = 0.02
     runner.kill_grace = 0.02
     runner.tree_poll = 0.001
-    runner.tree_stable_grace = 0.002
     members = _TreeEvidence({
         100: {"ppid": 1, "pgid": 100, "sid": 100,
               "identity": ("boot", "root")},
-        101: {"ppid": 100, "pgid": 100, "sid": 100,
-              "identity": ("boot", "child")},
     }, root_pid=100)
-    live = {100: True, 101: True}
-    tree_signals = []
+    members.proof_validator = lambda: None
+    monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
+    monkeypatch.setattr(
+        runners, "_owned_pid",
+        lambda pid, identity: "ours" if pid == 100 else "gone")
     root_signals = []
-
-    monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
-    monkeypatch.setattr(
-        runners, "_owned_pid",
-        lambda pid, identity: "ours" if live.get(pid) else "gone")
-
-    def fake_tree_signal(members_arg, sig, **kwargs):
-        tree_signals.append((sig, kwargs))
-        live[101] = False
-
-    def fake_root_signal(pid, identity, sig):
-        root_signals.append((pid, sig))
-        live[100] = False
-
-    monkeypatch.setattr(runners, "_signal_process_tree", fake_tree_signal)
-    monkeypatch.setattr(runners, "_signal_identity_pid", fake_root_signal)
-
-    dead, _ = runner._terminate_tree(members)
-
-    assert dead is True
-    assert tree_signals
-    assert all(kwargs.get("protect_pids") == {100}
-               for _, kwargs in tree_signals)
-    assert all(kwargs.get("protected_pgids") == {100}
-               for _, kwargs in tree_signals)
-    assert root_signals
-    assert all(pid == 100 for pid, _ in root_signals)
-
-
-@pytest.mark.unit
-def test_m19_f1_unit_recorded_disappearance_without_containment_is_unknown(
-        tmp_path, monkeypatch):
-    """M19-F1/T4: if the root disappears in the same signal wave as the
-    recorded child, bare disappearance is not causal whole-tree proof. The
-    bounded termination result stays False so cancellation quarantines."""
-    runner = LocalRunner(str(tmp_path / "local.json"))
-    runner.term_grace = 0.01
-    runner.kill_grace = 0.01
-    runner.tree_poll = 0.001
-    members = _TreeEvidence({
-        100: {"ppid": 1, "pgid": 100, "sid": 100,
-              "identity": ("boot", "root")},
-        101: {"ppid": 100, "pgid": 100, "sid": 100,
-              "identity": ("boot", "child")},
-    }, root_pid=100)
-    live = {100: True, 101: True}
-    monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
-    monkeypatch.setattr(
-        runners, "_owned_pid",
-        lambda pid, identity: "ours" if live.get(pid) else "gone")
-
-    def kill_everything(members_arg, sig, **kwargs):
-        live[100] = False
-        live[101] = False
-
-    monkeypatch.setattr(runners, "_signal_process_tree", kill_everything)
+    monkeypatch.setattr(runners, "_signal_identity_pid",
+                        lambda *args: root_signals.append(args))
+    monkeypatch.setattr(runners, "_signal_process_tree",
+                        lambda *args, **kwargs: None)
 
     dead, _ = runner._terminate_tree(members)
 
     assert dead is False
+    assert root_signals == []
+
+
+@pytest.mark.unit
+def test_m19_f1_unit_root_disappearance_requires_echild_proof(
+        tmp_path, monkeypatch):
+    """M19-F1/T4: even complete disappearance of the identity-verified root
+    is ambiguous without the supervisor's waitpid/ECHILD proof; with that
+    proof the same root exit is terminal evidence."""
+    runner = LocalRunner(str(tmp_path / "local.json"))
+    runner.term_grace = 0.01
+    runner.kill_grace = 0.01
+    runner.tree_poll = 0.001
+
+    def members_with_proof(proof):
+        members = _TreeEvidence({
+            100: {"ppid": 1, "pgid": 100, "sid": 100,
+                  "identity": ("boot", "root")},
+        }, root_pid=100)
+        members.proof_validator = lambda: proof
+        return members
+
+    monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
+    monkeypatch.setattr(runners, "_owned_pid", lambda pid, identity: "gone")
+    monkeypatch.setattr(runners, "_signal_process_tree",
+                        lambda *args, **kwargs: None)
+
+    dead, _ = runner._terminate_tree(members_with_proof(None))
+    assert dead is False
+    dead, _ = runner._terminate_tree(members_with_proof(object()))
+    assert dead is True
 
 
 @pytest.mark.unit
@@ -292,25 +285,44 @@ def _install_child_creation_window(monkeypatch, workdir):
     separate-session child and its metadata exist, only then allowing the
     real signal wave through. This is a deterministic test control, not
     production synchronization."""
-    real_signal = runners._signal_process_tree
+    real_tree_signal = runners._signal_process_tree
+    real_root_signal = runners._signal_identity_pid
     fired = {"done": False}
 
-    def signal_with_child_in_window(members, sig, **kwargs):
-        if sig == signal.SIGTERM and not fired["done"]:
-            fired["done"] = True
-            with open(os.path.join(workdir, "fork-now"), "w") as f:
-                f.write("go")
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                if (os.path.exists(os.path.join(workdir, "race-child.pid"))
-                        and os.path.exists(os.path.join(
-                            workdir, "race-child.meta"))):
-                    break
-                time.sleep(0.001)
-        return real_signal(members, sig, **kwargs)
+    def create_child_in_cancel_window():
+        if fired["done"]:
+            return
+        fired["done"] = True
+        with open(os.path.join(workdir, "fork-now"), "w") as f:
+            f.write("go")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if (os.path.exists(os.path.join(workdir, "race-child.pid"))
+                    and os.path.exists(os.path.join(
+                        workdir, "race-child.meta"))):
+                break
+            time.sleep(0.001)
 
+    def root_signal_with_child_in_window(pid, identity, sig):
+        if sig == signal.SIGTERM:
+            # The first cancellation signal is the controlled concurrency
+            # boundary: the child did not exist in any pre-cancel evidence,
+            # but exists before tree signaling can complete.
+            create_child_in_cancel_window()
+        return real_root_signal(pid, identity, sig)
+
+    def tree_signal_with_child_in_window(members, sig, **kwargs):
+        if sig == signal.SIGTERM:
+            # If a supervisor root signal was not needed (or was patched out
+            # by another test), still force the fork into the post-scan/
+            # pre-signal window itself.
+            create_child_in_cancel_window()
+        return real_tree_signal(members, sig, **kwargs)
+
+    monkeypatch.setattr(runners, "_signal_identity_pid",
+                        root_signal_with_child_in_window)
     monkeypatch.setattr(runners, "_signal_process_tree",
-                        signal_with_child_in_window)
+                        tree_signal_with_child_in_window)
 
 
 def _assert_slots_released(env, attempt_id):
@@ -357,8 +369,8 @@ def test_m19_f1_integration_sandbox_off_child_created_during_cancel_new_session(
         assert _owned_pid(child_pid, child_ident) != "ours"
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
         row = runner._load()["handles"][handle]
-        assert row["tree_exit_proof"] in (
-            "supervisor-contained-empty-scan-v1", "supervisor-empty-v1")
+        assert row["tree_exit_proof"] == (
+            "supervisor-subreaper-echild-v1")
         _assert_slots_released(env, attempt_id)
     finally:
         child_file = os.path.join(workdir, "race-child.pid")
@@ -393,8 +405,8 @@ def test_m19_f1_integration_real_bwrap_child_created_during_cancel_new_session(
         assert _owned_pid(child_pid, child_ident) != "ours"
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
         row = runner._load()["handles"][handle]
-        assert row["tree_exit_proof"] in (
-            "supervisor-contained-empty-scan-v1", "supervisor-empty-v1")
+        assert row["tree_exit_proof"] == (
+            "supervisor-subreaper-echild-v1")
         _assert_slots_released(env, attempt_id)
     finally:
         child_file = os.path.join(workdir, "race-child.pid")
@@ -444,6 +456,188 @@ def test_m19_f1_integration_ambiguous_process_evidence_retains_quarantine(
             with open(child_file) as f:
                 child_pid = int(f.read().strip())
             _kill_verified_pid(child_pid, _proc_identity(child_pid))
+        _kill_verified_pid(supervisor_pid, supervisor_ident)
+
+
+@pytest.mark.integration
+def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
+        env, tmp_path, monkeypatch, capsys):
+    """M19-F1/AC-S2 controlled mixed-time ancestry regression. The test
+    supervisor's scan is forced to the dangerous outcome produced by the
+    critic's race: it contains no descendant rows even though a real child
+    survives. Because scan emptiness is not proof, waitpid never reaches
+    ECHILD, cancellation fails closed, and both slots stay quarantined while
+    that child is alive."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    scan_empty_script = runners._LOCAL_SUPERVISOR_SCRIPT.replace(
+        "def scan_rows():", "def scan_rows():\n    return {}\n", 1)
+    assert scan_empty_script != runners._LOCAL_SUPERVISOR_SCRIPT
+    monkeypatch.setattr(
+        runners, "_LOCAL_SUPERVISOR_SCRIPT", scan_empty_script)
+    monkeypatch.setattr(LocalRunner, "term_grace", 0.20)
+    monkeypatch.setattr(LocalRunner, "kill_grace", 0.60)
+    monkeypatch.setattr(LocalRunner, "tree_poll", 0.01)
+    (runner, attempt_id, handle, supervisor_pid, supervisor_ident,
+     workdir) = _start_cancel_race_attempt(
+        env, tmp_path, "acct-f1-mixed-scan")
+    child_pid = None
+    child_ident = None
+    launcher_pid = None
+    launcher_ident = None
+    _install_child_creation_window(monkeypatch, workdir)
+    # Coordinator evidence is frozen at its pre-fork sample too: expansion
+    # never adopts the child, reproducing the non-atomic parent-exit/
+    # child-reparent sample that made successive scans falsely look empty.
+    monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
+    try:
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
+        child_pid, child_sid, child_ident = _race_child_evidence(workdir)
+        assert child_sid == child_pid
+        # The controlled scan presented an empty tree, but this real child
+        # is still alive. That survival is exactly why no proof may be
+        # generated and no slot may be released.
+        assert _owned_pid(child_pid, child_ident) == "ours"
+        _assert_slots_held_and_quarantined(
+            env, attempt_id, "t-acct-f1-mixed-scan")
+        row = runner._load()["handles"][handle]
+        assert row["status"] == "unknown"
+        assert row["termination_unknown"] is True
+    finally:
+        ready_file = os.path.join(workdir, "race-ready")
+        if os.path.exists(ready_file):
+            try:
+                with open(ready_file) as f:
+                    launcher_pid = int(f.read().strip())
+                launcher_ident = _proc_identity(launcher_pid)
+            except (OSError, ValueError):
+                pass
+        _kill_verified_pid(child_pid, child_ident)
+        _kill_verified_pid(launcher_pid, launcher_ident)
+        _kill_verified_pid(supervisor_pid, supervisor_ident)
+
+
+@pytest.mark.unit
+def test_m19_f4_unit_cancel_marker_blocks_launch_authorization(tmp_path):
+    """M19-F4/T4: the launch gate fails closed when cancellation is already
+    coordinator-visible; no activation byte enters the supervisor pipe."""
+    cancel_path = tmp_path / "cancel"
+    cancel_path.write_text("cancelled\n")
+    read_fd, write_fd = os.pipe()
+    try:
+        with pytest.raises(RuntimeError, match="cancelled before worker"):
+            LocalRunner._authorize_launch(write_fd, str(cancel_path))
+        # Nothing was written for the supervisor to interpret as launch.
+        os.set_blocking(read_fd, False)
+        with pytest.raises(BlockingIOError):
+            os.read(read_fd, 1)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def _write_prelaunch_launcher(path):
+    path.write_text(
+        "#!/bin/sh\n"
+        "echo launched > prelaunch-started\n"
+        "sleep 300\n")
+    path.chmod(stat.S_IRWXU)
+
+
+def _popen_gated_supervisor_script():
+    # Insert the controlled delay BEFORE the production final cancellation
+    # re-check. Releasing the delay therefore exercises the same code path a
+    # cancel-before-Popen race takes in production; it does not replace it
+    # with test-only logic.
+    needle = "# Closing the race as far as userland can:"
+    gate = (
+        "with open(os.path.join(json.loads(sys.argv[1]), "
+        "\"before-popen\"), \"w\") as f:\n"
+        "    f.write(\"ready\")\n"
+        "while not os.path.exists(os.path.join(json.loads(sys.argv[1]), "
+        "\"allow-popen\")):\n"
+        "    time.sleep(0.001)\n"
+        + needle)
+    script = runners._LOCAL_SUPERVISOR_SCRIPT.replace(needle, gate, 1)
+    assert script != runners._LOCAL_SUPERVISOR_SCRIPT
+    return script
+
+
+@pytest.mark.integration
+def test_m19_f4_integration_cancel_before_popen_prevents_launch(
+        env, tmp_path, monkeypatch, capsys):
+    """M19-F4/AC-S2 controlled pre-Popen cancellation. The test supervisor
+    is paused after activation but before its worker Popen. Cancellation is
+    made visible while that pause is authoritative, then the pause is
+    released: the worker must never launch, yet cancellation can complete
+    only through the nonce-bound ECHILD proof and root exit."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    monkeypatch.setattr(runners, "_LOCAL_SUPERVISOR_SCRIPT",
+                        _popen_gated_supervisor_script())
+    _, head = _canonical(env)
+    tools = tmp_path / "tools-prelaunch"
+    tools.mkdir()
+    launcher = tools / "prelaunch-launcher.sh"
+    _write_prelaunch_launcher(launcher)
+    evidence = tmp_path / "evidence-prelaunch"
+    evidence.mkdir()
+    account_id = "acct-f4-prelaunch"
+    _local_account(env, account_id, shlex.quote(str(launcher)),
+                   ro_paths=[str(tools)], rw_paths=[str(evidence)])
+    make_task(env, f"t-{account_id}", selector=exact(account_id),
+              backend="local", base_sha=head)
+    runner = LocalRunner(os.path.join(env.data_dir, "local-runner.json"))
+    out = scheduler.dispatch_pass(env.conn, "p1", {"local": runner},
+                                  now=env.clock.now())
+    assert out["launched"], out
+    attempt_id = out["launched"][0]
+    handle = f"local-{attempt_id}"
+    workdir = os.path.join(env.data_dir, "workdirs", attempt_id)
+    _wait_for(os.path.join(workdir, "before-popen"))
+    row = runner._load()["handles"][handle]
+    supervisor_pid = row["pid"]
+    supervisor_ident = tuple(row["proc_identity"])
+    cancel_path = row["cancel_path"]
+
+    cancel_errors = []
+
+    def cancel_in_thread():
+        try:
+            runner.cancel(handle)
+        except Exception as e:
+            cancel_errors.append(e)
+
+    thread = threading.Thread(target=cancel_in_thread)
+    thread.start()
+    try:
+        # Synchronization, not a timing assumption: cancellation is already
+        # durable and visible while the test-controlled gate still proves the
+        # worker Popen has not occurred.
+        _wait_for(cancel_path)
+        assert not os.path.exists(os.path.join(workdir, "prelaunch-started"))
+        with open(os.path.join(workdir, "allow-popen"), "w") as f:
+            f.write("go")
+        thread.join(5)
+        assert not thread.is_alive()
+        assert cancel_errors == []
+        assert not os.path.exists(os.path.join(workdir, "prelaunch-started"))
+        row = runner._load()["handles"][handle]
+        assert row["launch_authorized"] is True
+        assert row["tree_exit_proof"] == "supervisor-subreaper-echild-v1"
+        assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
+
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
+        _assert_slots_released(env, attempt_id)
+    finally:
+        if thread.is_alive():
+            with open(os.path.join(workdir, "allow-popen"), "w") as f:
+                f.write("go")
+            thread.join(5)
         _kill_verified_pid(supervisor_pid, supervisor_ident)
 
 

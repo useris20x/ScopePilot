@@ -355,6 +355,7 @@ def _expand_process_tree(members, table=None):
                     or getattr(table, "incomplete", False)),
         ambiguous=getattr(members, "ambiguous", False),
         reasons=reasons, root_pid=getattr(members, "root_pid", None))
+    out.proof_validator = getattr(members, "proof_validator", None)
     anchors = []
     for pid, info in members.items():
         recorded = dict(info)
@@ -638,7 +639,7 @@ class FakeRunner:
 # child's status. stderr is the already-open attempt log fd, and the
 # worker shares it for stdout/stderr.
 _LOCAL_SUPERVISOR_SCRIPT = r"""
-import ctypes, json, os, signal, subprocess, sys, time
+import ctypes, json, os, select, signal, subprocess, sys, time
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 subreaper = False
 try:
@@ -649,6 +650,8 @@ if not subreaper:
     sys.exit(90)       # without subreaper lineage, empty-tree proof is unsafe
 proof_path = sys.argv[2]
 proof_fd = int(sys.argv[3])
+launch_fd = int(sys.argv[4])
+cancel_path = sys.argv[5]
 # The nonce reaches only this supervisor through an inherited fd. It is
 # read and closed before the worker is spawned, so the worker cannot
 # inherit it or learn it from the supervisor command line.
@@ -660,19 +663,94 @@ while True:
     nonce_bytes += chunk
 os.close(proof_fd)
 nonce = nonce_bytes.decode()
-proc = subprocess.Popen(sys.argv[4:], cwd=json.loads(sys.argv[1]),
+cancel_requested = False
+
+def note_cancel(sig, frame):
+    global cancel_requested
+    cancel_requested = True
+signal.signal(signal.SIGTERM, note_cancel)
+signal.signal(signal.SIGINT, note_cancel)
+
+def write_exit_proof(evidence="subreaper-wait-echild-v1"):
+    # Authoritative containment proof: the supervisor is a subreaper, so
+    # while it remains alive no worker descendant can be reparented outside
+    # its waitable lineage. The caller invokes this only after waitpid(-1)
+    # reports ECHILD (or before the first worker Popen). ECHILD is kernel
+    # evidence that the supervisor has no children; because any indirect
+    # descendant implies a live or zombie top-level child of this supervisor,
+    # it proves the COMPLETE worker tree is gone. No /proc scan ordering or
+    # duration is part of the proof.
+    proof = {"pid": os.getpid(), "nonce": nonce, "complete": True,
+             "members": {}, "evidence": evidence}
+    tmp = proof_path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(proof, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, proof_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+
+# Coordinator-visible launch gate (M19-F4): the worker Popen is impossible
+# until the coordinator has published the handle and written exactly one
+# activation byte. A cancellation marker visible before activation aborts
+# the launch. If activation and cancellation race after the final check,
+# subreaper containment plus the ECHILD proof — never a scan that happened
+# to look empty — decides whether termination is proven.
+authorized = False
+while True:
+    if cancel_requested or os.path.exists(cancel_path):
+        break
+    try:
+        ready, _, _ = select.select([launch_fd], [], [], 0.05)
+    except InterruptedError:
+        continue
+    if not ready:
+        continue
+    try:
+        decision = os.read(launch_fd, 1)
+    except OSError:
+        decision = b""
+    authorized = (decision == b"G" and not cancel_requested
+                  and not os.path.exists(cancel_path))
+    break
+try:
+    os.close(launch_fd)
+except OSError:
+    pass
+if not authorized:
+    write_exit_proof("prelaunch-no-popen-v1")
+    sys.exit(91)
+# Closing the race as far as userland can: a cancellation observed after
+# activation but before the exec still prevents the worker Popen. A cancel
+# landing after this final check is handled only through subreaper/ECHILD
+# termination proof, never through a possibly-empty scan.
+if cancel_requested or os.path.exists(cancel_path):
+    write_exit_proof("prelaunch-no-popen-v1")
+    sys.exit(91)
+
+proc = subprocess.Popen(sys.argv[6:], cwd=json.loads(sys.argv[1]),
                         stdin=subprocess.DEVNULL,
                         stdout=2, stderr=2, close_fds=True)
 
-def fwd(sig, frame):
+def read_start(pid):
     try:
-        proc.send_signal(sig)
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
     except Exception:
-        pass
-signal.signal(signal.SIGTERM, fwd)
-signal.signal(signal.SIGINT, fwd)
+        return None
+worker_start = read_start(proc.pid)
+worker_exited = False
+worker_rc = 0
 
 def scan_rows():
+    # /proc rows are used ONLY to choose signal targets. They are never
+    # termination evidence: mixed-time ancestry cannot cause a false empty
+    # proof because proof comes solely from waitpid/ECHILD below.
     try:
         rows = {}
         for name in os.listdir("/proc"):
@@ -704,62 +782,83 @@ def descendant_pids(rows):
         stack.extend(children.get(pid, ()))
     return out
 
-def kill_descendants():
-    # The supervisor is still alive and is the subreaper, so ppid ancestry
-    # is trustworthy here. Kill every observable descendant, then repeat:
-    # a fork during one scan is caught by the next scan before exit. Empty
-    # evidence must remain empty across a short stable window: that closes
-    # the scan/signal window for a child created while its parent was being
-    # terminated, including a child that enters a new session.
-    deadline = time.monotonic() + 2.0
-    empty_since = None
-    while time.monotonic() < deadline:
-        rows = scan_rows()
-        if rows is None:
-            return False
-        live = []
-        for pid in descendant_pids(rows):
-            ppid, state, start = rows[pid]
-            if state != "Z":
-                live.append((pid, start))
-        if not live:
-            if empty_since is None:
-                empty_since = time.monotonic()
-            elif time.monotonic() - empty_since >= 0.05:
-                return True
-        else:
-            empty_since = None
-            for pid, start in live:
-                try:
-                    with open(f"/proc/{pid}/stat") as f:
-                        parts = f.read().rsplit(")", 1)[1].split()
-                    if parts[0] != "Z" and parts[19] == start:
-                        os.kill(pid, signal.SIGKILL)
-                except Exception:
-                    pass
-        time.sleep(0.02)
-    return False
-
-def write_exit_proof():
-    if not kill_descendants():
+def signal_pid(pid, start, sig):
+    if pid <= 1 or pid == os.getpid() or not start:
         return
-    proof = {"pid": os.getpid(), "nonce": nonce, "complete": True,
-             "members": {}}
-    tmp = proof_path + ".tmp"
     try:
-        with open(tmp, "w") as f:
-            json.dump(proof, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, proof_path)
+        with open(f"/proc/{pid}/stat") as f:
+            parts = f.read().rsplit(")", 1)[1].split()
+        # Identity re-check immediately before kill: an exited/reused numeric
+        # pid is never signal authority, in the supervisor just as in the
+        # coordinator. Zombies need no signal and are reaped by waitpid.
+        if parts[0] == "Z" or parts[19] != start:
+            return
+        os.kill(pid, sig)
     except Exception:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
+        pass
 
-rc = proc.wait()
-write_exit_proof()
+def signal_descendants(sig):
+    targets = {proc.pid: worker_start}
+    rows = scan_rows()
+    if rows is not None:
+        for pid in descendant_pids(rows):
+            targets[pid] = rows[pid][2]
+    for pid, start in targets.items():
+        signal_pid(pid, start, sig)
+
+def reap_children():
+    global worker_exited, worker_rc
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return True             # ECHILD: authoritative empty lineage
+        except InterruptedError:
+            continue
+        except OSError:
+            return False            # ambiguous: no proof
+        if pid == 0:
+            return False            # children exist, none currently reaped
+        if pid == proc.pid:
+            worker_exited = True
+            try:
+                worker_rc = os.waitstatus_to_exitcode(status)
+            except Exception:
+                worker_rc = 1
+
+# Main termination loop. Scans may miss a fork racing an ancestor's death,
+# but containment means that fork remains in this supervisor's waitable
+# lineage. Termination proof is therefore independent of scan completeness:
+# only ECHILD can end the loop successfully. If a scan keeps missing or a
+# descendant cannot be killed, the loop continues and the coordinator's
+# bounded cancel fails closed/quarantines instead of releasing slots.
+terminate_started = None
+natural_exit_cleanup = False
+last_signal = 0.0
+while True:
+    now = time.monotonic()
+    if terminate_started is None:
+        if cancel_requested or os.path.exists(cancel_path):
+            terminate_started = now
+        elif worker_exited:
+            terminate_started = now
+            natural_exit_cleanup = True
+    if reap_children():
+        write_exit_proof()
+        break
+    if terminate_started is not None:
+        if natural_exit_cleanup:
+            sig = signal.SIGKILL
+        elif now - terminate_started < 0.40:
+            sig = signal.SIGTERM
+        else:
+            sig = signal.SIGKILL
+        if now - last_signal >= 0.05:
+            signal_descendants(sig)
+            last_signal = now
+    time.sleep(0.02)
+
+rc = worker_rc
 if rc < 0:
     signal.signal(-rc, signal.SIG_DFL)
     os.kill(os.getpid(), -rc)
@@ -1055,6 +1154,30 @@ class LocalRunner:
         argv.append("--")
         return argv
 
+    @staticmethod
+    def _authorize_launch(launch_w, cancel_path):
+        """Authorize exactly one supervisor worker Popen through the
+        coordinator-visible launch gate. A cancellation marker already
+        present before activation refuses the launch; if the marker appears
+        after the byte is written, termination is handled by the supervisor
+        containment proof rather than by pretending activation can be
+        recalled."""
+        if os.path.exists(cancel_path):
+            raise RuntimeError(
+                "local launch cancelled before worker start")
+        written = os.write(launch_w, b"G")
+        if written != 1:
+            raise RuntimeError("local launch authorization truncated")
+
+    @staticmethod
+    def _write_cancel_request(path):
+        """Create the supervisor-visible cancellation marker. Existence is
+        the protocol; content is diagnostic only. The marker is outside the
+        worker-writable worktree/inbox and therefore is coordinator-owned."""
+        if not path:
+            return
+        _write_durable(path, "cancelled\n")
+
     def start(self, packet: dict) -> str:
         attempt_id = packet["attempt_id"]
         # AC-S3: durable intent BEFORE any spawn — a crash between this
@@ -1065,6 +1188,9 @@ class LocalRunner:
         proof_r = None
         proof_path = None
         proof_nonce = None
+        launch_r = None
+        launch_w = None
+        cancel_path = None
         try:
             launcher = packet.get("launcher")
             if not launcher:
@@ -1150,6 +1276,16 @@ class LocalRunner:
                     written += os.write(proof_w, nonce_bytes[written:])
             finally:
                 os.close(proof_w)
+            cancel_dir = os.path.join(self.data_dir, "local-cancel")
+            os.makedirs(cancel_dir, exist_ok=True)
+            try:
+                os.chmod(cancel_dir, 0o700)
+            except OSError:
+                pass
+            cancel_path = os.path.join(
+                cancel_dir,
+                f"{attempt_id}-{secrets.token_hex(16)}.cancel")
+            launch_r, launch_w = os.pipe()
         except Exception:
             # every failure BEFORE the spawn call proves no child
             # exists — discharge the intent so probe may honestly
@@ -1159,6 +1295,12 @@ class LocalRunner:
                     os.close(proof_r)
                 except OSError:
                     pass
+            for fd in (launch_r, launch_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             if log_fd is not None:
                 try:
                     os.close(log_fd)
@@ -1172,11 +1314,11 @@ class LocalRunner:
                     [sys.executable, "-I", "-S", "-c",
                      _LOCAL_SUPERVISOR_SCRIPT,
                      json.dumps(cwd if cwd_present else None), proof_path,
-                     str(proof_r)] + argv,
+                     str(proof_r), str(launch_r), cancel_path] + argv,
                     env=env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=log_fd,
                     start_new_session=True, close_fds=True,
-                    pass_fds=(proof_r,))
+                    pass_fds=(proof_r, launch_r))
             finally:
                 try:
                     os.close(proof_r)
@@ -1191,6 +1333,12 @@ class LocalRunner:
                 os.close(log_fd)
             except OSError:
                 pass
+            for fd in (launch_r, launch_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             self._intents.clear(attempt_id)
             raise
         except Exception:
@@ -1204,6 +1352,12 @@ class LocalRunner:
                 os.close(log_fd)
             except OSError:
                 pass
+            for fd in (launch_r, launch_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             raise
         try:
             os.close(log_fd)
@@ -1235,9 +1389,36 @@ class LocalRunner:
             "exit_proof_path": proof_path,
             "exit_proof_nonce_sha256": hashlib.sha256(
                 proof_nonce.encode()).hexdigest(),
-            "status": "running"}
+            "cancel_path": cancel_path,
+            "launch_authorized": False,
+            "status": "starting"}
         self._save(state)
         self._intents.clear(attempt_id)         # durable handle exists
+        try:
+            try:
+                self._authorize_launch(launch_w, cancel_path)
+            finally:
+                for fd in (launch_r, launch_w):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                launch_r = None
+                launch_w = None
+        except Exception:
+            # The handle is durable, so this is NOT proven non-spawn from the
+            # scheduler's perspective even though the launch gate prevents a
+            # worker Popen. Leave the residue for cancel/probe to resolve
+            # through the supervisor's nonce-bound exit proof.
+            raise
+        state = self._load()
+        row = state["handles"].get(handle)
+        if row is None:
+            raise RuntimeError("local launch handle disappeared")
+        row["launch_authorized"] = True
+        row["status"] = "running"
+        self._save(state)
         return handle
 
     term_grace = 0.5
@@ -1324,15 +1505,17 @@ class LocalRunner:
         return _tree_evidence_state(members) == "dead", members
 
     def _terminate_tree_contained(self, members, root_pid):
-        """Terminate a tree while preserving its supervisor containment
-        anchor until descendant exit is causally proven. See _terminate_tree.
-        Any ambiguity — an unreadable scan, an unverifiable member, or loss
-        of the root before the stable empty proof — returns False so the
-        caller retains the quarantine rather than releasing slots."""
+        """Best-effort bounded termination monitor for a supervisor-contained
+        tree. /proc evidence here is only a signaling aid and liveness
+        observation; it is NEVER whole-tree death proof. The containment
+        root is preserved rather than sacrificed: while it lives, its
+        subreaper lineage contains even a separate-session child created in
+        a scan/signal window. The caller may declare death only from the
+        supervisor's nonce-bound waitpid/ECHILD proof plus verified root
+        exit. True means the root exited while that proof was valid; scan
+        emptiness and scan stability never contribute to the decision."""
         if root_pid not in members:
             return False, members
-        descendants_clear = False
-        clear_since = None
         started = time.monotonic()
         term_until = started + self.term_grace
         deadline = term_until + self.kill_grace
@@ -1340,56 +1523,43 @@ class LocalRunner:
             now = time.monotonic()
             sig = (signal.SIGTERM if now < term_until
                    else signal.SIGKILL)
-            members = _expand_process_tree(members)
+            try:
+                members = _expand_process_tree(members)
+            except Exception:
+                # Scanning is best effort in the contained protocol. The
+                # supervisor performs the authoritative containment proof;
+                # coordinator scan failure must not become either false
+                # death evidence or a reason to signal unsafe processes.
+                pass
             root_info = members.get(root_pid)
             if root_info is None:
                 return False, members
-            root_identity = root_info.get("identity")
-            root_state = _owned_pid(root_pid, root_identity)
-            scan_complete = (not getattr(members, "incomplete", False)
-                             and not getattr(members, "ambiguous", False))
-            if not descendants_clear:
-                if not scan_complete:
-                    clear_since = None
-                elif root_state != "ours":
-                    # Without a live subreaper anchor, a child created in
-                    # the scan/signal window can be reparented outside the
-                    # recorded lineage. A valid supervisor exit proof may
-                    # still save this cancellation in the caller; the scan
-                    # evidence by itself cannot.
-                    return False, members
-                else:
-                    live_nonroot = False
-                    unverifiable_nonroot = False
-                    for pid, info in members.items():
-                        if pid == root_pid:
-                            continue
-                        verdict = _owned_pid(pid, info.get("identity"))
-                        if verdict == "ours":
-                            live_nonroot = True
-                        elif verdict == "unverifiable":
-                            unverifiable_nonroot = True
-                    if live_nonroot:
-                        clear_since = None
-                        _signal_process_tree(
-                            members, sig, protect_pids={root_pid},
-                            protected_pgids={root_info["pgid"]})
-                    elif unverifiable_nonroot:
-                        clear_since = None
-                    else:
-                        if clear_since is None:
-                            clear_since = now
-                        elif now - clear_since >= self.tree_stable_grace:
-                            descendants_clear = True
-            if descendants_clear:
-                if root_state == "gone":
-                    # The empty-descendant proof was established while the
-                    # trusted subreaper was alive. No worker process existed
-                    # that could fork after it, and the trusted supervisor
-                    # itself creates no worker descendants while exiting.
-                    return True, members
-                if root_state == "ours":
-                    _signal_identity_pid(root_pid, root_identity, sig)
+            root_state = _owned_pid(root_pid, root_info.get("identity"))
+            validator = getattr(members, "proof_validator", None)
+            proof_valid = False
+            if validator is not None:
+                try:
+                    proof_valid = validator() is not None
+                except Exception:
+                    proof_valid = False
+            if root_state == "gone":
+                # Root disappearance is sufficient ONLY when the supervisor's
+                # nonce-bound ECHILD proof is already present. Without that
+                # proof a descendant created in a scan/signal window may have
+                # escaped the recorded ancestry, so this remains ambiguous.
+                return proof_valid, members
+            if root_state != "ours":
+                return False, members
+            try:
+                _signal_process_tree(
+                    members, sig, protect_pids={root_pid},
+                    protected_pgids={root_info["pgid"]})
+            except Exception:
+                # Worker signaling is supplementary: the trusted supervisor
+                # escalates TERM/KILL inside the containment boundary. Any
+                # uncertainty is resolved only by its ECHILD proof or by
+                # retaining quarantine.
+                pass
             time.sleep(self.tree_poll)
         return False, members
 
@@ -1413,7 +1583,7 @@ class LocalRunner:
                 return "running"
             if state == "dead" and h.get("tree_exit_proof") in (
                     "supervisor-empty-v1",
-                    "supervisor-contained-empty-scan-v1"):
+                    "supervisor-subreaper-echild-v1"):
                 return "exited"
             return "unknown"
         if h.get("termination_unknown"):
@@ -1478,14 +1648,60 @@ class LocalRunner:
             return None
         try:
             # Only an empty tree is trustworthy post-exit evidence: the
-            # supervisor writes it after reaping descendants while it was
-            # still live. A non-empty post-exit snapshot cannot prove that
+            # supervisor writes it after authoritative wait/ECHILD lineage
+            # proof while it was still live (or proves no worker Popen ever
+            # occurred). Rows created by the modern launch protocol must
+            # carry one of those explicit evidence versions; a missing
+            # version is accepted only for legacy/test rows that predate the
+            # protocol. A non-empty post-exit snapshot can never prove that
             # no descendant forked after the snapshot.
+            evidence = proof.get("evidence")
+            valid_evidence = {"subreaper-wait-echild-v1",
+                              "prelaunch-no-popen-v1"}
+            modern_row = ("cancel_path" in h or "launch_authorized" in h)
+            if evidence is not None and evidence not in valid_evidence:
+                return None
+            if modern_row and evidence not in valid_evidence:
+                return None
             if proof.get("members") != {}:
                 return None
             return self._unpack_tree(proof.get("members"))
         except (KeyError, TypeError, ValueError):
             return None
+
+    def _valid_exit_proof(self, h):
+        """The supervisor's empty-tree proof object, or None. Empty evidence
+        is false-y, so callers must use this helper rather than a truthiness
+        test on _exit_proof_tree alone."""
+        proof = self._exit_proof_tree(h)
+        return proof if proof is not None and not proof else None
+
+    def _authoritative_exit_proven(self, h, pid, ident):
+        """Validate the supervisor's nonce/pid-bound ECHILD proof and then
+        prove the trusted root itself exited. The proof is generated only
+        after waitpid(-1) reports ECHILD under PR_SET_CHILD_SUBREAPER, which
+        is kernel-authoritative containment evidence rather than a /proc
+        ancestry reconstruction. Once that proof exists no worker descendant
+        remains; if the root is slow to exit, killing that trusted root is
+        safe and still requires its identity guard."""
+        proof = self._valid_exit_proof(h)
+        if proof is None:
+            return False
+        deadline = time.monotonic() + self.kill_grace
+        kill_at = time.monotonic() + min(0.20, self.kill_grace / 2)
+        while time.monotonic() < deadline:
+            verdict = _owned_pid(pid, ident)
+            if verdict == "gone":
+                return True
+            if verdict != "ours":
+                return False
+            if time.monotonic() >= kill_at:
+                try:
+                    _signal_identity_pid(pid, ident, signal.SIGKILL)
+                except RuntimeError:
+                    return False
+            time.sleep(self.tree_poll)
+        return False
 
     def cancel(self, handle: str) -> None:
         state = self._load()
@@ -1504,58 +1720,94 @@ class LocalRunner:
         members = None
         dead = False
         try:
-            if h.get("tree_members") is not None:
-                members = self._unpack_tree(
-                    h.get("tree_members"),
-                    incomplete=bool(h.get("tree_incomplete")),
-                    ambiguous=bool(h.get("tree_ambiguous")),
-                    reasons=h.get("tree_evidence_errors", ()))
-                members = _with_tree_root(members, pid)
-                members = _expand_process_tree(members)
-                # Disappearance of the recorded identities is NOT whole-tree
-                # proof: the M19-F1 scan/signal window can hide a post-scan
-                # child behind dead ancestors. Only a durable proof marker
-                # from a nonce-bound supervisor exit or from the contained
-                # stable-empty scan may terminalise reused evidence.
-                dead = h.get("tree_exit_proof") in (
-                    "supervisor-empty-v1",
-                    "supervisor-contained-empty-scan-v1")
+            # A worker that already exited may have left a valid supervisor
+            # proof. Even then the trusted root itself must be observed gone
+            # before cancellation is terminal evidence.
+            maybe_proof = self._valid_exit_proof(h)
+            if maybe_proof is not None:
+                members = maybe_proof
+                dead = self._authoritative_exit_proven(h, pid, ident)
+                if dead:
+                    h["tree_exit_proof"] = "supervisor-subreaper-echild-v1"
+
             if not dead:
-                if members is None:
-                    members = _snapshot_process_tree(pid, ident)
-                    if members is None:
-                        members = self._exit_proof_tree(h)
-                    if members is None:
+                if h.get("tree_members") is not None:
+                    members = self._unpack_tree(
+                        h.get("tree_members"),
+                        incomplete=bool(h.get("tree_incomplete")),
+                        ambiguous=bool(h.get("tree_ambiguous")),
+                        reasons=h.get("tree_evidence_errors", ()))
+                    members = _with_tree_root(members, pid)
+                    try:
+                        members = _expand_process_tree(members)
+                    except Exception:
+                        # Preserve prior evidence for diagnostics; the scan
+                        # is not the authority for the contained protocol.
+                        pass
+                if members is None or not members:
+                    scanned = _snapshot_process_tree(pid, ident)
+                    if scanned is not None and scanned:
+                        members = scanned
+                if members is None or not members:
+                    # A bare empty/absent scan is never evidence. Only the
+                    # nonce-bound supervisor ECHILD proof can terminalise an
+                    # already-exited root.
+                    proof = self._valid_exit_proof(h)
+                    if proof is not None:
+                        members = proof
+                        dead = self._authoritative_exit_proven(h, pid, ident)
+                        if dead:
+                            h["tree_exit_proof"] = (
+                                "supervisor-subreaper-echild-v1")
+                    if not dead:
                         raise RuntimeError(
                             "supervisor identity/tree evidence ambiguous")
-                if not members:
-                    # The supervisor proved at child exit that no descendant
-                    # existed. Empty evidence is terminal only because it is
-                    # nonce/pid-bound supervisor evidence; an empty /proc scan
-                    # by itself is never proof.
-                    dead = True
-                    h["tree_exit_proof"] = "supervisor-empty-v1"
                 else:
                     members = _with_tree_root(members, pid)
+                    members.proof_validator = (
+                        lambda: self._valid_exit_proof(h))
                     self._remember_tree(h, members)
                     h["status"] = "cancelling"
                     h.pop("termination_unknown", None)
                     self._save(state)
-                    dead, members = self._terminate_tree(members)
+
+                    # Coordinator-visible startup/termination protocol: the
+                    # marker prevents a not-yet-authorized worker Popen, and
+                    # the identity-guarded SIGTERM asks the trusted supervisor
+                    # to terminate an already-authorized tree. If either side
+                    # of that race is lost, release still requires the
+                    # subreaper ECHILD proof below.
+                    cancel_marker_error = None
+                    try:
+                        self._write_cancel_request(h.get("cancel_path"))
+                    except Exception as e:
+                        cancel_marker_error = e
+                    try:
+                        if _owned_pid(pid, ident) == "ours":
+                            _signal_identity_pid(pid, ident, signal.SIGTERM)
+                    except Exception as e:
+                        if cancel_marker_error is None:
+                            cancel_marker_error = e
+
+                    termination_error = None
+                    try:
+                        # Best-effort bounded monitoring/signaling. Its scan
+                        # result is deliberately not authoritative; the proof
+                        # validation after it is the security decision.
+                        self._terminate_tree(members)
+                    except Exception as e:
+                        termination_error = e
+                    dead = self._authoritative_exit_proven(h, pid, ident)
                     if dead:
                         h["tree_exit_proof"] = (
-                            "supervisor-contained-empty-scan-v1")
-                    else:
-                        # The supervisor may have won the race and exited
-                        # after its own still-alive subreaper cleanup. That
-                        # nonce/pid-bound empty proof is terminal evidence;
-                        # a bare dead scan is not.
-                        proof = self._exit_proof_tree(h)
-                        if proof is not None and not proof:
-                            if not members:
-                                members = proof
-                            dead = True
-                            h["tree_exit_proof"] = "supervisor-empty-v1"
+                            "supervisor-subreaper-echild-v1")
+                    elif termination_error is not None:
+                        raise RuntimeError(
+                            f"bounded wait: {termination_error}")
+                    elif cancel_marker_error is not None:
+                        raise RuntimeError(
+                            f"bounded wait: cancellation protocol "
+                            f"unavailable: {cancel_marker_error}")
         except Exception as e:
             if members is not None:
                 try:
