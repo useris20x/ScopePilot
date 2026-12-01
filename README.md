@@ -13,7 +13,7 @@ wiring (structured role output, failover, verification, critic pipeline,
 serial staging integration), M4 policy-as-data, quota probes and the
 spend guard, M5 multi-project scheduling, the M6 owner channel
 (decision routing, notifications and milestone reports), and the M9 AO
-worker integration (`ao status|spawn-worker|resolve` behind
+worker integration (`ao sessions|spawn-worker|resolve` behind
 flock-held spawn locks).**
 
 ## What it does
@@ -465,18 +465,34 @@ and exercised end-to-end by `tests/test_d_release.py` and `tests/test_m3_tick.py
 
 ## Use ScopePilot with Orchestrator.inc workers
 
-AO 0.15.6 is the WORKER RUNTIME ONLY: ScopePilot launches supervised AO
-worker sessions while staying the system of record for contracts,
-dispatch, verification, gates and publish. There is no orchestrator
-mode — ScopePilot never writes AO project config (the old
-`ao enable`/`ao disable` surface and the packaged rules template are
-gone). ScopePilot workers spawned this way appear as ordinary AO
-sessions in their AO project. Requires the `ao` CLI (0.15.6 verified;
-set `AO_BIN` to point at a different binary — tests use a fake).
+ScopePilot works with AO 0.15.6 in two ways. As the orchestrator,
+`ao enable` points an AO project's orchestrator session at ScopePilot
+through standing rules (below). As the worker runtime, ScopePilot
+launches supervised AO worker sessions while staying the system of record
+for contracts, dispatch, verification, gates and publish; these appear
+as ordinary AO sessions in their AO project. Requires the `ao` CLI
+(0.15.6 verified; set `AO_BIN` to point at a different binary; tests
+use a fake).
+
+```sh
+# make ScopePilot the orchestrator of an AO project (saves the prior
+# config to DATA_DIR/ao-adapter/PROJECT.json first; refuses a second enable)
+python3 -m scopepilot --data-dir .scopepilot ao enable my-project --harness claude-code
+python3 -m scopepilot --data-dir .scopepilot ao status my-project    # enabled|disabled|drifted
+python3 -m scopepilot --data-dir .scopepilot ao disable my-project   # restore the saved config exactly
+```
+
+- `ao enable` sets the AO orchestrator to the given harness
+  (`claude-code` or `codex`) with the packaged rules
+  (`scopepilot/ao_rules.md`, `scopepilot-rules-version: 1`) as
+  `orchestratorRules`. It refuses when `orchestratorRulesFile` is set
+  or the AO config is missing or malformed. `ao disable` restores the
+  saved agent and rules, checks them by read-back, and keeps the backup
+  if anything differs.
 
 ```sh
 # cross-check recorded attempts against live AO sessions (read-only)
-python3 -m scopepilot --data-dir .scopepilot ao status my-project
+python3 -m scopepilot --data-dir .scopepilot ao sessions my-project
 
 # spawn a supervised AO worker for a reserved ao-backend attempt
 python3 -m scopepilot --data-dir .scopepilot ao spawn-worker ATTEMPT_ID
@@ -503,7 +519,7 @@ python3 -m scopepilot --data-dir .scopepilot ao resolve ATTEMPT_ID --none
   on the attempt's dedicated branch running the bound harness. Zero or
   multiple new matches, an unreachable listing or a post-exec spawn
   failure quarantines the attempt holding its slots.
-- `ao status` runs a read-only `ao session ls` and cross-checks it
+- `ao sessions` runs a read-only `ao session ls` and cross-checks it
   against recorded attempt handles. The detection tick NEVER binds —
   an unaccounted live session warns once (`ao.owner_alert`,
   deduplicated per session id); only `ao spawn-worker`'s own post-spawn
@@ -545,7 +561,7 @@ is positively seen alive. Anything unproven keeps the lock held; the
 design fails closed.
 
 A lock row written before the flock mechanism (no `flock_path`) is
-`legacy_unknown`: `ao status` reports it with a count and the operator
+`legacy_unknown`: `ao sessions` reports it with a count and the operator
 action "manual investigation required; no automatic release" — it is
 never released automatically and `ao resolve` refuses it. The spawn
 lock directory must sit on a filesystem with reliable local flock
@@ -575,7 +591,7 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
 
 ## Not done / caveats
 
-- The Orchestrator.inc (AO) integration covers `ao status|spawn-worker|resolve`
+- The Orchestrator.inc (AO) integration covers `ao enable|disable|status|sessions|spawn-worker|resolve`
   against AO 0.15.6, but a supervised `AoRunner` backend handoff is still
   pending: `run start` does not dispatch `ao` tasks; spawn them explicitly
   with `ao spawn-worker`.

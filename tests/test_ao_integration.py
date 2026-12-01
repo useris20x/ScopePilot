@@ -2,22 +2,26 @@
 owner decision D-41, correction D-44; M9I flock spawn locks, D-101).
 
 AO 0.15.6 is the WORKER RUNTIME ONLY — the orchestrator-mode surface
-(``ao enable``/``ao disable``, config snapshot/restore) is gone. Every
+inside ``ao_agent`` (enable/disable entry points, config
+snapshot/restore) is gone; the CLI's ``ao enable|disable|status`` are
+the separate M11/D-161 rules adapter, and the session listing moved
+to ``ao sessions``. Every
 test here drives the REAL ``python3 -m scopepilot`` CLI end to end
 against a fake ``ao`` executable (AO_BIN) that records every argv call
 and answers from a JSON state file modelling the verified AO 0.15.6
 surface. No live AO daemon or ~/.ao state is touched.
 
-- ``test_d44_cli_ao_spawn_worker_status_stop`` — happy path:
-  ``ao spawn-worker`` -> ``ao status`` -> ``attempt stop``; the session
-  id is bound from ``ao session ls`` (spawn stdout is never parsed),
-  and stop runs ``ao session kill`` plus a confirmation listing before
-  slots are released.
+- ``test_d44_cli_ao_spawn_worker_sessions_stop`` — happy path:
+  ``ao spawn-worker`` -> ``ao sessions`` -> ``attempt stop``; the
+  session id is bound from ``ao session ls`` (spawn stdout is never
+  parsed), and stop runs ``ao session kill`` plus a confirmation
+  listing before slots are released.
 - ``test_cli_ao_ambiguous_spawn_quarantine_resolve_stop`` — the
   post-spawn listing returns 0 novel sessions -> the attempt
   quarantines HOLDING its slots; a late-listed novel session warns via
-  ``ao status`` (the tick never binds); ``ao resolve --session`` binds
-  it against a fresh listing; ``attempt stop`` then kills + releases.
+  ``ao sessions`` (the tick never binds); ``ao resolve --session``
+  binds it against a fresh listing; ``attempt stop`` then kills +
+  releases.
 - ``test_cli_ao_quarantined_null_stop_refuses_resolve_none`` — a
   quarantined NULL-handle attempt refuses ``attempt stop`` naming
   ``ao resolve``; an unproven same-branch session blocks ``--none``;
@@ -30,12 +34,12 @@ surface. No live AO daemon or ~/.ao state is touched.
   no recorded PID identity is alive.
 - ``test_cli_ao_legacy_lock_never_auto_releases`` — a pre-flock lock
   row (no flock file identity) is reported ``legacy_unknown`` (with a
-  count) by ``ao status`` and never auto-releases: ``ao resolve``
+  count) by ``ao sessions`` and never auto-releases: ``ao resolve``
   refuses, slots stay held.
 
-``test_live_ao_status_scopepilot_readonly`` is opt-in
+``test_live_ao_sessions_scopepilot_readonly`` is opt-in
 (``@pytest.mark.live``) and read-only: it runs
-``scopepilot ao status scopepilot`` against the real installed ``ao``
+``scopepilot ao sessions scopepilot`` against the real installed ``ao``
 — the ``scopepilot`` AO project the coordinator's own ScopePilot
 workers spawn into (D-91) — and asserts only a well-formed status
 payload (project id plus typed session lists). It does NOT assert a
@@ -157,8 +161,8 @@ def _dead_pid():
 
 
 @pytest.mark.integration
-def test_d44_cli_ao_spawn_worker_status_stop(env, fake_ao, tmp_path):
-    """D-44/AC-1/AC-2: the real CLI drives spawn-worker -> status ->
+def test_d44_cli_ao_spawn_worker_sessions_stop(env, fake_ao, tmp_path):
+    """D-44/AC-1/AC-2: the real CLI drives spawn-worker -> sessions ->
     attempt stop against the fake `ao` — session id bound from
     `ao session ls` (never stdout), stop runs `ao session kill` +
     confirmation before releasing."""
@@ -198,8 +202,8 @@ def test_d44_cli_ao_spawn_worker_status_stop(env, fake_ao, tmp_path):
     assert _lock_row(env, att_id) is None
     assert _slots_held(env, att_id) == (1, 1)
 
-    # --- status --------------------------------------------------------
-    r = run_cli(env.data_dir, "ao", "status", "p1")
+    # --- sessions --------------------------------------------------------
+    r = run_cli(env.data_dir, "ao", "sessions", "p1")
     assert r.returncode == 0, r.stderr
     st = json.loads(r.stdout)
     assert st["project_id"] == "p1"
@@ -243,7 +247,7 @@ def test_cli_ao_ambiguous_spawn_quarantine_resolve_stop(
     """D-44/D-58: the post-spawn listing returns ZERO novel sessions on
     the attempt's branch -> the attempt quarantines holding its slots
     and the lock frees. A session the daemon registers late warns via
-    `ao status` (one ao.owner_alert; the tick never binds), the
+    `ao sessions` (one ao.owner_alert; the tick never binds), the
     operator's `ao resolve --session` binds it verified against a fresh
     listing, and `attempt stop` kills + confirms + releases."""
     att_id, head = _ao_attempt_env(env, fake_ao, tmp_path)
@@ -262,10 +266,10 @@ def test_cli_ao_ambiguous_spawn_quarantine_resolve_stop(
     assert _lock_row(env, att_id) is None
 
     # The daemon registers the session late: novel on the attempt's
-    # dedicated branch — `ao status` warns once, never binds.
+    # dedicated branch — `ao sessions` warns once, never binds.
     tao.set_live_sessions(fake_ao, [tao.live_session(
         "sess-late1", branch=_branch(att_id, head), project="p1")])
-    r = run_cli(env.data_dir, "ao", "status", "p1")
+    r = run_cli(env.data_dir, "ao", "sessions", "p1")
     assert r.returncode == 0, r.stderr
     st = json.loads(r.stdout)
     assert st["unaccounted_sessions"] == ["sess-late1"]
@@ -428,7 +432,7 @@ def test_cli_ao_legacy_lock_never_auto_releases(
         env, fake_ao, tmp_path):
     """M9I AC-F5 through the real CLI: a lock row written before the
     flock mechanism (flock_path NULL) is reported legacy_unknown — with
-    a count — by `ao status`, `ao resolve` refuses it, and nothing
+    a count — by `ao sessions`, `ao resolve` refuses it, and nothing
     auto-releases it: attempt, slots and lock row all stay."""
     att_id, _ = _ao_attempt_env(env, fake_ao, tmp_path)
     env.conn.execute(
@@ -438,7 +442,7 @@ def test_cli_ao_legacy_lock_never_auto_releases(
         "INSERT INTO ao_spawn_lock (project_id, attempt_id, claimed_at)"
         " VALUES ('p1', ?, ?)", (att_id, str(time.time())))
 
-    r = run_cli(env.data_dir, "ao", "status", "p1")
+    r = run_cli(env.data_dir, "ao", "sessions", "p1")
     assert r.returncode == 0, r.stderr
     st = json.loads(r.stdout)
     assert st["legacy_locks_count"] == 1
@@ -459,15 +463,15 @@ def test_cli_ao_legacy_lock_never_auto_releases(
 
 
 @pytest.mark.live
-def test_live_ao_status_scopepilot_readonly(tmp_path, monkeypatch):
-    """Live (opt-in): `scopepilot ao status scopepilot` against the real
-    installed `ao` — the `scopepilot` AO project the coordinator's own
-    ScopePilot workers spawn into (D-91). Asserts a well-formed status
-    payload only (project id, typed session lists); it does NOT assert
-    a worker session is present, so live worker-session visibility is
-    not established here — a real spawn would mutate AO state.
-    Read-only: status performs `ao session ls` only — no spawn, no
-    kill, no ~/.ao mutation."""
+def test_live_ao_sessions_scopepilot_readonly(tmp_path, monkeypatch):
+    """Live (opt-in): `scopepilot ao sessions scopepilot` against the
+    real installed `ao` — the `scopepilot` AO project the
+    coordinator's own ScopePilot workers spawn into (D-91). Asserts a
+    well-formed sessions payload only (project id, typed session
+    lists); it does NOT assert a worker session is present, so live
+    worker-session visibility is not established here — a real spawn
+    would mutate AO state. Read-only: `ao sessions` performs
+    `ao session ls` only — no spawn, no kill, no ~/.ao mutation."""
     monkeypatch.delenv("AO_BIN", raising=False)
     ao = shutil.which("ao")
     if ao is None:
@@ -476,7 +480,7 @@ def test_live_ao_status_scopepilot_readonly(tmp_path, monkeypatch):
             ao = str(fallback)
     if ao is None:
         pytest.skip("ao binary not installed")
-    r = run_cli(tmp_path / "live-data", "ao", "status", "scopepilot")
+    r = run_cli(tmp_path / "live-data", "ao", "sessions", "scopepilot")
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     assert out["project_id"] == "scopepilot"

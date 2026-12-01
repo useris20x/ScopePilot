@@ -17,15 +17,19 @@ Every test names the AC it covers:
   from the documented ``ao session ls`` row on the attempt's dedicated
   --branch. Absent or ambiguous evidence is an unknown response: the
   attempt quarantines and holds its slots (fail closed).
-- AC-4: ``scopepilot ao status`` lists recorded sessions via read-only
-  ``ao session ls``; an unrecorded session produces exactly ONE
-  ``ao.owner_alert`` event per session id — warning only, no shadow
-  attempts, no slot holds — and a spoofed ``scopepilot/<attempt>``
-  branch still warns unless the named attempt is genuinely in flight.
-- AC-5: orchestrator mode is removed — no ``ao enable``/``ao disable``,
-  no config snapshot/restore, no ``templates/ao``, and no code path
-  builds a ``set-config``, ``--config-json`` or ``--clear`` argv or
-  calls a verb outside the allowed set.
+- AC-4: ``scopepilot ao sessions`` lists recorded sessions via
+  read-only ``ao session ls``; an unrecorded session produces exactly
+  ONE ``ao.owner_alert`` event per session id — warning only, no
+  shadow attempts, no slot holds — and a spoofed
+  ``scopepilot/<attempt>`` branch still warns unless the named attempt
+  is genuinely in flight.
+- AC-5: the ``ao_agent`` backend is runtime-only — orchestrator-mode
+  enable/disable entry points, config snapshot/restore and
+  ``templates/ao`` are gone, and no code path in the module builds a
+  ``set-config``, ``--config-json`` or ``--clear`` argv or calls a
+  verb outside the allowed set. The CLI's ``ao enable|disable|status``
+  are the separate M11/D-161 rules adapter (scopepilot/ao_adapter),
+  never the ``ao_agent`` runtime.
 
 All `ao` invocations go to a fake executable on AO_BIN that records
 argv calls and answers from a JSON state file — no live AO daemon, no
@@ -2174,13 +2178,13 @@ def test_d38_declared_account_missing_daemon_side_quarantines(
     assert not fake_ao.state().get("spawn_charges")
 
 
-# ------------------------------------------------- AC-4: ao status
+# ------------------------------------------------- AC-4: ao sessions
 
-def test_ac4_status_lists_recorded_sessions(env, fake_ao, tmp_path):
-    """AC-4: status lists the AO sessions recorded for the project's
-    ScopePilot attempts, cross-checked live against read-only
-    `ao session ls` — a recorded session missing from the listing is
-    reported not live."""
+def test_ac4_sessions_lists_recorded_sessions(env, fake_ao, tmp_path):
+    """AC-4: `ao sessions` (ao_agent.status) lists the AO sessions
+    recorded for the project's ScopePilot attempts, cross-checked live
+    against read-only `ao session ls` — a recorded session missing
+    from the listing is reported not live."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
     make_ao_task(env, "t1", "a1", base_sha=head)
     att_id = reserve_attempt(env)
@@ -3167,7 +3171,8 @@ def test_ac5_orchestrator_mode_removed(env, fake_ao, tmp_path):
 
 def test_ac5_no_config_write_argv_recorded(env, fake_ao, tmp_path):
     """AC-5: exercising the whole remaining surface (spawn-worker +
-    status detection) records only calls inside the allowed runtime
+    the `ao sessions` listing/detection) records only calls inside the
+    allowed runtime
     command set — spawn, session ls, session kill — never a
     set-config, --config-json, --clear, project/agent/account call."""
     head, _ = _ao_env(env, fake_ao, tmp_path)
@@ -3188,10 +3193,63 @@ def test_ac5_no_config_write_argv_recorded(env, fake_ao, tmp_path):
                    for c in fake_ao.calls())
 
 
-def test_ac5_cli_has_no_enable_disable(tmp_path):
-    """AC-5: `scopepilot ao enable|disable` are gone from the CLI."""
+def test_ac5_cli_ao_contract_is_d161_adapter(fake_ao, tmp_path,
+                                           capsys):
+    """AC-5 + D-161: the `scopepilot ao` CLI surface — `sessions` is
+    the runtime session listing (connect/migrate + ao_agent.status),
+    while `enable`/`disable`/`status` are the rules-adapter commands
+    dispatched BEFORE connect/migrate: they never create
+    scopepilot.db, `status` prints the adapter state word
+    (enabled|disabled|drifted) instead of a session payload, `enable`
+    requires --harness claude-code|codex, and `disable` refuses
+    without saved state before any AO call."""
     from scopepilot import cli
-    for sub in ("enable", "disable"):
+    add_ao_project(fake_ao, "p1", tmp_path / "p1-repo")
+    d = str(tmp_path / "d")
+
+    # `ao status` reports the adapter state — one read-only
+    # `project get`, no data dir or DB created.
+    assert cli.main(["--data-dir", d, "ao", "status", "p1"]) == 0
+    assert capsys.readouterr().out.strip() == "disabled"
+    assert not Path(d).exists()
+    assert fake_ao.calls() == [["project", "get", "p1", "--json"]]
+
+    # `ao enable` requires --harness (claude-code|codex) — argparse
+    # rejects a missing or unknown harness before any dispatch.
+    for argv in (["ao", "enable", "p1"],
+                 ["ao", "enable", "p1", "--harness", "bogus"]):
         with pytest.raises(SystemExit) as ei:
-            cli.main(["--data-dir", str(tmp_path / "d"), "ao", sub, "p1"])
-        assert ei.value.code == 2  # argparse: invalid choice
+            cli.main(["--data-dir", d] + argv)
+        assert ei.value.code == 2
+    capsys.readouterr()
+    assert not Path(d).exists()
+
+    # `ao disable` with no saved state refuses BEFORE any AO call.
+    calls_before = list(fake_ao.calls())
+    assert cli.main(["--data-dir", d, "ao", "disable", "p1"]) == 2
+    assert "no saved orchestrator state" in capsys.readouterr().err
+    assert fake_ao.calls() == calls_before
+    assert not Path(d).exists()
+
+    # `ao enable --harness` is the adapter path: the prior
+    # orchestrator is snapshotted under <data>/ao-adapter/ (never
+    # scopepilot.db); when the daemon write fails the saved state is
+    # kept and the error reports where to restore it from.
+    assert cli.main(["--data-dir", d, "ao", "enable", "p1",
+                     "--harness", "claude-code"]) == 2
+    assert "prior orchestrator state preserved" in \
+        capsys.readouterr().err
+    assert json.loads(
+        (Path(d) / "ao-adapter" / "p1.json").read_text()) == {
+        "orchestrator": {"agent": "other-orch", "agentConfig": {"x": 1}}}
+    assert not (Path(d) / "scopepilot.db").exists()
+
+    # `ao sessions` is the runtime command: it connects + migrates and
+    # prints the ao_agent.status payload (the former `ao status`
+    # shape) — sessions, unaccounted_sessions, bound_sessions.
+    assert cli.main(["--data-dir", d, "ao", "sessions", "p1"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project_id"] == "p1"
+    assert out["sessions"] == []
+    assert out["unaccounted_sessions"] == []
+    assert (Path(d) / "scopepilot.db").exists()

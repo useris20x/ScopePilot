@@ -6,8 +6,8 @@ import re
 import shutil
 import sys
 
-from . import accounts, ao_agent, contracts, cutover, decisions, gates
-from . import gitops, handoff, milestone, planner, policy, promotion
+from . import accounts, ao_adapter, ao_agent, contracts, cutover, decisions
+from . import gates, gitops, handoff, milestone, planner, policy, promotion
 from . import readiness, scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
@@ -242,7 +242,8 @@ def main(argv=None):
 
     sp = sub.add_parser("ao")
     ssub = sp.add_subparsers(dest="sub", required=True)
-    c = ssub.add_parser("status")
+    c = ssub.add_parser("sessions",
+                        help="list recorded AO sessions for a project")
     c.add_argument("project")
     c = ssub.add_parser("spawn-worker")
     c.add_argument("attempt_id")
@@ -267,6 +268,17 @@ def main(argv=None):
     g.add_argument("--none", action="store_true",
                    help="the spawn produced no session — verify the "
                         "listing is clean, then stop and release")
+    # M11/D-161: ScopePilot-as-orchestrator rules adapter. `status`
+    # prints the adapter state (enabled|disabled|drifted); the session
+    # listing moved to `ao sessions`. --data-dir is accepted after each
+    # subcommand too (SUPPRESS keeps the global value when absent).
+    for name in ("enable", "disable", "status"):
+        c = ssub.add_parser(name)
+        c.add_argument("project")
+        c.add_argument("--data-dir", default=argparse.SUPPRESS)
+        if name == "enable":
+            c.add_argument("--harness", required=True,
+                           choices=list(ao_adapter._HARNESSES))
 
     sp = sub.add_parser("import")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -304,6 +316,20 @@ def main(argv=None):
                         "default records canary_result=skipped)")
 
     args = p.parse_args(argv)
+    # M11/D-161: the rules-adapter commands never touch the DB — state
+    # lives under <data-dir>/ao-adapter/ and all I/O is the documented
+    # AO get/set-config surface. Dispatch them BEFORE connect/migrate
+    # so `ao status` (and a refused enable/disable) never creates the
+    # data dir or scopepilot.db (AC-S1 read-only).
+    if args.cmd == "ao" and args.sub in ("enable", "disable", "status"):
+        try:
+            out = _ao_adapter_cmd(args)
+        except ScopePilotError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        if out is not None:
+            print(json.dumps(out, indent=2, default=str))
+        return 0
     clock = Clock()
     conn = connect(args.data_dir)
     migrate(conn, clock)
@@ -672,7 +698,7 @@ def _dispatch(args, conn, clock):
                                approval=args.approval, now=now)
 
     if args.cmd == "ao":
-        if args.sub == "status":
+        if args.sub == "sessions":
             return ao_agent.status(conn, args.project, now=now)
         if args.sub == "spawn-worker":
             return ao_agent.spawn_worker(
@@ -694,6 +720,21 @@ def _dispatch(args, conn, clock):
         return readiness.run_readiness(conn, args.data_dir,
                                        canary=args.canary, now=now)
     raise ScopePilotError(f"unknown command {args.cmd} {args.sub}")
+
+
+def _ao_adapter_cmd(args):
+    """M11/D-161 rules-adapter commands — DB-free, so they are
+    dispatched before connect/migrate and `ao status` stays strictly
+    read-only."""
+    if args.sub == "enable":
+        return ao_adapter.enable(args.data_dir, args.project,
+                                 harness=args.harness)
+    if args.sub == "disable":
+        return ao_adapter.disable(args.data_dir, args.project)
+    if args.sub == "status":
+        print(ao_adapter.status(args.data_dir, args.project))
+        return None
+    raise ScopePilotError(f"unknown ao adapter command {args.sub}")
 
 
 def _all_runners(args):
