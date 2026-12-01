@@ -4,25 +4,28 @@ rootless bubblewrap sandbox by default.
 The sandbox argv is::
 
     bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp
-          --bind WT WT --bind HOME_TMP HOME_TMP
+          --bind WT WT --bind HOME_TMP HOME_TMP --bind STATUS STATUS
           --unshare-net --unshare-pid
           --die-with-parent --new-session -- argv...
 
 so the host filesystem is read-only (a fresh /tmp aside), the network
 is isolated, and the only writable binds are the temporary check
-worktree and its private HOME. SCOPEPILOT_VERIFIER_SANDBOX=off (or a
+worktree, its private HOME and the startup-status file.
+SCOPEPILOT_VERIFIER_SANDBOX=off (or a
 per-call ``sandbox="off"``) is the recorded operator escape hatch.
 Infrastructure failures (missing/failed bwrap, payload never started,
 exec failure, timeout) record ``exit_status`` NULL — no exit code was
 observed, so the result can never equal a configured ``expected_exit``.
+Startup is proven only by an exact per-run nonce in a status file, never
+by stdout/stderr text.
 """
 import hashlib
 import json
 import os
-import select
 import shutil
 import socket
 import subprocess
+import time
 
 import pytest
 
@@ -32,6 +35,7 @@ from helpers import (exact, make_account, make_repo, make_task,
                      push_candidate)
 
 BWRAP = shutil.which("bwrap")
+_OLD_OUTPUT_MARKER = "__scopepilot_verifier_check_alive__"
 
 
 @pytest.fixture(scope="module")
@@ -195,9 +199,14 @@ def test_missing_or_failed_bwrap_is_error_not_pass(env, monkeypatch):
     assert _last_check_ran(env)["error"] == "sandbox-exec-failed"
     monkeypatch.undo()
 
-    # 3. bwrap starts but exits before the payload (alive marker absent)
+    # 3. bwrap starts but exits before the payload. Its output even
+    # contains the old alive marker and this run's nonce; output text
+    # still proves nothing.
+    nonce = "ab" * 16
+    monkeypatch.setattr(verifier.secrets, "token_hex", lambda n: nonce)
     faux = env.tmp_path / "faux-wrap"
-    faux.write_text("#!/bin/sh\nexit 1\n")
+    faux.write_text(f"#!/bin/sh\necho {_OLD_OUTPUT_MARKER} {nonce} >&2\n"
+                    "exit 1\n")
     faux.chmod(0o755)
     monkeypatch.setattr(
         shutil, "which",
@@ -221,6 +230,56 @@ def test_check_timeout_records_null_not_fabricated_exit(env,
         r = _run(env, canon, sha, **kw)
         assert r["exit_status"] is None
         assert _last_check_ran(env)["error"] == "timeout"
+
+
+@pytest.mark.integration
+def test_f5_unresolved_marker_executable_output_is_not_startup_proof(
+        sandbox_ok, tmp_path):
+    """D-205/F5 reproduction: the unresolved-executable diagnostic
+    contains the old output-marker string, but the empty status file
+    keeps startup false. Output text cannot manufacture a 127 result."""
+    assert shutil.which(_OLD_OUTPUT_MARKER) is None
+    wt = tmp_path / "wt"
+    home = tmp_path / "home"
+    wt.mkdir()
+    home.mkdir()
+    status = tmp_path / "check-status"
+    run_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": str(home), "LC_ALL": "C"}
+    exit_status, log, error = verifier._run_bwrap(
+        [_OLD_OUTPUT_MARKER], str(wt), str(home), run_env, 5,
+        str(status))
+    assert _OLD_OUTPUT_MARKER in log     # the old parser's false positive
+    assert exit_status is None
+    assert error == "payload-not-started"
+    assert status.read_bytes() == b""
+
+
+@pytest.mark.integration
+def test_payload_printing_old_marker_records_only_real_exit(
+        env, sandbox_ok):
+    """D-205: a payload may print the old marker; that output neither
+    rewrites its real exit status nor affects the startup decision."""
+    canon, sha = _repo(env, "r-fake-marker")
+    code = (f"print({_OLD_OUTPUT_MARKER!r})\n"
+            "import sys; sys.exit(7)")
+    _define(env, ["python3", "-c", code], check_id="cfakemarker")
+    r = _run(env, canon, sha, check_id="cfakemarker")
+    assert r["exit_status"] == 7
+    assert "error" not in _last_check_ran(env)
+
+
+@pytest.mark.integration
+def test_startup_nonce_env_removed_before_payload(env, sandbox_ok):
+    """D-205: the nonce and status path are transport secrets for the
+    supervisor only; the exec'ed payload inherits neither variable."""
+    canon, sha = _repo(env, "r-nonce-env")
+    code = ("import os,sys\n"
+            f"sys.exit(0 if {verifier._STATUS_NONCE_ENV!r} not in os.environ "
+            f"and {verifier._STATUS_FILE_ENV!r} not in os.environ else 1)")
+    _define(env, ["python3", "-c", code], check_id="cnonceenv")
+    r = _run(env, canon, sha, check_id="cnonceenv")
+    assert r["exit_status"] == 0
 
 
 # -- P1 regression: infra errors can never match expected_exit ---------
@@ -270,14 +329,14 @@ def test_infra_error_cannot_match_expected_exit_127(env, monkeypatch):
 
 
 @pytest.mark.integration
-def test_missing_executable_expected_exit_127_fails_both_gates(
+def test_marker_named_missing_executable_expected_exit_127_fails_both_gates(
         env, sandbox_ok):
-    """D-200/F2: a missing check executable never reaches the payload,
-    so even expected_exit=127 cannot pass it at either objective gate:
-    both runs bind exit_status NULL plus an infrastructure-error event."""
+    """D-205/F5: an unresolved executable named exactly like the old
+    output marker never reaches the payload. Even with expected_exit=127
+    it cannot pass at either objective gate: both runs bind exit_status
+    NULL plus an infrastructure-error event."""
     canon, base, seed = make_repo(env.tmp_path / "r-missing-exe")
-    _define(env, ["definitely-missing-scopepilot-check"],
-            check_id="cmissing")
+    _define(env, [_OLD_OUTPUT_MARKER], check_id="cmissing")
     _expect_exit(env.conn, "cmissing", 127)
     make_account(env, "acc-a", grants=[("p1", "worker", "fake")])
     make_task(env, "t1", selector=exact("acc-a"), base_sha=base,
@@ -409,7 +468,7 @@ def test_real_payload_exit_127_passes_both_objective_gates(
 def test_non_executable_argv0_is_infrastructure_error(env, sandbox_ok,
                                                       tmp_path):
     """command -v may echo back an explicit path even when it lacks the
-    executable bit; the stub verifies -x before the alive marker."""
+    executable bit; the stub verifies -x before startup can be proven."""
     canon, sha = _repo(env, "r-not-x")
     script = tmp_path / "not-executable"
     script.write_text("#!/bin/sh\nexit 0\n")
@@ -502,15 +561,27 @@ def test_killed_sandbox_cannot_leave_payload_pipe_open(env, sandbox_ok,
     stdout/stderr pipes open (which would hang result collection)."""
     wt = tmp_path / "wt"
     home = tmp_path / "home"
+    status = tmp_path / "check-status"
     wt.mkdir()
     home.mkdir()
+    status.touch()
+    nonce = "0123456789abcdef0123456789abcdef"
     cmd, wt_r = verifier._sandbox_cmd(
-        BWRAP, ["/bin/sh", "-c", "sleep 3 & wait"], str(wt), str(home))
-    proc = subprocess.Popen(cmd, cwd=wt_r, stdout=subprocess.PIPE,
+        BWRAP, ["/bin/sh", "-c", "sleep 3 & wait"], str(wt), str(home),
+        str(status))
+    run_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": str(home), "LC_ALL": "C",
+               verifier._STATUS_NONCE_ENV: nonce,
+               verifier._STATUS_FILE_ENV: os.path.realpath(str(status))}
+    proc = subprocess.Popen(cmd, cwd=wt_r, env=run_env,
+                            stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     try:
-        ready, _, _ = select.select([proc.stderr], [], [], 2)
-        assert ready and verifier._CHECK_ALIVE in proc.stderr.readline()
+        deadline = time.monotonic() + 2
+        while (status.read_bytes() != nonce.encode("ascii")
+               and proc.poll() is None and time.monotonic() < deadline):
+            time.sleep(0.01)
+        assert status.read_bytes() == nonce.encode("ascii")
         proc.kill()                      # what subprocess timeout does
         try:
             proc.communicate(timeout=1.5)
@@ -532,8 +603,10 @@ def test_sandbox_cmd_shape_and_mount_order(tmp_path):
     network, and re-binds masked /tmp check inputs read-only."""
     wt = tmp_path / "wd" / "tmp1" / "wt"
     home = tmp_path / "wd" / "tmp1" / "home"
+    status = tmp_path / "wd" / "tmp1" / "check-status"
     wt.mkdir(parents=True)
     home.mkdir(parents=True)
+    status.touch()
     script = tmp_path / "check.py"
     script.write_text("pass\n")
     outside = tmp_path / "elsewhere" / "fixture.txt"
@@ -542,7 +615,7 @@ def test_sandbox_cmd_shape_and_mount_order(tmp_path):
     argv = ["python3", str(script), str(outside)]
 
     cmd, wt_r = verifier._sandbox_cmd("/usr/bin/bwrap", argv,
-                                    str(wt), str(home))
+                                    str(wt), str(home), str(status))
     assert cmd[0] == "/usr/bin/bwrap"
     assert ["--ro-bind", "/", "/"] == cmd[1:4]
     tmpfs_i = cmd.index("--tmpfs")
@@ -553,15 +626,18 @@ def test_sandbox_cmd_shape_and_mount_order(tmp_path):
     assert bind_is and min(bind_is) > tmpfs_i
     binds = {cmd[i + 1] for i in bind_is}
     assert binds == {os.path.realpath(str(wt)),
-                     os.path.realpath(str(home))}
+                     os.path.realpath(str(home)),
+                     os.path.realpath(str(status))}
     for flag in ("--unshare-net", "--unshare-pid",
                  "--die-with-parent", "--new-session"):
         assert flag in cmd
     # the payload argv is preserved verbatim after the -- separator,
-    # behind the alive-marker wrapper
+    # behind the nonce-status exec wrapper; the retired output marker is
+    # not embedded anywhere in that wrapper
     sep = cmd.index("--")
     assert cmd[sep + 1] == "/bin/sh"
-    assert verifier._CHECK_ALIVE in cmd[sep + 3]
+    assert _OLD_OUTPUT_MARKER not in cmd[sep + 3]
+    assert verifier._STATUS_NONCE_ENV in cmd[sep + 3]
     assert cmd[sep + 5:] == argv
     # check inputs under /tmp are re-bound read-only, also after tmpfs
     ro = {cmd[i + 1]: i for i, a in enumerate(cmd) if a == "--ro-bind"}

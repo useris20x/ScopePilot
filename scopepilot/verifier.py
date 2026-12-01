@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -20,31 +21,58 @@ SANDBOX_ENV_VAR = "SCOPEPILOT_VERIFIER_SANDBOX"
 SANDBOX_MODES = ("bwrap", "off")
 
 # The sh preamble inside the sandbox resolves and verifies argv[0]
-# before handing it to a Python exec supervisor. The supervisor prints
-# this marker only after the payload's exec(2) has succeeded, using
-# subprocess.Popen's close-on-exec error pipe to distinguish an exec
-# failure (for example a script whose interpreter is missing) from a
-# payload that really exits 127. Its presence in the captured log
-# proves the check payload actually started: a bwrap setup or exec
-# failure exits non-zero without ever
-# running it, and that must record as an error — never a pass, even for
-# a check whose expected exit is non-zero. Infrastructure failures
-# (missing/failed bwrap, payload never started, exec failure, timeout)
-# record exit_status NULL: no exit code was observed, and NULL can never
-# equal a configured expected_exit, so they fail closed at every gate
-# instead of masquerading as a real exit like 127 or 124.
-_CHECK_ALIVE = "__scopepilot_verifier_check_alive__"
+# before handing it to a Python exec supervisor. The supervisor proves
+# startup through a coordinator-created status file, never through
+# stdout/stderr: it removes the per-run nonce and status path from the
+# environment before exec, then writes exactly that nonce only after
+# subprocess.Popen's close-on-exec error pipe proves the payload's
+# exec(2) succeeded. An exec failure (for example a script whose
+# interpreter is missing) writes a distinct run-bound failure status,
+# so it stays distinguishable from a payload that really exits 127.
+# Infrastructure failures (missing/failed bwrap, payload never started,
+# exec failure, timeout) record exit_status NULL: no exit code was
+# observed, and NULL can never equal a configured expected_exit, so
+# they fail closed at every gate instead of masquerading as a real exit
+# like 127 or 124.
+_STATUS_NONCE_ENV = "SCOPEPILOT_VERIFIER_START_NONCE"
+_STATUS_FILE_ENV = "SCOPEPILOT_VERIFIER_STATUS_FILE"
+_STATUS_EXEC_FAILED = "exec-failed"
 _CHECK_EXEC_FAILED = "[scopepilot] check executable failed to exec:"
 _PYTHON = os.path.realpath(sys.executable or "/usr/bin/python3")
 _EXEC_SUPERVISOR = f"""
 import os, signal, subprocess, sys
+status_path = os.environ.pop({_STATUS_FILE_ENV!r}, "")
+nonce = os.environ.pop({_STATUS_NONCE_ENV!r}, "")
+if not status_path or not nonce:
+    sys.exit(125)
+
+def write_status(text):
+    with open(status_path, "w", encoding="ascii") as f:
+        f.write(text)
+
+try:
+    write_status("")
+except OSError:
+    sys.exit(125)
 exe = sys.argv[1]
 try:
     proc = subprocess.Popen([exe] + sys.argv[2:])
 except OSError as exc:
+    try:
+        write_status({_STATUS_EXEC_FAILED!r} + ":" + nonce)
+    except OSError:
+        pass
     print({_CHECK_EXEC_FAILED!r}, exc, file=sys.stderr, flush=True)
     sys.exit(126)
-print({_CHECK_ALIVE!r}, file=sys.stderr, flush=True)
+try:
+    write_status(nonce)
+except OSError:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    proc.wait()
+    sys.exit(126)
 rc = proc.wait()
 if rc < 0:
     signal.signal(-rc, signal.SIG_DFL)
@@ -136,7 +164,8 @@ def run_check(conn, *, canonical_repo, sha, check_spec, workdirs_dir,
                 env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                        "HOME": os.path.realpath(home), "LC_ALL": "C"}
                 exit_status, log, error = _run_bwrap(
-                    argv, wt, home, env, chk["timeout_s"])
+                    argv, wt, home, env, chk["timeout_s"],
+                    os.path.join(td, "check-status"))
             else:
                 env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                        "HOME": td, "LC_ALL": "C"}
@@ -221,17 +250,19 @@ def _masked_ro_binds(argv, rw_paths):
     return out
 
 
-def _sandbox_cmd(bwrap, argv, wt, home):
+def _sandbox_cmd(bwrap, argv, wt, home, status_path):
     """bwrap argv for one verifier check: host / bound read-only, fresh
     /tmp, /dev and /proc, no network, and a private pid namespace.
     --die-with-parent plus the namespace reaper makes a killed or
     timed-out bwrap take the whole check process tree down with it. The
-    only writable binds are the check worktree and its private HOME,
-    emitted after --tmpfs /tmp so binds located under /tmp still land (mount
+    only writable binds are the check worktree, its private HOME and the
+    coordinator-created startup status file outside the worktree, emitted
+    after --tmpfs /tmp so binds located under /tmp still land (mount
     ordering). Returns (cmd, worktree_realpath)."""
     wt_r = os.path.realpath(wt)
     home_r = os.path.realpath(home)
-    rw = sorted({wt_r, home_r}, key=lambda p: p.count(os.sep))
+    status_r = os.path.realpath(status_path)
+    rw = sorted({wt_r, home_r, status_r}, key=lambda p: p.count(os.sep))
     cmd = [bwrap, "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     for path in _masked_ro_binds([_PYTHON, *argv], rw):
@@ -245,7 +276,7 @@ def _sandbox_cmd(bwrap, argv, wt, home):
     return cmd, wt_r
 
 
-def _run_bwrap(argv, wt, home, env, timeout_s):
+def _run_bwrap(argv, wt, home, env, timeout_s, status_path):
     """Run the approved argv inside the bubblewrap sandbox.
 
     Returns (exit_status, log, error). exit_status is the payload's
@@ -263,7 +294,15 @@ def _run_bwrap(argv, wt, home, env, timeout_s):
                       "PATH — refusing to run the check unsandboxed "
                       f"({SANDBOX_ENV_VAR}=off overrides)"), \
             "sandbox-unavailable"
-    cmd, wt_r = _sandbox_cmd(bwrap, argv, wt, home)
+    fd = os.open(status_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    nonce = secrets.token_hex(16)
+    nonce_b = nonce.encode("ascii")
+    status_r = os.path.realpath(status_path)
+    env = dict(env)
+    env[_STATUS_NONCE_ENV] = nonce
+    env[_STATUS_FILE_ENV] = status_r
+    cmd, wt_r = _sandbox_cmd(bwrap, argv, wt, home, status_r)
     try:
         proc = subprocess.run(cmd, cwd=wt_r, env=env, capture_output=True,
                               text=True, timeout=timeout_s)
@@ -273,8 +312,13 @@ def _run_bwrap(argv, wt, home, env, timeout_s):
         return None, f"verifier sandbox failed to start: {exc}", \
             "sandbox-exec-failed"
     log = proc.stdout + proc.stderr
-    if _CHECK_ALIVE not in log:
-        if _CHECK_EXEC_FAILED in log:
+    try:
+        with open(status_r, "rb") as f:
+            proof = f.read()
+    except OSError:
+        proof = b""
+    if proof != nonce_b:
+        if proof == (_STATUS_EXEC_FAILED.encode("ascii") + b":" + nonce_b):
             return None, log, "payload-exec-failed"
         return None, (log.rstrip() + "\n[scopepilot] check payload never "
                       "started inside the verifier sandbox"), \
