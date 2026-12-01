@@ -79,7 +79,7 @@ def test_migration_9_creates_hold_schema_on_fresh_db(tmp_path):
     run and a second run applies nothing."""
     conn = connect(str(tmp_path))
     try:
-        assert migrate(conn) == list(range(1, 16))
+        assert migrate(conn) == list(range(1, 17))
         assert migrate(conn) == []
         names = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -97,7 +97,7 @@ def test_migration_9_creates_hold_schema_on_fresh_db(tmp_path):
                 "holds_end_on_drop_waiting"} <= triggers
         versions = [r[0] for r in conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version")]
-        assert versions == list(range(1, 16))
+        assert versions == list(range(1, 17))
     finally:
         conn.close()
 
@@ -141,7 +141,7 @@ def test_migration_9_upgrades_a_v8_database(tmp_path, monkeypatch):
             " ('u',1,'p','1','1','x','worker','fake','x','eligible','0')")
         _asked_event(conn, "Q-legacy", {"t": [1]})
         monkeypatch.undo()
-        assert migrate(conn) == list(range(9, 16))
+        assert migrate(conn) == list(range(9, 17))
         assert migrate(conn) == []
         # the waiting revision got exactly one generation-1 live hold;
         # the non-waiting revision got none
@@ -178,7 +178,7 @@ def test_migrated_superseded_zero_bound_hold_ends_and_current_releases(
     _task_rev(conn, 't', 1, 'waiting', role=role)
     _task_rev(conn, 't', 2, 'eligible', role=role)
     monkeypatch.undo()
-    assert migrate(conn) == list(range(9, 16))
+    assert migrate(conn) == list(range(9, 17))
     assert migrate(conn) == []
     old = _holds(conn, rev=1)[0]
     assert old['ended_at'] is not None and old['released_at'] is None
@@ -270,7 +270,7 @@ def test_cancelled_superseded_v8_hold_is_ended(tmp_path, monkeypatch, mixed):
         _asked_event(conn, 'live', {'t': [1]})
     _task_rev(conn, 't', 2, 'eligible')
     monkeypatch.undo()
-    assert migrate(conn) == list(range(9, 16))
+    assert migrate(conn) == list(range(9, 17))
     old = _holds(conn, rev=1)[0]
     assert _hold_of(conn, 'cancelled') is None
     assert old['released_at'] is None
@@ -668,7 +668,7 @@ def test_adopted_wait_releases_only_after_bound_answer(
             "'design_flaw','o','[\"t\"]','answered','ok','o','1','1')")
         _asked_event(conn, "Q-legacy", {"t": [1]})
         monkeypatch.undo()
-        assert migrate(conn) == list(range(9, 16))
+        assert migrate(conn) == list(range(9, 17))
         hold = _live_hold(conn, 't', 1)
         assert hold is not None and hold["generation"] == 1
         assert _hold_of(conn, 'Q-legacy') == hold["hold_id"]
@@ -740,7 +740,7 @@ def test_migration_unproven_history_requires_reask(tmp_path, monkeypatch, histor
     elif history is not None:
         _asked_event(conn, 'Q-legacy', history)
     monkeypatch.undo()
-    assert migrate(conn) == list(range(9, 16))
+    assert migrate(conn) == list(range(9, 17))
     assert migrate(conn) == []
     assert _hold_of(conn, 'Q-legacy') is None
     decisions._evaluate_hold(conn, _holds(conn)[0]['hold_id'], 2)
