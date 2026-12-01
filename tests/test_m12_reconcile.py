@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import helpers
-from scopepilot import ao_agent, scheduler
+from scopepilot import accounts, ao_agent, scheduler
 from scopepilot.db import tx
 from scopepilot.errors import Conflict
 from test_ao_agent import (attempt, fake_ao, free_slots, live_session,
@@ -577,6 +577,16 @@ def _resolve_none_during_verify(env, monkeypatch, att_id, during):
         env.conn, att_id, none=True, now=env.clock.now())
 
 
+def _no_reconciled_event(env, att_id):
+    """AC-X1-F1 (D-180): a reconcile pass whose decision CAS matched
+    zero rows decided nothing for this attempt — the row's owner is
+    the concurrent resolution — so no attempt.reconciled event may
+    exist for it."""
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='attempt.reconciled'"
+        " AND attempt_id=?", (att_id,)).fetchone() is None
+
+
 def _assert_none_released(env, att_id):
     """The --none resolution landed completely: stopped, slots freed,
     the spawn lock row and the pending intent gone, the resolution
@@ -701,6 +711,8 @@ def test_ac_x1_f5_none_between_mark_and_write_stays_stopped(
     att = _assert_none_released(env, att_id)
     assert att["fence"] == live             # the pass's mark dropped
     assert scheduler.status(env.conn)["worker_slots_free"] == 2
+    # AC-X1-F1: the rejected CAS decided nothing — no reconciled event
+    _no_reconciled_event(env, att_id)
 
 
 def test_ac_x1_f5_reattach_refuses_over_concurrent_mark(
@@ -754,6 +766,8 @@ def test_ac_x1_f5_reattach_refuses_over_concurrent_mark(
     assert att["state"] == "reserved"
     assert att["external_handle"] is None
     assert helpers.task_row(env, "tf")["status"] == "reserved"
+    # AC-X1-F1: the rejected CAS decided nothing — no reconciled event
+    _no_reconciled_event(env, aid)
 
 
 def test_ac_x1_f5_reattach_refuses_over_concurrent_state_change(
@@ -801,3 +815,67 @@ def test_ac_x1_f5_reattach_refuses_over_concurrent_state_change(
     assert att["state"] == "running"
     assert att["external_handle"] is None
     assert att["fence"] == live
+    # AC-X1-F1: the rejected CAS decided nothing — no reconciled event
+    _no_reconciled_event(env, aid)
+
+
+# --------------------------- AC-X1-F2: stale-launched CAS (D-180)
+
+
+def test_ac_x1_f2_stop_between_mark_and_stale_write_stays_stopped(
+        env, monkeypatch):
+    """AC-X1-F2 (D-180): the launched+stale quarantine write is held
+    to the same CAS discipline as the ambiguous branch — the row is
+    written only while it still carries the state and mark the pass
+    saw. The operator's account revoke commits BETWEEN the pass's
+    committed mark and its decision write: the REAL stop path revokes
+    the task fence, releases every slot and leaves the attempt
+    'stopped' — so the conditioned UPDATE matches zero rows, the pass
+    drops only its own mark, re-holds no slots, reports no quarantine
+    and records no attempt.reconciled event (AC-X1-F1)."""
+    helpers.make_account(env, "f1", grants=[("p1", "worker", "fake")])
+    helpers.make_task(env, "tf", selector=helpers.exact("f1"),
+                      backend="fake")
+    task = env.conn.execute(
+        "SELECT * FROM tasks WHERE task_id='tf'").fetchone()
+    with tx(env.conn):
+        att, _ = scheduler.reserve(
+            env.conn, task, now=env.clock.now())
+    aid = att["attempt_id"]
+    prior = att["fence"]
+    # the launch landed durably — the pass's probe reads 'launched' —
+    # but the child can never be proven dead, so the stale-launched
+    # branch's release proof fails and only its quarantine write is
+    # under test
+    env.runner.start({"attempt_id": aid, "packet_digest": "d"})
+
+    def bad_cancel(handle):
+        raise RuntimeError("cannot verify termination")
+    env.runner.cancel = bad_cancel
+
+    real_probe = scheduler._probe_start_evidence
+
+    def revoke_between_mark_and_write(*args, **kwargs):
+        # the operator's stop commits inside the probe window — after
+        # this pass's fence bump committed, before its decision write
+        monkeypatch.setattr(
+            scheduler, "_probe_start_evidence", real_probe)
+        accounts.revoke(env.conn, "f1", now=env.clock.now())
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler, "_probe_start_evidence", revoke_between_mark_and_write)
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    # the operator's resolution stands untouched: still 'stopped',
+    # slots stay released, nothing reported quarantined/released/
+    # reattached and only the pass's own mark was dropped
+    assert aid not in rep["quarantined"]
+    assert aid not in rep["released"]
+    assert aid not in rep["reattached"]
+    att = helpers.attempt_row(env, aid)
+    assert att["state"] == "stopped"
+    assert att["fence"] == prior             # the pass's mark dropped
+    assert helpers.free_account_slots(env, "f1") == 1
+    assert scheduler.status(env.conn)["worker_slots_free"] == 2
+    _no_reconciled_event(env, aid)

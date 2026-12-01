@@ -2197,6 +2197,10 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 # quarantined-NULL) — force the ambiguous-probe branch:
                 # quarantine, slots held, waiting on `ao resolve`.
                 probe = "unknown"
+            # D-180/F1: a CAS that matches zero rows decided nothing —
+            # the concurrent actor's resolution owns the row, so no
+            # attempt.reconciled event is recorded for this pass.
+            rejected = False
             if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
@@ -2237,14 +2241,29 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         att["attempt_id"])
                     report["released"].append(att["attempt_id"])
                 else:
-                    conn.execute(
+                    # D-180/F2: the same state+fence CAS the ambiguous
+                    # branch uses — quarantine lands only while the row
+                    # is still what the pass marked. On mismatch drop
+                    # only our own mark: the concurrent resolution
+                    # stands — no slot re-hold, no quarantine report.
+                    cur = conn.execute(
                         "UPDATE attempts SET state='quarantined',"
-                        " updated_at=? WHERE attempt_id=?",
-                        (str(now), att["attempt_id"]))
-                    _ensure_quarantined_slots(
-                        conn, _attempt(conn, att["attempt_id"]))
-                    if att["attempt_id"] not in report["quarantined"]:
-                        report["quarantined"].append(att["attempt_id"])
+                        " updated_at=? WHERE attempt_id=? AND state=?"
+                        " AND fence=?",
+                        (str(now), att["attempt_id"], att0["state"],
+                         bumped))
+                    if cur.rowcount == 0:
+                        conn.execute(
+                            "UPDATE attempts SET fence=? WHERE attempt_id=?"
+                            " AND fence=?",
+                            (prior, att["attempt_id"], bumped))
+                        rejected = True
+                    else:
+                        _ensure_quarantined_slots(
+                            conn, _attempt(conn, att["attempt_id"]))
+                        if att["attempt_id"] not in report["quarantined"]:
+                            report["quarantined"].append(
+                                att["attempt_id"])
             elif probe == "launched":
                 handle = handle_for(att["attempt_id"]) if handle_for else None
                 # Reattach is the coordinator's launch acknowledgment.
@@ -2273,6 +2292,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         "UPDATE attempts SET fence=? WHERE attempt_id=?"
                         " AND fence=?",
                         (prior, att["attempt_id"], bumped))
+                    rejected = True
                 else:
                     conn.execute(
                         "UPDATE dispatch_intents SET status='launched'"
@@ -2305,6 +2325,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         "UPDATE attempts SET fence=? WHERE attempt_id=?"
                         " AND fence=?",
                         (prior, att["attempt_id"], bumped))
+                    rejected = True
                 else:
                     if att["backend"] == "ao":
                         # AC-X1/D-58: a quarantined AO attempt resolves
@@ -2324,10 +2345,12 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     _ensure_quarantined_slots(conn, att)
                     if att["attempt_id"] not in report["quarantined"]:
                         report["quarantined"].append(att["attempt_id"])
-            record_event(conn, "attempt.reconciled", "coordinator",
-                         project_id=att["project_id"],
-                         attempt_id=att["attempt_id"],
-                         payload=json.dumps({"probe": probe}), now=now)
+            if not rejected:
+                record_event(conn, "attempt.reconciled", "coordinator",
+                             project_id=att["project_id"],
+                             attempt_id=att["attempt_id"],
+                             payload=json.dumps({"probe": probe}),
+                             now=now)
     # D-46/M5M-F12: enforce overdue deadlines before returning — each
     # row above committed its own tx(conn) (db.tx does not nest), so
     # this runs OUTSIDE them on the reconciled final state. A
