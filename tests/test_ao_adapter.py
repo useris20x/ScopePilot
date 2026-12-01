@@ -200,6 +200,35 @@ def override_get(fake, pid, config):
     fake.save(st)
 
 
+def add_project_record(fake, pid, record):
+    """Register a project record VERBATIM (id/name filled in) — for the
+    F5 malformed-config shapes where the ``config`` key is absent
+    entirely, which ``add_project`` cannot express."""
+    st = fake.state()
+    st["projects"][pid] = dict(record, id=pid, name=pid)
+    fake.save(st)
+
+
+def override_get_record(fake, pid, record):
+    """Like ``override_get`` but stores the record verbatim — a
+    read-back with no ``config`` key at all."""
+    st = fake.state()
+    st.setdefault("get_override", {})[pid] = dict(
+        record, id=pid, name=pid)
+    fake.save(st)
+
+
+# Critic-F5 malformed-config shapes: the project record carries no
+# usable config object — the key absent entirely, an explicit null, or
+# a non-object value. None of these is the empty configuration.
+MALFORMED_CONFIG_RECORDS = [
+    {},                          # "config" key absent
+    {"config": None},            # explicit null
+    {"config": "scalar-value"},  # non-object
+    {"config": [{"x": 1}]},      # non-object
+]
+
+
 def state_path(data_dir, pid):
     return os.path.join(data_dir, "ao-adapter", pid + ".json")
 
@@ -363,6 +392,22 @@ def test_e1_enable_refuses_non_roundtrippable_fields(
     refuses BEFORE the save — no state file, no AO write."""
     add_project(fake_ao, "p1", bad_config)
     with pytest.raises(ScopePilotError):
+        ao_adapter.enable(data_dir, "p1", harness="claude-code")
+    assert fake_ao.calls() == [["project", "get", "p1", "--json"]]
+    assert not os.path.exists(state_path(data_dir, "p1"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("record", MALFORMED_CONFIG_RECORDS)
+def test_e1_enable_refuses_missing_null_nonobject_config(
+        fake_ao, rules, data_dir, record):
+    """AC-E1 fail-closed (critic F5): a project record whose ``config``
+    key is absent, null or non-object is NOT the empty configuration —
+    enable refuses BEFORE saving a snapshot or writing AO, so a
+    fabricated ``{}`` prior can never be recorded (a later disable
+    would "restore" it and destroy the real config)."""
+    add_project_record(fake_ao, "p1", record)
+    with pytest.raises(ScopePilotError, match="config"):
         ao_adapter.enable(data_dir, "p1", harness="claude-code")
     assert fake_ao.calls() == [["project", "get", "p1", "--json"]]
     assert not os.path.exists(state_path(data_dir, "p1"))
@@ -680,6 +725,42 @@ def test_d1_disable_readback_get_failure_keeps_backup(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("record", MALFORMED_CONFIG_RECORDS)
+def test_d1_disable_invalid_readback_config_keeps_backup(
+        fake_ao, data_dir, record):
+    """AC-D1 fail-closed (critic F5): a post-restore read-back whose
+    ``config`` is absent, null or non-object can never confirm the
+    restore — the backup is KEPT and the error names it."""
+    install_state(fake_ao, "p1")
+    write_state(data_dir, "p1", dict(PRIOR_SNAPSHOT))
+    override_get_record(fake_ao, "p1", record)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_adapter.disable(data_dir, "p1")
+    path = state_path(data_dir, "p1")
+    assert path in str(ei.value)
+    assert read_state(data_dir, "p1") == PRIOR_SNAPSHOT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("record", MALFORMED_CONFIG_RECORDS)
+def test_d1_disable_invalid_readback_empty_snapshot_keeps_backup(
+        fake_ao, data_dir, record):
+    """AC-D1 fail-closed (critic F5): even when the saved snapshot is
+    effectively EMPTY (``{"orchestrator": null}``, no rules keys — a
+    ``{}`` live config would satisfy the field comparisons), a
+    malformed read-back config is not a match: the backup is kept and
+    never released on an unverifiable restore."""
+    install_state(fake_ao, "p1", base=dict(OTHER_CONFIG))
+    write_state(data_dir, "p1", {"orchestrator": None})
+    override_get_record(fake_ao, "p1", record)
+    with pytest.raises(ScopePilotError) as ei:
+        ao_adapter.disable(data_dir, "p1")
+    path = state_path(data_dir, "p1")
+    assert path in str(ei.value)
+    assert read_state(data_dir, "p1") == {"orchestrator": None}
+
+
+@pytest.mark.unit
 def test_d1_disable_without_saved_state_makes_no_ao_call(
         fake_ao, data_dir):
     """AC-D1: no saved state → refusal, and NO AO call at all."""
@@ -955,6 +1036,38 @@ def test_d1_cli_disable_readback_mismatch_keeps_state(
     assert "verification failed" in err
     assert state_path(data_dir, "p1") in err
     assert read_state(data_dir, "p1") == PRIOR_SNAPSHOT
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("record", MALFORMED_CONFIG_RECORDS)
+def test_e1_cli_enable_malformed_config_exits_2_no_state(
+        fake_ao, rules, data_dir, capsys, record):
+    """AC-E1 fail-closed through the CLI (critic F5): a missing, null
+    or non-object project config exits 2 — no snapshot, no AO write."""
+    add_project_record(fake_ao, "p1", record)
+    assert cli.main(["--data-dir", data_dir,
+                     "ao", "enable", "p1",
+                     "--harness", "claude-code"]) == 2
+    assert "config" in capsys.readouterr().err
+    assert fake_ao.calls() == [["project", "get", "p1", "--json"]]
+    assert not os.path.exists(state_path(data_dir, "p1"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("record", MALFORMED_CONFIG_RECORDS)
+def test_d1_cli_disable_malformed_readback_keeps_backup(
+        fake_ao, data_dir, capsys, record):
+    """AC-D1 fail-closed through the CLI (critic F5): a malformed
+    read-back config exits 2 naming the backup — kept even with an
+    effectively empty snapshot."""
+    install_state(fake_ao, "p1", base=dict(OTHER_CONFIG))
+    write_state(data_dir, "p1", {"orchestrator": None})
+    override_get_record(fake_ao, "p1", record)
+    assert cli.main(["--data-dir", data_dir,
+                     "ao", "disable", "p1"]) == 2
+    err = capsys.readouterr().err
+    assert state_path(data_dir, "p1") in err
+    assert read_state(data_dir, "p1") == {"orchestrator": None}
 
 
 @pytest.mark.integration

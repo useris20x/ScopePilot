@@ -55,6 +55,13 @@ for a nonempty prior (absent/empty accepted for an absent one), and an
 untouched rulesFile field. Any mismatch or read failure KEEPS the
 backup; the state file is deleted only after a verified restore.
 
+Both the enable read and the disable read-back fail closed on a
+missing, null or non-object ``config``: an absent/malformed config is
+NOT the empty configuration, so the adapter never snapshots a
+fabricated ``{}`` prior (which a later disable would "restore",
+destroying the real config) and never releases the backup on a
+read-back it could not actually verify (critic F5).
+
 ``status`` is read-only: ``enabled`` when saved state exists and the
 live ``config.orchestratorRules`` carries the packaged rules' exact
 version-marker line (e.g. ``scopepilot-rules-version: 1``) — a
@@ -166,9 +173,28 @@ def _project(project_id):
 
 def _config(project):
     """The live ``config`` object of a project record ({} when the
-    record carries none)."""
+    record carries none). Lenient — for the read-only status word
+    only; mutation paths use ``_require_config``."""
     cfg = project.get("config") if isinstance(project, dict) else None
     return cfg if isinstance(cfg, dict) else {}
+
+
+def _require_config(project, project_id):
+    """The live ``config`` object of a project record, failing closed
+    on a missing, null or non-object value: an absent/malformed config
+    is NOT the empty configuration — it means the record is a foreign
+    or corrupt shape — so the adapter refuses rather than snapshotting
+    a fabricated ``{}`` prior or verifying a restore against a config
+    it invented (critic F5)."""
+    cfg = project.get("config") if isinstance(project, dict) else None
+    if not isinstance(cfg, dict):
+        kind = "missing/null" if cfg is None else "non-object"
+        raise ScopePilotError(
+            f"AO project {project_id} returned a {kind} config "
+            f"({cfg!r}); the adapter cannot distinguish that from the "
+            "empty configuration — refusing to snapshot or "
+            "restore-verify against it")
+    return cfg
 
 
 def _snapshot(config):
@@ -324,9 +350,10 @@ def enable(data_dir, project_id, *, harness):
     """Install ScopePilot's orchestrator rules on an AO project (AC-E1).
 
     Validates the harness, refuses an existing state file, reads the
-    live config and refuses a project whose
-    ``config.orchestratorRulesFile`` is set or whose round-trip fields
-    are non-string (the adapter could never restore them), snapshots
+    live config and refuses a missing/null/non-object ``config`` as
+    well as a project whose ``config.orchestratorRulesFile`` is set or
+    whose round-trip fields are non-string (the adapter could never
+    restore them), snapshots
     the prior config to ``<data-dir>/ao-adapter/<project>.json``
     atomically at 0600 BEFORE any change, then applies one
     ``set-config`` with the packaged rules. Any failure after the save
@@ -342,7 +369,7 @@ def enable(data_dir, project_id, *, harness):
             "refusing to overwrite (restore it with `scopepilot ao "
             "disable` or remove it manually)")
     rules_text = _load_rules()
-    config = _config(_project(project_id))
+    config = _require_config(_project(project_id), project_id)
     orch = config.get("orchestrator")
     if orch is not None:
         if not isinstance(orch, dict):
@@ -400,11 +427,14 @@ def disable(data_dir, project_id):
     not own. The live config is then READ BACK and must match the
     snapshot (exact orchestrator modulo empty fields, byte-exact
     nonempty rules, absent/empty rules reading back absent or empty,
-    the rulesFile field untouched). A saved file that is not the
-    recorded snapshot object or carries non-string fields fails closed
-    before any AO call rather than substituting invented values. The
-    state file is deleted ONLY after a verified restore — any failure
-    or mismatch keeps it for retry or manual repair."""
+    the rulesFile field untouched). A read-back whose ``config`` is
+    missing, null or non-object can never verify the restore — even
+    against an effectively empty snapshot — so it fails the same way.
+    A saved file that is not the recorded snapshot object or carries
+    non-string fields fails closed before any AO call rather than
+    substituting invented values. The state file is deleted ONLY after
+    a verified restore — any failure or mismatch keeps it for retry or
+    manual repair."""
     _, path = _state_path(data_dir, project_id)
     if not os.path.lexists(path):
         raise Conflict(
@@ -416,7 +446,7 @@ def disable(data_dir, project_id):
     rules = snap.get(_RULES_KEY) or ""
     try:
         run_ao(_set_config_argv(project_id, agent, rules))
-        live_config = _config(_project(project_id))
+        live_config = _require_config(_project(project_id), project_id)
     except Exception as e:
         detail = (str(e) if isinstance(e, ScopePilotError)
                   else f"{type(e).__name__}: {e}")
