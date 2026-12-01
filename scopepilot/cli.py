@@ -311,9 +311,16 @@ def main(argv=None):
     c = sub.add_parser("receipt")
     c.add_argument("--project", required=True)
     c = sub.add_parser("readiness")
-    c.add_argument("--canary", action="store_true",
-                   help="run authenticated acpx canaries (opt-in; "
-                        "default records canary_result=skipped)")
+    c.add_argument("--project",
+                   help="project id for the per-project production checks")
+    rmode = c.add_mutually_exclusive_group()
+    rmode.add_argument("--canary", action="store_true",
+                       help="run authenticated acpx canaries (opt-in; "
+                            "default records canary_result=skipped)")
+    rmode.add_argument("--production", action="store_true",
+                       help="production readiness gate: named checks "
+                            "with pass/fail/skip, read-only, exit 1 "
+                            "when any check fails")
 
     args = p.parse_args(argv)
     # M11/D-161: the rules-adapter commands never touch the DB — state
@@ -331,6 +338,19 @@ def main(argv=None):
             print(json.dumps(out, indent=2, default=str))
         return 0
     clock = Clock()
+    # AC-P1: the production gate is strictly read-only — it must not
+    # run connect()/migrate() at all (connect() chmods the data dir,
+    # creates the db file and sets journal_mode; migrate() rewrites
+    # hold triggers). The gate opens the db mode=ro itself.
+    if args.cmd == "readiness" and args.production:
+        try:
+            out = readiness.run_production_gate(
+                args.data_dir, project_id=args.project, now=clock.now())
+        except ScopePilotError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=2, default=str))
+        return 1 if any(c.get("status") == "fail" for c in out) else 0
     conn = connect(args.data_dir)
     migrate(conn, clock)
     try:

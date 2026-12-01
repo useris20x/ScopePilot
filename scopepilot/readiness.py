@@ -36,12 +36,19 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import sqlite3
+import stat
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.parse
 import uuid
 
-from .db import record_event, tx
+from .db import DB_NAME, record_event, tx
 from .errors import ScopePilotError
+from . import policy
 
 PINNED_ACPX_VERSION = "0.23.0"
 DEFAULT_CANARY_AGENT = "opencode"
@@ -750,3 +757,424 @@ def run_readiness(conn, data_dir, *, canary=False,
             record_event(conn, "readiness.probe", "coordinator",
                          payload=json.dumps(rec, sort_keys=True), now=now)
     return records
+
+
+# ------------------------------------------------------------------
+# M15 / AC-P1: production readiness gate (`readiness --production`)
+#
+# Named checks, each {"name", "status", "reason"}; status is one of
+# "pass", "fail", "skipped", "info" — only "fail" fails the gate.
+# The gate is strictly read-only: SELECTs, stat() and bounded
+# subprocess probes only. It never calls migrate() (which rewrites
+# hold triggers on every invocation), never appends events, never
+# writes state and never creates temp files; an unmigrated or
+# unreadable DB surfaces as failing checks rather than being repaired.
+# DB reads use a ``mode=ro&immutable=1`` URI open, which writes nothing
+# — but is only a CORRECT read when no -wal/-shm sidecars exist, so a
+# live or crashed-mid-checkpoint WAL fails the db checks closed
+# ("stop the coordinator first") instead of reading a stale main file
+# (D-198; _open_ro).
+
+_PROD_BACKUP_MAX_AGE_S = 24 * 3600
+_NET_PROBE_TIMEOUT_S = 15
+# stderr signatures of `ao project get` reporting no such project
+# (real AO 0.15.6 prints "Unknown project (PROJECT_NOT_FOUND)"). The
+# not-found token must share a line with 'project' so an unrelated
+# "... not found" daemon error can never masquerade as project
+# absence — unqueryable fails the gate, it does not skip (D-198).
+_AO_NOT_FOUND = re.compile(
+    r"unknown project|no such project"
+    r"|[^\n]*project[^\n]*not[_ -]?found"
+    r"|[^\n]*not[_ -]?found[^\n]*project", re.I)
+# In-sandbox probe: exit 0 when the loopback target accepts, 42 when
+# the connect fails — anything else means the probe itself broke.
+_NET_PROBE = (
+    "import socket,sys\n"
+    "s=socket.socket()\n"
+    "s.settimeout(5)\n"
+    "try:\n"
+    "    s.connect(('127.0.0.1',%d))\n"
+    "except OSError:\n"
+    "    sys.exit(42)\n"
+    "sys.exit(0)\n")
+
+
+def _prod_check(name, status, reason):
+    return {"name": name, "status": status, "reason": reason}
+
+
+def _bwrap_prefix(bwrap, *, isolated):
+    """The verifier-sandbox argv shape (M15/AC-V1): host root read-only,
+    private /tmp, die-with-parent; ``isolated`` adds --unshare-net."""
+    argv = [bwrap, "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp"]
+    if isolated:
+        argv.append("--unshare-net")
+    argv += ["--die-with-parent", "--new-session", "--"]
+    return argv
+
+
+def _tcp_probe(prefix_argv, port, timeout_s=_NET_PROBE_TIMEOUT_S):
+    """-> the probe's returncode (0 reachable / 42 unreachable), or
+    None when the probe itself could not run (spawn error/timeout)."""
+    argv = list(prefix_argv) + [sys.executable, "-c",
+                                _NET_PROBE % port]
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True,
+                           timeout=timeout_s)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode
+
+
+# Operator escape hatch read by verifier._sandbox_mode (M15/AC-V1):
+# 'bwrap' (default) sandboxes every check; 'off' runs them directly.
+# The literal is duplicated here because this gate must judge the
+# DEPLOYED verifier behavior, not import the module that owns it.
+_VERIFIER_SANDBOX_ENV = "SCOPEPILOT_VERIFIER_SANDBOX"
+_VERIFIER_SANDBOX_MODES = ("bwrap", "off")
+
+
+def _prod_verifier_sandbox(*, timeout_s=_NET_PROBE_TIMEOUT_S):
+    """verifier_sandbox: a TCP probe under bwrap --unshare-net cannot
+    reach the network. A loopback listener is the target — no external
+    connectivity needed, and a fresh netns has nothing on 127.0.0.1.
+    Controls prove the probe is meaningful: the host must reach the
+    listener, and bwrap WITHOUT --unshare-net must too (otherwise a
+    broken sandbox argv would masquerade as network isolation).
+
+    The probe only proves the sandbox WORKS; it says nothing about
+    whether the live verifier uses it. SCOPEPILOT_VERIFIER_SANDBOX=off
+    (the operator escape hatch) or an invalid mode — which makes
+    run_check raise — means production checks would run without
+    isolation, so the gate fails before probing."""
+    name = "verifier_sandbox"
+    mode = os.environ.get(_VERIFIER_SANDBOX_ENV)
+    if mode is not None and str(mode).strip():
+        mode = str(mode).strip().lower()
+        if mode == "off":
+            return _prod_check(
+                name, "fail",
+                f"{_VERIFIER_SANDBOX_ENV}=off: verifier checks run "
+                "without sandbox isolation")
+        if mode not in _VERIFIER_SANDBOX_MODES:
+            return _prod_check(
+                name, "fail",
+                f"invalid {_VERIFIER_SANDBOX_ENV}={mode!r}: expected "
+                f"one of {', '.join(_VERIFIER_SANDBOX_MODES)}")
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return _prod_check(name, "fail", "bwrap-not-found")
+    try:
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        port = lsock.getsockname()[1]
+    except OSError as e:
+        return _prod_check(name, "fail",
+                           f"probe-listen-failed: {_sanitize(str(e))}")
+    try:
+        host_rc = _tcp_probe([], port, timeout_s)
+        if host_rc != 0:
+            return _prod_check(
+                name, "fail", f"control-unreachable rc={host_rc}")
+        shared_rc = _tcp_probe(
+            _bwrap_prefix(bwrap, isolated=False), port, timeout_s)
+        if shared_rc != 0:
+            return _prod_check(
+                name, "fail",
+                f"bwrap-shared-net-probe rc={shared_rc} "
+                "(sandbox argv broken or userns unavailable)")
+        iso_rc = _tcp_probe(
+            _bwrap_prefix(bwrap, isolated=True), port, timeout_s)
+    finally:
+        lsock.close()
+    if iso_rc == 42:
+        return _prod_check(
+            name, "pass", "bwrap --unshare-net probe cannot reach network")
+    if iso_rc == 0:
+        return _prod_check(
+            name, "fail", "network reachable inside bwrap --unshare-net")
+    return _prod_check(name, "fail",
+                       f"isolated-probe-inconclusive rc={iso_rc}")
+
+
+def _prod_data_dir_private(data_dir):
+    """data_dir_private: data dir mode 0700; scopepilot.db and any
+    present WAL sidecars mode 0600 (SQLite gives sidecars the db
+    file's mode, so a private db keeps them private)."""
+    name = "data_dir_private"
+    try:
+        dmode = stat.S_IMODE(os.stat(data_dir).st_mode)
+    except OSError as e:
+        return _prod_check(
+            name, "fail",
+            "data-dir-unreadable: " + _sanitize(
+                str(e), redact=(data_dir,))[:160])
+    db = os.path.join(data_dir, DB_NAME)
+    modes = {}
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            modes[suffix or "db"] = stat.S_IMODE(
+                os.stat(db + suffix).st_mode)
+        except OSError:
+            if not suffix:
+                return _prod_check(name, "fail", "db-missing")
+    detail = " ".join(f"{k}={oct(v)}" for k, v in sorted(modes.items()))
+    bad = [k for k, v in modes.items() if v != 0o600]
+    if dmode != 0o700 or bad:
+        return _prod_check(
+            name, "fail",
+            f"data_dir_mode={oct(dmode)} {detail} "
+            "(want dir 0700, db files 0600)")
+    return _prod_check(name, "pass",
+                       f"data_dir_mode=0700 {detail}")
+
+
+def _prod_backup_recent(data_dir, now):
+    """backup_recent: the newest ``scopepilot.db`` under the data dir's
+    own backups root — ``<data_dir>/backups/`` — must be younger than
+    24 h. That is the layout ``scopepilot backup --dest
+    <data_dir>/backups/<name>`` produces (promotion.backup writes
+    ``<dest>/scopepilot.db`` plus a ``repos/`` copy); backups anywhere
+    else — including a sibling ``<parent>/backups`` — do not count.
+    A future-dated mtime fails closed: it means the clock or the file
+    is wrong, never that a backup is fresh."""
+    name = "backup_recent"
+    root = os.path.join(data_dir, "backups")
+    newest, newest_path = None, None
+    if os.path.isdir(root):
+        for dirpath, _dirs, files in os.walk(root):
+            if DB_NAME not in files:
+                continue
+            path = os.path.join(dirpath, DB_NAME)
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest:
+                newest, newest_path = mtime, path
+    if newest is None:
+        return _prod_check(name, "fail",
+                           f"no {DB_NAME} backup under {root}")
+    if newest > now:
+        return _prod_check(
+            name, "fail",
+            f"newest backup mtime is in the future "
+            f"(now-newest={int(newest - now)}s) path={newest_path}")
+    age = now - newest
+    if age <= _PROD_BACKUP_MAX_AGE_S:
+        return _prod_check(name, "pass",
+                           f"newest backup age={int(age)}s "
+                           f"path={newest_path}")
+    return _prod_check(
+        name, "fail",
+        f"newest backup age={int(age)}s exceeds "
+        f"{_PROD_BACKUP_MAX_AGE_S}s path={newest_path}")
+
+
+def _prod_worker_slots(conn, db_error=None):
+    """worker_slots: >0 global worker slots configured (the rows
+    ``run start --worker-slots`` / ensure_worker_slots create)."""
+    name = "worker_slots"
+    if conn is None:
+        return _prod_check(name, "fail", db_error or "db-unavailable")
+    total = conn.execute(
+        "SELECT COUNT(*) FROM worker_slots").fetchone()[0]
+    free = conn.execute(
+        "SELECT COUNT(*) FROM worker_slots"
+        " WHERE attempt_id IS NULL").fetchone()[0]
+    if total > 0:
+        return _prod_check(name, "pass",
+                           f"worker_slots={total} free={free}")
+    return _prod_check(name, "fail", "no worker slots configured")
+
+
+def _prod_accounts(conn, project_id, now, db_error=None):
+    """accounts: >=1 enabled, healthy, active account holding a worker
+    grant — for ``project_id`` when given, any project otherwise. The
+    'fake' backend never counts: a test double is not a production
+    worker. Health mirrors accounts.eligibility: 'ok', or 'cooldown'
+    whose cooldown_until has already passed."""
+    name = "accounts"
+    if conn is None:
+        return _prod_check(name, "fail", db_error or "db-unavailable")
+    grant = "g.role='worker' AND g.backend != 'fake'"
+    params = [now]
+    if project_id:
+        grant += " AND g.project_id=?"
+        params.append(project_id)
+    rows = conn.execute(
+        "SELECT a.account_id FROM accounts a"
+        " WHERE a.enabled=1 AND a.lifecycle='active'"
+        " AND (a.health='ok' OR (a.health='cooldown'"
+        "      AND COALESCE(a.cooldown_until,0) <= ?))"
+        " AND EXISTS (SELECT 1 FROM account_grants g"
+        "   WHERE g.account_id=a.account_id AND " + grant + ")"
+        " ORDER BY a.account_id LIMIT 50", params).fetchall()
+    scope = f" for project {project_id}" if project_id else ""
+    if rows:
+        ids = ", ".join(r["account_id"] for r in rows[:5])
+        more = f" (+{len(rows) - 5} more)" if len(rows) > 5 else ""
+        return _prod_check(name, "pass",
+                           f"{len(rows)} eligible worker account(s){scope}:"
+                           f" {ids}{more}")
+    return _prod_check(name, "fail",
+                       "no enabled healthy account with a worker grant"
+                       + scope)
+
+
+def _prod_project_mode(conn, project_id, db_error=None):
+    """project_mode: shadow|live from projects.policy — informational
+    only, never a failure."""
+    name = "project_mode"
+    if not project_id:
+        return _prod_check(name, "skipped", "no --project")
+    if conn is None:
+        return _prod_check(name, "fail", db_error or "db-unavailable")
+    row = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    if row is None:
+        return _prod_check(name, "skipped",
+                           f"project {project_id} not found")
+    try:
+        mode = policy.project_mode(row["policy"])
+    except Exception as e:
+        return _prod_check(name, "info",
+                           "unreadable policy: "
+                           + _sanitize(str(e))[:120])
+    return _prod_check(name, "info", f"mode={mode}")
+
+
+def _prod_ao_adapter(data_dir, project_id):
+    """ao_adapter: when an AO project with the same id exists it must be
+    adapter-enabled; when AO explicitly reports no such project the
+    check is skipped. An UNQUERYABLE AO — missing binary (pre_exec),
+    unreachable daemon, timeout — means existence cannot be
+    determined, so the gate FAILS rather than skipping: absence is
+    never established by inability to probe (D-198). status()
+    performs the ``ao project get`` itself, so its exceptions carry
+    the absent-project / pre-exec / probe-failed classification."""
+    name = "ao_adapter"
+    if not project_id:
+        return _prod_check(name, "skipped", "no --project")
+    from . import ao_adapter
+    try:
+        word = ao_adapter.status(data_dir, project_id)
+    except ScopePilotError as e:
+        if getattr(e, "pre_exec", False):
+            return _prod_check(
+                name, "fail",
+                "ao-unavailable: cannot determine whether the AO "
+                "project exists (" + _sanitize(
+                    str(e), redact=(data_dir,))[:120] + ")")
+        if _AO_NOT_FOUND.search(str(e)):
+            return _prod_check(name, "skipped", "ao-project-absent")
+        return _prod_check(
+            name, "fail",
+            "ao-probe-failed: " + _sanitize(
+                str(e), redact=(data_dir,))[:160])
+    except Exception as e:
+        return _prod_check(
+            name, "fail",
+            "ao-probe-error: " + _sanitize(str(e))[:160])
+    if word == "enabled":
+        return _prod_check(name, "pass", "ao-adapter-enabled")
+    return _prod_check(name, "fail", f"ao-adapter-{word}")
+
+
+def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
+                             db_error=None):
+    """AC-P1: the ``readiness --production`` gate. Returns the named
+    check list in fixed order; each entry is
+    {"name", "status", "pass"|"fail"|"skipped"|"info", "reason"}.
+    Strictly read-only — a check that raises is recorded as a failure
+    rather than aborting the gate. ``db_error`` is the reason the db
+    could not be opened read-only (None when ``conn`` is live); the
+    db-backed checks report it instead of a generic db-unavailable."""
+    now = time.time() if now is None else now
+    checks = [
+        ("verifier_sandbox", lambda: _prod_verifier_sandbox()),
+        ("data_dir_private", lambda: _prod_data_dir_private(data_dir)),
+        ("backup_recent", lambda: _prod_backup_recent(data_dir, now)),
+        ("worker_slots",
+         lambda: _prod_worker_slots(conn, db_error)),
+        ("accounts",
+         lambda: _prod_accounts(conn, project_id, now, db_error)),
+        ("project_mode",
+         lambda: _prod_project_mode(conn, project_id, db_error)),
+        ("ao_adapter", lambda: _prod_ao_adapter(data_dir, project_id)),
+    ]
+    results = []
+    for name, fn in checks:
+        try:
+            results.append(fn())
+        except Exception as e:
+            results.append(_prod_check(
+                name, "fail",
+                "check-error: " + _sanitize(
+                    str(e), redact=(data_dir,))[:160]))
+    return results
+
+
+def _open_ro(data_dir):
+    """-> ``(conn, error)``: a strictly read-only connection on
+    ``<data_dir>/scopepilot.db``, or ``(None, reason)``.
+
+    The gate's read-only contract covers the DATA DIR, including SQLite
+    sidecars, so the db is opened through a ``mode=ro&immutable=1`` URI:
+    immutable tells SQLite the file cannot change, so it takes no locks
+    and never creates ``-shm``/``-wal`` — verified: the open produces
+    no sidecars and committed rows read back, and nothing in the data
+    dir changes (no temp copies, no snapshots — D-198).
+
+    immutable is a CORRECT read only when no WAL state exists: with a
+    ``-wal`` sidecar the main file alone is stale — verified: an
+    immutable open silently misses committed WAL frames — and recovering
+    them would write the wal-index next to the db. So ANY ``-wal``,
+    ``-shm`` or rollback ``-journal`` sidecar fails closed with "stop
+    the coordinator first" (a cleanly stopped coordinator checkpoints
+    and removes them) rather than risk reporting a stale image as
+    healthy."""
+    path = os.path.abspath(os.path.join(data_dir, DB_NAME))
+    if not os.path.isfile(path):
+        return None, "db-missing"
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(path + suffix):
+            return None, (
+                "db-sidecars-present: stop the coordinator first so "
+                "SQLite checkpoints the WAL and removes the "
+                "scopepilot.db-wal/-shm files before a read-only open")
+    uri = ("file:" + urllib.parse.quote(path)
+           + "?mode=ro&immutable=1")
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        # Force the file open + schema read now so an unreadable or
+        # corrupt db fails here, not inside a check.
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except (OSError, sqlite3.Error) as e:
+        return None, "db-unreadable: " + _sanitize(
+            str(e), redact=(data_dir,))[:160]
+    return conn, None
+
+
+def run_production_gate(data_dir, *, project_id=None, now=None):
+    """The ``readiness --production`` CLI entry point. Reads the DB
+    through a strictly read-only ``mode=ro&immutable=1`` open — no temp
+    copies, no sidecar writes, nothing created anywhere — and returns
+    the named check list; db-backed checks report the open's failure
+    reason (missing db, live WAL sidecars, unreadable file) instead of
+    being repaired."""
+    now = time.time() if now is None else now
+    conn, db_error = _open_ro(data_dir)
+    try:
+        return run_production_readiness(
+            conn, data_dir, project_id=project_id, now=now,
+            db_error=db_error)
+    finally:
+        if conn is not None:
+            conn.close()
