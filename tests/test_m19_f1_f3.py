@@ -13,6 +13,7 @@ import shlex
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -47,6 +48,22 @@ def _kill_verified_pid(pid, identity):
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
+            pass
+
+
+def _cleanup_scope(unit, cg_fs=None):
+    if cg_fs and os.path.isdir(cg_fs):
+        try:
+            with open(os.path.join(cg_fs, "cgroup.kill"), "w") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+    if unit:
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "kill", "--signal=SIGKILL", unit],
+                capture_output=True, timeout=5)
+        except Exception:
             pass
 
 
@@ -278,13 +295,16 @@ def _race_child_evidence(workdir):
 
 
 def _install_child_creation_window(monkeypatch, workdir):
-    """Force the controlled fork into the post-scan/pre-signal window.
+    """Force the controlled fork into the pre-kill cancellation window.
 
-    The wrapper runs at the exact point cancellation is about to signal the
-    scanned tree. It writes the worker-visible trigger and waits until the
-    separate-session child and its metadata exist, only then allowing the
-    real signal wave through. This is a deterministic test control, not
-    production synchronization."""
+    Under D-228 scoped cancellation, the hook triggers right as
+    `_write_cancel_request` / `_write_cgroup_kill` runs (and keeps the legacy
+    signal hooks as a shared-guard fallback). It writes the worker-visible
+    trigger and waits until the separate-session child and its metadata exist,
+    only then allowing cancellation and cgroup.kill to proceed. This is a
+    deterministic test control, not production synchronization."""
+    real_write_cancel = LocalRunner._write_cancel_request
+    real_write_cgroup_kill = runners._write_cgroup_kill
     real_tree_signal = runners._signal_process_tree
     real_root_signal = runners._signal_identity_pid
     fired = {"done": False}
@@ -303,6 +323,14 @@ def _install_child_creation_window(monkeypatch, workdir):
                 break
             time.sleep(0.001)
 
+    def write_cancel_with_child_in_window(path):
+        create_child_in_cancel_window()
+        return real_write_cancel(path)
+
+    def cgroup_kill_with_child_in_window(cg_fs, *, expected_inode=None):
+        create_child_in_cancel_window()
+        return real_write_cgroup_kill(cg_fs, expected_inode=expected_inode)
+
     def root_signal_with_child_in_window(pid, identity, sig):
         if sig == signal.SIGTERM:
             # The first cancellation signal is the controlled concurrency
@@ -319,6 +347,10 @@ def _install_child_creation_window(monkeypatch, workdir):
             create_child_in_cancel_window()
         return real_tree_signal(members, sig, **kwargs)
 
+    monkeypatch.setattr(LocalRunner, "_write_cancel_request",
+                        staticmethod(write_cancel_with_child_in_window))
+    monkeypatch.setattr(runners, "_write_cgroup_kill",
+                        cgroup_kill_with_child_in_window)
     monkeypatch.setattr(runners, "_signal_identity_pid",
                         root_signal_with_child_in_window)
     monkeypatch.setattr(runners, "_signal_process_tree",
@@ -348,14 +380,17 @@ def _assert_slots_held_and_quarantined(env, attempt_id, task_id):
 @pytest.mark.integration
 def test_m19_f1_integration_sandbox_off_child_created_during_cancel_new_session(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F1/AC-S2 controlled concurrency regression, sandbox off: the
-    payload forks a separate-session child only when cancellation's first
-    TERM lands. Stop may release slots only after that child is provably
-    dead too."""
+    """M19-F1/AC-C2 controlled concurrency regression, sandbox off: the
+    payload forks a separate-session child (ignoring SIGTERM) right as
+    cancellation begins. Under D-228 cgroup.kill terminates that child inside
+    the scope, and stop releases slots only after the scope is empty/gone."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     (runner, attempt_id, handle, supervisor_pid, supervisor_ident,
      workdir) = _start_cancel_race_attempt(
         env, tmp_path, "acct-f1-race-off")
+    init_row = runner._load()["handles"][handle]
+    unit = init_row.get("scope_unit")
+    cg_fs = init_row.get("cgroup_path")
     child_pid = None
     child_ident = None
     _install_child_creation_window(monkeypatch, workdir)
@@ -369,8 +404,10 @@ def test_m19_f1_integration_sandbox_off_child_created_during_cancel_new_session(
         assert _owned_pid(child_pid, child_ident) != "ours"
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
         row = runner._load()["handles"][handle]
-        assert row["tree_exit_proof"] == (
-            "supervisor-subreaper-echild-v1")
+        assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+        assert row["tree_exit_proof"] == row["scope_exit_proof"]
+        obs, _ = runners._observe_scope_state(row)
+        assert obs in ("empty", "gone")
         _assert_slots_released(env, attempt_id)
     finally:
         child_file = os.path.join(workdir, "race-child.pid")
@@ -378,6 +415,7 @@ def test_m19_f1_integration_sandbox_off_child_created_during_cancel_new_session(
             with open(child_file) as f:
                 child_pid = int(f.read().strip())
             child_ident = _proc_identity(child_pid)
+        _cleanup_scope(unit, cg_fs)
         _kill_verified_pid(child_pid, child_ident)
         _kill_verified_pid(supervisor_pid, supervisor_ident)
 
@@ -386,12 +424,16 @@ def test_m19_f1_integration_sandbox_off_child_created_during_cancel_new_session(
 @requires_bwrap
 def test_m19_f1_integration_real_bwrap_child_created_during_cancel_new_session(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F1/AC-S2 controlled concurrency regression with real bwrap:
-    the same scan/signal race child is created inside the worker sandbox,
-    calls setsid, ignores TERM, and is killed before slot release."""
+    """M19-F1/AC-C2 controlled concurrency regression with real bwrap:
+    the same cancellation-window race child is created inside the worker
+    sandbox, calls setsid, ignores TERM, and is killed via cgroup.kill before
+    slot release."""
     (runner, attempt_id, handle, supervisor_pid, supervisor_ident,
      workdir) = _start_cancel_race_attempt(
         env, tmp_path, "acct-f1-race-bwrap")
+    init_row = runner._load()["handles"][handle]
+    unit = init_row.get("scope_unit")
+    cg_fs = init_row.get("cgroup_path")
     child_pid = None
     child_ident = None
     _install_child_creation_window(monkeypatch, workdir)
@@ -405,8 +447,10 @@ def test_m19_f1_integration_real_bwrap_child_created_during_cancel_new_session(
         assert _owned_pid(child_pid, child_ident) != "ours"
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
         row = runner._load()["handles"][handle]
-        assert row["tree_exit_proof"] == (
-            "supervisor-subreaper-echild-v1")
+        assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+        assert row["tree_exit_proof"] == row["scope_exit_proof"]
+        obs, _ = runners._observe_scope_state(row)
+        assert obs in ("empty", "gone")
         _assert_slots_released(env, attempt_id)
     finally:
         child_file = os.path.join(workdir, "race-child.pid")
@@ -414,6 +458,7 @@ def test_m19_f1_integration_real_bwrap_child_created_during_cancel_new_session(
             with open(child_file) as f:
                 child_pid = int(f.read().strip())
             child_ident = _proc_identity(child_pid)
+        _cleanup_scope(unit, cg_fs)
         _kill_verified_pid(child_pid, child_ident)
         _kill_verified_pid(supervisor_pid, supervisor_ident)
 
@@ -421,19 +466,44 @@ def test_m19_f1_integration_real_bwrap_child_created_during_cancel_new_session(
 @pytest.mark.integration
 def test_m19_f1_integration_ambiguous_process_evidence_retains_quarantine(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F1/AC-S2: unreadable process evidence remains ambiguous. CLI
-    stop quarantines and retains both slots rather than treating a missing
-    scan as proof that the complete tree exited."""
+    """M19-F1/AC-C2: unreadable authoritative cgroup/systemd evidence remains
+    ambiguous. CLI stop quarantines and retains both slots rather than
+    treating unreadable cgroup state as proof that the scope exited."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     (runner, attempt_id, handle, supervisor_pid, supervisor_ident,
      workdir) = _start_cancel_race_attempt(
         env, tmp_path, "acct-f1-ambiguous")
-    original_read_proc_table = runners._read_proc_table
+    init_row = runner._load()["handles"][handle]
+    unit = init_row.get("scope_unit")
+    cg_fs = init_row.get("cgroup_path")
 
-    def unreadable():
-        raise RuntimeError("injected unreadable proc evidence")
+    orig_read_cg = runners._read_cgroup_dir_state
+    orig_show = runners._systemd_show_unit
+    orig_kill_cg = runners._write_cgroup_kill
+    orig_kill_sys = runners._systemd_kill_unit
+    orig_timeout = LocalRunner.scope_kill_timeout
+    orig_poll = LocalRunner.tree_poll
 
-    monkeypatch.setattr(runners, "_read_proc_table", unreadable)
+    monkeypatch.setattr(LocalRunner, "scope_kill_timeout", 0.08)
+    monkeypatch.setattr(LocalRunner, "tree_poll", 0.01)
+    monkeypatch.setattr(
+        runners, "_read_cgroup_dir_state",
+        lambda *a, **k: {"exists": None,
+                         "error": "injected unreadable cgroup evidence"},
+    )
+    monkeypatch.setattr(
+        runners, "_systemd_show_unit",
+        lambda *a, **k: {"ok": False,
+                         "error": "injected unreadable systemd evidence"},
+    )
+    monkeypatch.setattr(
+        runners, "_write_cgroup_kill",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    monkeypatch.setattr(
+        runners, "_systemd_kill_unit",
+        lambda *a, **k: (False, "denied"),
+    )
     try:
         rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
                        "--id", attempt_id])
@@ -444,13 +514,19 @@ def test_m19_f1_integration_ambiguous_process_evidence_retains_quarantine(
         row = runner._load()["handles"][handle]
         assert row["status"] == "unknown"
         assert row["termination_unknown"] is True
+        assert _owned_pid(supervisor_pid, supervisor_ident) == "ours"
     finally:
-        monkeypatch.setattr(
-            runners, "_read_proc_table", original_read_proc_table)
+        monkeypatch.setattr(runners, "_read_cgroup_dir_state", orig_read_cg)
+        monkeypatch.setattr(runners, "_systemd_show_unit", orig_show)
+        monkeypatch.setattr(runners, "_write_cgroup_kill", orig_kill_cg)
+        monkeypatch.setattr(runners, "_systemd_kill_unit", orig_kill_sys)
+        monkeypatch.setattr(LocalRunner, "scope_kill_timeout", orig_timeout)
+        monkeypatch.setattr(LocalRunner, "tree_poll", orig_poll)
         try:
             runner.cancel(handle)
         except Exception:
             pass
+        _cleanup_scope(unit, cg_fs)
         child_file = os.path.join(workdir, "race-child.pid")
         if os.path.exists(child_file):
             with open(child_file) as f:
@@ -462,12 +538,11 @@ def test_m19_f1_integration_ambiguous_process_evidence_retains_quarantine(
 @pytest.mark.integration
 def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F1/AC-S2 controlled mixed-time ancestry regression. The test
-    supervisor's scan is forced to the dangerous outcome produced by the
-    critic's race: it contains no descendant rows even though a real child
-    survives. Because scan emptiness is not proof, waitpid never reaches
-    ECHILD, cancellation fails closed, and both slots stay quarantined while
-    that child is alive."""
+    """M19-F1/AC-C2 false-empty regression: both `/proc` scans (`scan_rows`
+    and `_expand_process_tree`) AND top-level `cgroup.procs` (`pids=[]`)
+    falsely look empty while `cgroup.events` still reports `populated=1` and
+    a real separate-session child survives. Cancellation fails closed and
+    retains quarantine and both slots while that child is alive."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     scan_empty_script = runners._LOCAL_SUPERVISOR_SCRIPT.replace(
         "def scan_rows():", "def scan_rows():\n    return {}\n", 1)
@@ -476,19 +551,37 @@ def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
         runners, "_LOCAL_SUPERVISOR_SCRIPT", scan_empty_script)
     monkeypatch.setattr(LocalRunner, "term_grace", 0.20)
     monkeypatch.setattr(LocalRunner, "kill_grace", 0.60)
+    monkeypatch.setattr(LocalRunner, "scope_kill_timeout", 0.60)
     monkeypatch.setattr(LocalRunner, "tree_poll", 0.01)
     (runner, attempt_id, handle, supervisor_pid, supervisor_ident,
      workdir) = _start_cancel_race_attempt(
         env, tmp_path, "acct-f1-mixed-scan")
+    init_row = runner._load()["handles"][handle]
+    unit = init_row.get("scope_unit")
+    cg_fs = init_row.get("cgroup_path")
     child_pid = None
     child_ident = None
     launcher_pid = None
     launcher_ident = None
+    orig_read_cg = runners._read_cgroup_dir_state
+    orig_kill_cg = runners._write_cgroup_kill
+    orig_kill_sys = runners._systemd_kill_unit
     _install_child_creation_window(monkeypatch, workdir)
-    # Coordinator evidence is frozen at its pre-fork sample too: expansion
-    # never adopts the child, reproducing the non-atomic parent-exit/
-    # child-reparent sample that made successive scans falsely look empty.
+    # Coordinator /proc evidence is frozen at its pre-fork sample, and
+    # cgroup.procs falsely reads empty while cgroup.events reports populated=1.
     monkeypatch.setattr(runners, "_expand_process_tree", lambda m: m)
+    monkeypatch.setattr(
+        runners, "_read_cgroup_dir_state",
+        lambda *a, **k: {"exists": True, "pids": [], "populated": True},
+    )
+    monkeypatch.setattr(
+        runners, "_write_cgroup_kill",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    monkeypatch.setattr(
+        runners, "_systemd_kill_unit",
+        lambda *a, **k: (False, "denied"),
+    )
     try:
         rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
                        "--id", attempt_id])
@@ -496,9 +589,8 @@ def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
         capsys.readouterr()
         child_pid, child_sid, child_ident = _race_child_evidence(workdir)
         assert child_sid == child_pid
-        # The controlled scan presented an empty tree, but this real child
-        # is still alive. That survival is exactly why no proof may be
-        # generated and no slot may be released.
+        # Both /proc and cgroup.procs presented empty lists, yet populated=1
+        # and this real child is still alive: no slot may be released.
         assert _owned_pid(child_pid, child_ident) == "ours"
         _assert_slots_held_and_quarantined(
             env, attempt_id, "t-acct-f1-mixed-scan")
@@ -506,6 +598,9 @@ def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
         assert row["status"] == "unknown"
         assert row["termination_unknown"] is True
     finally:
+        monkeypatch.setattr(runners, "_read_cgroup_dir_state", orig_read_cg)
+        monkeypatch.setattr(runners, "_write_cgroup_kill", orig_kill_cg)
+        monkeypatch.setattr(runners, "_systemd_kill_unit", orig_kill_sys)
         ready_file = os.path.join(workdir, "race-ready")
         if os.path.exists(ready_file):
             try:
@@ -514,6 +609,7 @@ def test_m19_f1_integration_mixed_time_scan_empty_child_survives_quarantines(
                 launcher_ident = _proc_identity(launcher_pid)
             except (OSError, ValueError):
                 pass
+        _cleanup_scope(unit, cg_fs)
         _kill_verified_pid(child_pid, child_ident)
         _kill_verified_pid(launcher_pid, launcher_ident)
         _kill_verified_pid(supervisor_pid, supervisor_ident)
@@ -568,11 +664,11 @@ def _popen_gated_supervisor_script():
 @pytest.mark.integration
 def test_m19_f4_integration_cancel_before_popen_prevents_launch(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F4/AC-S2 controlled pre-Popen cancellation. The test supervisor
+    """M19-F4/AC-C2 controlled pre-Popen cancellation. The test supervisor
     is paused after activation but before its worker Popen. Cancellation is
     made visible while that pause is authoritative, then the pause is
-    released: the worker must never launch, yet cancellation can complete
-    only through the nonce-bound ECHILD proof and root exit."""
+    released: the worker must never launch, and cancellation completes only
+    through D-228 cgroup scope emptiness/unit absence."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     monkeypatch.setattr(runners, "_LOCAL_SUPERVISOR_SCRIPT",
                         _popen_gated_supervisor_script())
@@ -600,6 +696,8 @@ def test_m19_f4_integration_cancel_before_popen_prevents_launch(
     supervisor_pid = row["pid"]
     supervisor_ident = tuple(row["proc_identity"])
     cancel_path = row["cancel_path"]
+    unit = row.get("scope_unit")
+    cg_fs = row.get("cgroup_path")
 
     cancel_errors = []
 
@@ -625,7 +723,10 @@ def test_m19_f4_integration_cancel_before_popen_prevents_launch(
         assert not os.path.exists(os.path.join(workdir, "prelaunch-started"))
         row = runner._load()["handles"][handle]
         assert row["launch_authorized"] is True
-        assert row["tree_exit_proof"] == "supervisor-subreaper-echild-v1"
+        assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+        assert row["tree_exit_proof"] == row["scope_exit_proof"]
+        obs, _ = runners._observe_scope_state(row)
+        assert obs in ("empty", "gone")
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
 
         rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
@@ -638,6 +739,7 @@ def test_m19_f4_integration_cancel_before_popen_prevents_launch(
             with open(os.path.join(workdir, "allow-popen"), "w") as f:
                 f.write("go")
             thread.join(5)
+        _cleanup_scope(unit, cg_fs)
         _kill_verified_pid(supervisor_pid, supervisor_ident)
 
 
@@ -719,9 +821,20 @@ def test_m19_f3_integration_relative_path_entry_rejected_before_worker_spawn(
     assert runner._load()["handles"] == {}
 
 
-def _fake_spawn(monkeypatch, spawned):
+def _fake_spawn(monkeypatch, spawned, tmp_path, attempt_id):
+    cg_root = tmp_path / "cgroup"
+    unit = f"sp-att-{attempt_id}.scope"
+    cg_dir = cg_root / "user.slice" / unit
+    cg_dir.mkdir(parents=True)
+    (cg_dir / "cgroup.procs").write_text("43210\n")
+    (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+
     class FakeProc:
         pid = 43210
+        returncode = None
+
+        def poll(self):
+            return None
 
     def fake_popen(argv, **kwargs):
         spawned["argv"] = argv
@@ -729,6 +842,18 @@ def _fake_spawn(monkeypatch, spawned):
         return FakeProc()
 
     monkeypatch.setattr(runners.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(runners, "_CGROUP_ROOT", str(cg_root))
+    monkeypatch.setattr(runners, "_read_proc_cgroup_path",
+                        lambda pid: f"/user.slice/{unit}")
+    monkeypatch.setattr(
+        runners, "_systemd_show_unit",
+        lambda u: {
+            "ok": True, "Id": u, "LoadState": "loaded",
+            "ActiveState": "active", "SubState": "running",
+            "ControlGroup": f"/user.slice/{unit}",
+            "InvocationID": f"inv-{attempt_id}",
+        },
+    )
     monkeypatch.setattr(runners, "_proc_identity",
                         lambda pid: ("boot", "123"))
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
@@ -748,13 +873,18 @@ def test_m19_f3_unit_path_resolution_binds_absolute_executable(
     tool.chmod(stat.S_IRWXU)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + "/usr/bin:/bin")
     spawned = {}
-    _fake_spawn(monkeypatch, spawned)
+    _fake_spawn(monkeypatch, spawned, tmp_path, "att-f3-pathbind")
     runner = LocalRunner(str(tmp_path / "local.json"))
 
-    runner.start({"attempt_id": "att-f3-pathbind", "task_id": "t",
-                  "task_revision": 1, "launcher": "tool"})
+    handle = runner.start({"attempt_id": "att-f3-pathbind", "task_id": "t",
+                           "task_revision": 1, "launcher": "tool"})
 
+    sep = spawned["argv"].index("--")
+    assert os.path.basename(spawned["argv"][0]) == "systemd-run"
+    assert spawned["argv"][sep - 2:sep] == ["--unit", "sp-att-att-f3-pathbind"]
     assert spawned["argv"][-1] == os.path.realpath(tool)
+    assert runner._load()["handles"][handle]["scope_unit"] == (
+        "sp-att-att-f3-pathbind.scope")
 
 
 @pytest.mark.unit
@@ -773,15 +903,20 @@ def test_m19_f3_unit_relative_executable_resolved_before_worker_cwd(
         tool.chmod(stat.S_IRWXU)
     monkeypatch.chdir(launchroot)
     spawned = {}
-    _fake_spawn(monkeypatch, spawned)
+    _fake_spawn(monkeypatch, spawned, tmp_path, "att-f3-relexe")
     runner = LocalRunner(str(tmp_path / "local.json"))
 
-    runner.start({"attempt_id": "att-f3-relexe", "task_id": "t",
-                  "task_revision": 1, "cwd": str(workdir),
-                  "launcher": "./tool"})
+    handle = runner.start({"attempt_id": "att-f3-relexe", "task_id": "t",
+                           "task_revision": 1, "cwd": str(workdir),
+                           "launcher": "./tool"})
 
+    sep = spawned["argv"].index("--")
+    assert os.path.basename(spawned["argv"][0]) == "systemd-run"
+    assert spawned["argv"][sep - 2:sep] == ["--unit", "sp-att-att-f3-relexe"]
     assert spawned["argv"][-1] == os.path.realpath(launchroot / "tool")
     assert spawned["argv"][-1] != os.path.realpath(workdir / "tool")
+    assert runner._load()["handles"][handle]["scope_unit"] == (
+        "sp-att-att-f3-relexe.scope")
 
 
 @pytest.mark.integration

@@ -8,6 +8,7 @@ import shlex
 import shutil
 import signal
 import stat
+import subprocess
 import time
 
 import pytest
@@ -295,18 +296,29 @@ def test_ac_s2_unit_unverifiable_or_incomplete_tree_is_not_death(monkeypatch):
 @pytest.mark.unit
 def test_ac_s2_unit_start_new_session_and_records_identity(
         tmp_path, monkeypatch):
-    """AC-S2: LocalRunner starts its supervisor in a new session and binds
-    pid, boot-id/start-time, pgid and sid into the durable handle before
-    that handle can authorize cancellation."""
+    """AC-S2: LocalRunner starts its supervisor in a new session inside a
+    bound transient user scope and binds pid, boot-id/start-time, pgid, sid,
+    and cgroup scope identity into the durable handle before authorization."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     workdir = tmp_path / "wd"
     inbox = tmp_path / "inbox.git"
+    cg_root = tmp_path / "cgroup"
+    unit = "sp-att-att-ident.scope"
+    cg_dir = cg_root / "user.slice" / unit
     workdir.mkdir()
     inbox.mkdir()
+    cg_dir.mkdir(parents=True)
+    (cg_dir / "cgroup.procs").write_text("43210\n")
+    (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    cg_stat = os.stat(cg_dir)
     spawned = {}
 
     class FakeProc:
         pid = 43210
+        returncode = None
+
+        def poll(self):
+            return None
 
     def fake_popen(argv, **kwargs):
         spawned["argv"] = argv
@@ -314,6 +326,18 @@ def test_ac_s2_unit_start_new_session_and_records_identity(
         return FakeProc()
 
     monkeypatch.setattr(runners.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(runners, "_CGROUP_ROOT", str(cg_root))
+    monkeypatch.setattr(runners, "_read_proc_cgroup_path",
+                        lambda pid: f"/user.slice/{unit}")
+    monkeypatch.setattr(
+        runners, "_systemd_show_unit",
+        lambda u: {
+            "ok": True, "Id": u, "LoadState": "loaded",
+            "ActiveState": "active", "SubState": "running",
+            "ControlGroup": f"/user.slice/{unit}",
+            "InvocationID": "inv-ident",
+        },
+    )
     monkeypatch.setattr(runners, "_proc_identity",
                         lambda pid: ("boot", "123"))
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
@@ -325,12 +349,20 @@ def test_ac_s2_unit_start_new_session_and_records_identity(
         "cwd": str(workdir), "inbox": str(inbox), "launcher": "/bin/sh"})
 
     assert spawned["start_new_session"] is True
-    assert spawned["argv"][1:3] == ["-I", "-S"]
+    sep = spawned["argv"].index("--")
+    assert os.path.basename(spawned["argv"][0]) == "systemd-run"
+    assert "--scope" in spawned["argv"][:sep]
+    assert spawned["argv"][sep - 2:sep] == ["--unit", "sp-att-att-ident"]
+    assert spawned["argv"][sep + 2:sep + 4] == ["-I", "-S"]
     row = runner._load()["handles"][handle]
     assert row["pid"] == 43210
     assert row["proc_identity"] == ["boot", "123"]
     assert row["pgid"] == 43210
     assert row["sid"] == 43210
+    assert row["scope_unit"] == unit
+    assert row["cgroup_path"] == str(cg_dir)
+    assert row["cgroup_inode"] == [cg_stat.st_dev, cg_stat.st_ino]
+    assert row["scope_invocation_id"] == "inv-ident"
 
 
 @pytest.mark.unit
@@ -509,11 +541,13 @@ def _local_account(env, account_id, launcher, *, ro_paths=(), rw_paths=()):
         (launcher, account_id))
 
 
-def _write_tree_launcher(path, *, wait=True):
+def _write_tree_launcher(path, *, wait=True, ignore_term=False):
     wait_line = "wait\n" if wait else ""
+    trap_line = "trap '' TERM\n" if ignore_term else ""
     path.write_text(
         "#!/bin/sh\n"
-        "sleep 300 & echo $! > child.pid\n"
+        + trap_line
+        + "sleep 300 & echo $! > child.pid\n"
         + wait_line)
     path.chmod(stat.S_IRWXU)
 
@@ -527,12 +561,13 @@ def _wait_for(path, timeout=10):
     raise AssertionError(f"timed out waiting for {path}")
 
 
-def _start_sleeping_tree(env, tmp_path, account_id, *, wait=True):
+def _start_sleeping_tree(env, tmp_path, account_id, *, wait=True,
+                         ignore_term=False):
     _, head = _canonical(env)
     tools = tmp_path / f"tools-{account_id}"
     tools.mkdir()
     launcher = tools / "launcher.sh"
-    _write_tree_launcher(launcher, wait=wait)
+    _write_tree_launcher(launcher, wait=wait, ignore_term=ignore_term)
     evidence = tmp_path / f"evidence-{account_id}"
     evidence.mkdir()
     _local_account(env, account_id, shlex.quote(str(launcher)),
@@ -574,11 +609,40 @@ def _kill_verified_pid(pid, identity):
             pass
 
 
-def _cleanup_tree(runner, handle, pids_idents):
+def _cleanup_scope(unit, cg_fs=None):
+    if cg_fs and os.path.isdir(cg_fs):
+        try:
+            with open(os.path.join(cg_fs, "cgroup.kill"), "w") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+    if unit:
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "kill", "--signal=SIGKILL", unit],
+                capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+
+def _strip_scope_to_legacy(runner, handle):
+    state = runner._load()
+    row = state["handles"][handle]
+    unit = row.pop("scope_unit", None)
+    cg_fs = row.pop("cgroup_path", None)
+    row.pop("cgroup_inode", None)
+    row.pop("scope_invocation_id", None)
+    row.pop("scope_exit_proof", None)
+    runner._save(state)
+    return unit, cg_fs
+
+
+def _cleanup_tree(runner, handle, pids_idents, *, unit=None, cg_fs=None):
     try:
         runner.cancel(handle)
     except Exception:
         pass
+    _cleanup_scope(unit, cg_fs)
     for pid, ident in pids_idents:
         _kill_verified_pid(pid, ident)
 
@@ -601,6 +665,9 @@ def _assert_stop_released_tree(env, runner, attempt_id, handle,
     assert row["pgid"] == supervisor_pid
     assert row["pgid"] > 1
     assert row["pgid"] != os.getpgrp()
+    assert row["scope_unit"] == f"sp-att-{attempt_id}.scope"
+    assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+    assert row["tree_exit_proof"] == row["scope_exit_proof"]
     assert runner.inspect(handle)["status"] in ("cancelled", "exited")
     tree = row["tree_members"]
     assert tree[str(supervisor_pid)]["identity"] == list(supervisor_ident)
@@ -715,13 +782,15 @@ def test_ac_s2_integration_sandbox_off_attempt_stop_kills_whole_tree(
 @pytest.mark.parametrize("mode", ["empty", "raise"])
 def test_ac_s2_integration_bad_proc_evidence_stop_quarantines_slots(
         env, tmp_path, monkeypatch, capsys, mode):
-    """AC-S2 unreadable/ambiguous integration: an empty or failing /proc
-    scan is not death proof. CLI stop quarantines and keeps both slots;
-    after evidence is restored the still-live test tree is cleaned up."""
+    """AC-S2 / AC-C3 legacy unreadable/ambiguous integration: on a
+    pre-cgroup handle without scope identity, an empty or failing /proc scan
+    is not death proof. CLI stop quarantines and keeps both slots; after
+    evidence is restored the still-live test tree is cleaned up."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     (runner, attempt_id, handle, supervisor_pid, child_pid,
      supervisor_ident, child_ident) = _start_sleeping_tree(
         env, tmp_path, f"acct-s2-badproc-{mode}")
+    unit, cg_fs = _strip_scope_to_legacy(runner, handle)
     original_read_proc_table = runners._read_proc_table
 
     if mode == "empty":
@@ -741,11 +810,128 @@ def test_ac_s2_integration_bad_proc_evidence_stop_quarantines_slots(
         assert row["status"] == "unknown"
         assert row["termination_unknown"] is True
         assert runner.inspect(handle)["status"] == "unknown"
+        assert _owned_pid(child_pid, child_ident) == "ours"
+        assert _owned_pid(supervisor_pid, supervisor_ident) == "ours"
     finally:
         monkeypatch.setattr(
             runners, "_read_proc_table", original_read_proc_table)
         _cleanup_tree(runner, handle, (
-            (child_pid, child_ident), (supervisor_pid, supervisor_ident)))
+            (child_pid, child_ident), (supervisor_pid, supervisor_ident)),
+            unit=unit, cg_fs=cg_fs)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "mode",
+    ["false-empty-populated", "unreadable-cgroup", "missing-dir-systemd-error"],
+)
+def test_ac_s2_integration_bad_cgroup_evidence_stop_quarantines_slots(
+        env, tmp_path, monkeypatch, capsys, mode):
+    """AC-S2 / D-228 scoped unreadable/false-empty integration: when
+    authoritative cgroup/systemd evidence is unreadable or falsely looks
+    empty (populated=1 or missing dir + systemd error) while the worker
+    remains alive, CLI stop quarantines and keeps both slots."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    (runner, attempt_id, handle, supervisor_pid, child_pid,
+     supervisor_ident, child_ident) = _start_sleeping_tree(
+        env, tmp_path, f"acct-s2-badcg-{mode}", ignore_term=True)
+    row_init = runner._load()["handles"][handle]
+    unit = row_init["scope_unit"]
+    cg_fs = row_init["cgroup_path"]
+
+    orig_read_cg = runners._read_cgroup_dir_state
+    orig_show = runners._systemd_show_unit
+    orig_kill_cg = runners._write_cgroup_kill
+    orig_kill_sys = runners._systemd_kill_unit
+    orig_timeout = LocalRunner.scope_kill_timeout
+    orig_poll = LocalRunner.tree_poll
+
+    monkeypatch.setattr(LocalRunner, "scope_kill_timeout", 0.08)
+    monkeypatch.setattr(LocalRunner, "tree_poll", 0.01)
+    monkeypatch.setattr(
+        runners, "_write_cgroup_kill",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    monkeypatch.setattr(
+        runners, "_systemd_kill_unit",
+        lambda *a, **k: (False, "denied"),
+    )
+    if mode == "false-empty-populated":
+        monkeypatch.setattr(
+            runners, "_read_cgroup_dir_state",
+            lambda *a, **k: {"exists": True, "pids": [], "populated": True},
+        )
+    elif mode == "unreadable-cgroup":
+        monkeypatch.setattr(
+            runners, "_read_cgroup_dir_state",
+            lambda *a, **k: {"exists": None,
+                             "error": "injected unreadable cgroup"},
+        )
+    else:
+        monkeypatch.setattr(
+            runners, "_read_cgroup_dir_state",
+            lambda *a, **k: {"exists": False},
+        )
+        monkeypatch.setattr(
+            runners, "_systemd_show_unit",
+            lambda *a, **k: {"ok": False, "error": "injected systemd error"},
+        )
+
+    try:
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
+        _assert_slots_held_and_quarantined(env, attempt_id)
+        row = runner._load()["handles"][handle]
+        assert row["status"] == "unknown"
+        assert row["termination_unknown"] is True
+        expected_inspect = (
+            "running" if mode == "false-empty-populated" else "unknown"
+        )
+        assert runner.inspect(handle)["status"] == expected_inspect
+        assert _owned_pid(child_pid, child_ident) == "ours"
+        assert _owned_pid(supervisor_pid, supervisor_ident) == "ours"
+    finally:
+        monkeypatch.setattr(runners, "_read_cgroup_dir_state", orig_read_cg)
+        monkeypatch.setattr(runners, "_systemd_show_unit", orig_show)
+        monkeypatch.setattr(runners, "_write_cgroup_kill", orig_kill_cg)
+        monkeypatch.setattr(runners, "_systemd_kill_unit", orig_kill_sys)
+        monkeypatch.setattr(LocalRunner, "scope_kill_timeout", orig_timeout)
+        monkeypatch.setattr(LocalRunner, "tree_poll", orig_poll)
+        _cleanup_tree(runner, handle, (
+            (child_pid, child_ident), (supervisor_pid, supervisor_ident)),
+            unit=unit, cg_fs=cg_fs)
+
+
+@pytest.mark.integration
+def test_ac_s2_integration_proc_scan_failure_is_diagnostic_only_for_scoped_stop(
+        env, tmp_path, monkeypatch, capsys):
+    """D-228 / AC-C2: /proc scans are diagnostics only on scoped attempts.
+    A failing /proc table neither blocks cgroup.kill nor prevents slot release
+    once the scope is proven empty/gone."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    (runner, attempt_id, handle, supervisor_pid, child_pid,
+     supervisor_ident, child_ident) = _start_sleeping_tree(
+        env, tmp_path, "acct-s2-procdiag")
+    monkeypatch.setattr(
+        runners, "_read_proc_table",
+        lambda: (_ for _ in ()).throw(RuntimeError("injected /proc failure")),
+    )
+
+    rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                   "--id", attempt_id])
+    assert rc == 0
+    capsys.readouterr()
+
+    row = runner._load()["handles"][handle]
+    assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+    assert row["tree_exit_proof"] == row["scope_exit_proof"]
+    assert runner.inspect(handle)["status"] in ("cancelled", "exited")
+    _assert_original_dead(supervisor_pid, supervisor_ident)
+    _assert_original_dead(child_pid, child_ident)
+    assert attempt_row(env, attempt_id)["state"] == "stopped"
+    assert free_account_slots(env, "acct-s2-procdiag") == 1
 
 
 @pytest.mark.integration
@@ -784,14 +970,15 @@ def test_ac_s2_integration_supervisor_exit_proof_allows_tree_stop(
 @pytest.mark.integration
 def test_ac_s2_integration_supervisor_exit_with_descendant_quarantines(
         env, tmp_path, monkeypatch, capsys):
-    """AC-S2: if the supervisor already exited while a sandbox-off
-    descendant remains, the root can no longer anchor whole-tree lineage.
-    Missing tree evidence quarantines and holds slots instead of releasing
-    capacity under the survivor."""
+    """AC-S2 / AC-C3 legacy regression: on a pre-cgroup handle without scope
+    containment, if the supervisor already exited while a descendant remains,
+    the dead root can no longer anchor whole-tree lineage. Missing proof
+    quarantines and holds slots instead of releasing capacity under the survivor."""
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     (runner, attempt_id, handle, supervisor_pid, child_pid,
      supervisor_ident, child_ident) = _start_sleeping_tree(
         env, tmp_path, "acct-s2-exited")
+    unit, cg_fs = _strip_scope_to_legacy(runner, handle)
 
     _kill_verified_pid(supervisor_pid, supervisor_ident)
     deadline = time.monotonic() + 5
@@ -811,8 +998,51 @@ def test_ac_s2_integration_supervisor_exit_with_descendant_quarantines(
         assert row["status"] == "unknown"
         assert row["termination_unknown"] is True
         assert runner.inspect(handle)["status"] == "unknown"
+        assert _owned_pid(child_pid, child_ident) == "ours"
     finally:
-        _cleanup_tree(runner, handle, ((child_pid, child_ident),))
+        _cleanup_tree(runner, handle, ((child_pid, child_ident),),
+                      unit=unit, cg_fs=cg_fs)
+
+
+@pytest.mark.integration
+def test_ac_s2_integration_scoped_supervisor_exit_with_descendant_killed_by_scope(
+        env, tmp_path, monkeypatch, capsys):
+    """D-228 / AC-C2: with transient cgroup user scope containment, even if
+    the supervisor dies (SIGKILL) while a descendant remains alive, the scope
+    keeps tracking the descendant (inspect=='running') and attempt stop kills
+    the survivor via cgroup.kill before releasing slots."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    (runner, attempt_id, handle, supervisor_pid, child_pid,
+     supervisor_ident, child_ident) = _start_sleeping_tree(
+        env, tmp_path, "acct-s2-scoped-exited")
+    row_init = runner._load()["handles"][handle]
+    unit = row_init["scope_unit"]
+    cg_fs = row_init["cgroup_path"]
+
+    _kill_verified_pid(supervisor_pid, supervisor_ident)
+    deadline = time.monotonic() + 5
+    while (_owned_pid(supervisor_pid, supervisor_ident) == "ours"
+           and time.monotonic() < deadline):
+        time.sleep(0.03)
+    assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
+    assert _owned_pid(child_pid, child_ident) == "ours"
+    assert runner.inspect(handle)["status"] == "running"
+
+    try:
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
+        row = runner._load()["handles"][handle]
+        assert row["scope_exit_proof"] in runners._SCOPE_PROOFS
+        assert row["tree_exit_proof"] == row["scope_exit_proof"]
+        assert runner.inspect(handle)["status"] in ("cancelled", "exited")
+        _assert_original_dead(child_pid, child_ident)
+        assert attempt_row(env, attempt_id)["state"] == "stopped"
+        assert free_account_slots(env, "acct-s2-scoped-exited") == 1
+    finally:
+        _cleanup_tree(runner, handle, ((child_pid, child_ident),),
+                      unit=unit, cg_fs=cg_fs)
 
 
 @pytest.mark.integration

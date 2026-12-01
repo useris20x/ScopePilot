@@ -15,7 +15,8 @@ from . import accounts, gitops, notify
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
-from .runners import LocalRunner, _write_durable
+from .runners import (LocalRunner, _SCOPE_PROOFS, _observe_scope_state,
+                      _read_proc_table, _write_durable)
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -477,6 +478,613 @@ def _attempt_needs_worker_slot(conn, att):
         (att["task_id"], att["task_revision"])).fetchone()
     return task is not None and _needs_worker_slot(task)
 
+# D-228/AC-L1: pre-cgroup LocalRunner rows are never trusted merely
+# because scan-based proof artifacts say the tree was empty. The
+# legacy-unproven marker is durable event evidence because the
+# attempts.state CHECK constraint predates that label.
+_LEGACY_UNPROVEN_EVENT = "attempt.legacy_unproven"
+_LEGACY_QUARANTINED_EVENT = "attempt.legacy_quarantined"
+_LEGACY_UNPROVEN_WARNING = "legacy-unproven"
+
+
+def _identity_value(value):
+    if value is None:
+        return None, True
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(isinstance(part, str) and part for part in value)):
+        return tuple(value), True
+    return None, False
+
+
+def _scope_identity_present(rec, attempt_id):
+    """Whether a runner record carries cgroup-scope identity bound to
+    this attempt. Unbound labels are not accepted: only the D-228 unit
+    name or a cgroup path containing that unit component is modern."""
+    if not isinstance(rec, dict):
+        return False
+    expected = f"sp-att-{attempt_id}"
+    unit_values = []
+    cgroup_values = []
+    unit_keys = ("scope_unit", "systemd_scope_unit", "scope_name",
+                 "unit", "unit_name", "systemd_unit", "cgroup_unit")
+    cgroup_keys = ("cgroup_path", "scope_cgroup_path",
+                   "cgroup_scope_path", "cgroup", "cgroup_dir",
+                   "scope_cgroup")
+
+    def collect(mapping):
+        for key in unit_keys:
+            unit_values.append(mapping.get(key))
+        for key in cgroup_keys:
+            cgroup_values.append(mapping.get(key))
+        for key in ("scope", "scope_proof", "cgroup_scope",
+                    "systemd_scope"):
+            nested = mapping.get(key)
+            if isinstance(nested, dict):
+                for nested_key in unit_keys + ("unit", "name"):
+                    unit_values.append(nested.get(nested_key))
+                for nested_key in cgroup_keys + ("path",):
+                    cgroup_values.append(nested.get(nested_key))
+
+    collect(rec)
+    bound = False
+    for unit in unit_values:
+        if unit is None:
+            continue
+        if (not isinstance(unit, str)
+                or unit not in {expected, expected + ".scope"}):
+            return False
+        bound = True
+    for path in cgroup_values:
+        if path is None:
+            continue
+        if not isinstance(path, str) or not path:
+            return False
+        parts = [part for part in os.path.normpath(path).split(os.sep)
+                 if part]
+        cgroupfs = parts[:3] == ["sys", "fs", "cgroup"]
+        systemd_control_group = bool(parts) and parts[0] in {
+            "user.slice", "system.slice"}
+        if not (cgroupfs or systemd_control_group):
+            return False
+        if expected not in parts and expected + ".scope" not in parts:
+            return False
+        bound = True
+    return bound
+
+
+def _read_json_object(path):
+    try:
+        with open(path) as f:
+            value = json.load(f)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as e:
+        return None, f"unreadable: {e}"
+    except (ValueError, TypeError) as e:
+        return None, f"malformed-json: {e}"
+    if not isinstance(value, dict):
+        return None, "malformed-json: root is not an object"
+    return value, None
+
+
+def _legacy_runner_evidence(runner, att):
+    """Strictly read coordinator-owned LocalRunner records. Malformed
+    JSON is ambiguity here, not the empty state runner._load uses for
+    ordinary first-start probing."""
+    errors = []
+    handle_records = []
+    evidence_records = []
+    state_path = getattr(runner, "state_path", None)
+    if isinstance(state_path, os.PathLike):
+        state_path = os.fspath(state_path)
+    if not isinstance(state_path, str) or not state_path:
+        return [], [], ["local-runner-state-path-unavailable"]
+    state, state_error = _read_json_object(state_path)
+    if state_error is not None:
+        errors.append(f"local-runner-state-{state_error}")
+    else:
+        handles = state.get("handles")
+        if not isinstance(handles, dict):
+            errors.append("local-runner-state-handles-malformed")
+        else:
+            matched = []
+            for handle, row in handles.items():
+                if (row if isinstance(row, dict) else {}).get(
+                        "attempt_id") == att["attempt_id"] \
+                        or handle == att["external_handle"]:
+                    matched.append((handle, row))
+            for handle, row in matched:
+                if not isinstance(row, dict):
+                    errors.append(f"handle {handle}: malformed")
+                    continue
+                if row.get("attempt_id") != att["attempt_id"]:
+                    errors.append(
+                        f"handle {handle}: attempt binding mismatch")
+                item = {"source": f"handle:{handle}", "record": row}
+                handle_records.append(item)
+                evidence_records.append(item)
+            if not handle_records:
+                errors.append("local-runner-handle-missing")
+            elif len(handle_records) > 1:
+                errors.append("local-runner-duplicate-handle-evidence")
+    for item in list(handle_records):
+        source = item["source"]
+        rec = item["record"]
+        proof_path = rec.get("exit_proof_path")
+        if proof_path is None:
+            continue
+        if not isinstance(proof_path, str) or not proof_path:
+            errors.append(f"{source}: invalid exit proof path")
+            continue
+        proof, proof_error = _read_json_object(proof_path)
+        if proof_error is not None:
+            if (proof_error == "missing"
+                    and _scope_identity_present(rec, att["attempt_id"])):
+                # D-228 scoped cancellation kills the supervisor via
+                # cgroup.kill before it can create the legacy exit-proof
+                # file; the scope observer validates termination instead.
+                continue
+            errors.append(f"{source}: exit-proof-{proof_error}")
+            continue
+        if proof.get("pid") != rec.get("pid"):
+            errors.append(f"{source}: exit proof pid mismatch")
+        if proof.get("complete") is not True:
+            errors.append(f"{source}: exit proof incomplete")
+        nonce_hash = rec.get("exit_proof_nonce_sha256")
+        nonce = proof.get("nonce")
+        if (not isinstance(nonce_hash, str) or not nonce_hash):
+            errors.append(f"{source}: exit proof nonce binding missing")
+        elif (not isinstance(nonce, str)
+                or hashlib.sha256(nonce.encode()).hexdigest()
+                != nonce_hash):
+            errors.append(f"{source}: exit proof nonce mismatch")
+        members = proof.get("members")
+        if members is not None:
+            evidence_records.append({
+                "source": source + ":exit-proof",
+                "record": {"tree_members": members}})
+    intent_path = os.path.join(
+        state_path + ".intents", f"{att['attempt_id']}.json")
+    intent, intent_error = _read_json_object(intent_path)
+    if intent_error not in (None, "missing"):
+        errors.append(f"local-runner-intent-{intent_error}")
+    elif intent is not None:
+        if intent.get("attempt_id") != att["attempt_id"]:
+            errors.append("local-runner-intent-attempt-mismatch")
+        evidence_records.append({"source": "start-intent",
+                                 "record": intent})
+    return handle_records, evidence_records, errors
+
+
+def _recorded_process(processes, pgids, errors, pid, identity, pgid,
+                      source):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        errors.append(f"{source}: invalid pid {pid!r}")
+        return
+    ident, valid_identity = _identity_value(identity)
+    if not valid_identity:
+        errors.append(f"{source}: malformed process identity")
+    prior = processes.setdefault(pid, {"identity": None,
+                                       "sources": []})
+    prior["sources"].append(source)
+    if ident is not None:
+        if prior["identity"] not in (None, ident):
+            errors.append(f"{source}: conflicting identity for pid {pid}")
+        prior["identity"] = ident
+    if pgid is not None:
+        if (not isinstance(pgid, int) or isinstance(pgid, bool)
+                or pgid <= 1):
+            errors.append(f"{source}: invalid pgid {pgid!r}")
+        else:
+            pgids.add(pgid)
+
+
+def _legacy_identity_evidence(evidence_records):
+    processes = {}
+    pgids = set()
+    errors = []
+    for item in evidence_records:
+        source = item["source"]
+        rec = item["record"]
+        if "pid" in rec or "proc_identity" in rec or "pgid" in rec:
+            _recorded_process(
+                processes, pgids, errors, rec.get("pid"),
+                rec.get("proc_identity"), rec.get("pgid"), source)
+        members = rec.get("tree_members")
+        if members is not None:
+            if not isinstance(members, dict):
+                errors.append(f"{source}: malformed tree members")
+                continue
+            for key, member in members.items():
+                member_source = f"{source}:tree:{key}"
+                try:
+                    pid = int(key)
+                except (TypeError, ValueError):
+                    errors.append(f"{member_source}: invalid pid key")
+                    continue
+                if not isinstance(member, dict):
+                    errors.append(f"{member_source}: malformed member")
+                    continue
+                _recorded_process(
+                    processes, pgids, errors, pid,
+                    member.get("identity"), member.get("pgid"),
+                    member_source)
+    return processes, pgids, errors
+
+
+def _scan_legacy_identity_evidence(evidence_records):
+    """Classify pre-cgroup evidence as live, ambiguous or merely
+    unproven. Scan emptiness is never a death proof: the unproven
+    result is a warning label, not trusted termination evidence."""
+    processes, pgids, errors = _legacy_identity_evidence(
+        evidence_records)
+    live = []
+    ambiguous = list(errors)
+    try:
+        table = _read_proc_table()
+    except Exception as e:
+        return {"classification": "ambiguous", "live": live,
+                "ambiguous": ambiguous + [f"/proc scan unavailable: {e}"]}
+    for pid, rec in processes.items():
+        current = table.get(pid)
+        if current is None or current.get("state") == "Z":
+            continue
+        ident = rec.get("identity")
+        if ident is not None and current.get("identity") == ident:
+            live.append(f"pid {pid} matches recorded boot/start identity")
+        elif ident is None:
+            ambiguous.append(
+                f"pid {pid} is live but has no recorded start identity")
+    for pgid in sorted(pgids):
+        members = [(pid, info) for pid, info in table.items()
+                   if info.get("pgid") == pgid
+                   and info.get("state") != "Z"]
+        if not members:
+            continue
+        matched = []
+        for pid, info in members:
+            rec = processes.get(pid)
+            if (rec is not None and rec.get("identity") is not None
+                    and rec["identity"] == info.get("identity")):
+                matched.append(pid)
+        if matched:
+            live.append(
+                f"pgid {pgid} contains identity-matched pid(s) {matched}")
+        else:
+            ambiguous.append(
+                f"recorded pgid {pgid} is occupied by unrecognized "
+                f"pid(s) {sorted(pid for pid, _ in members)}")
+    if getattr(table, "incomplete", False):
+        ambiguous.append("/proc scan incomplete: "
+                         + "; ".join(getattr(table, "errors", ())[:3]))
+    classification = ("live" if live else
+                      "ambiguous" if ambiguous else "unproven")
+    return {"classification": classification, "live": live,
+            "ambiguous": ambiguous}
+
+
+def _scope_material_present(rec):
+    """Whether a record carries any scope-shaped evidence, even malformed
+    or unbound. Such evidence must never be mistaken for a pre-cgroup row
+    nor silently accepted as modern merely because a label exists."""
+    if not isinstance(rec, dict):
+        return False
+    direct = ("scope_unit", "systemd_scope_unit", "scope_name", "unit",
+              "unit_name", "systemd_unit", "cgroup_unit", "cgroup_path",
+              "scope_cgroup_path", "cgroup_scope_path", "cgroup",
+              "cgroup_dir", "scope_cgroup", "scope_exit_proof")
+    if any(rec.get(key) is not None for key in direct):
+        return True
+    return any(rec.get(key) is not None
+               for key in ("scope", "scope_proof", "cgroup_scope",
+                           "systemd_scope"))
+
+
+def _scope_proof_values(rec):
+    values = []
+    if not isinstance(rec, dict):
+        return values
+    for key in ("scope_exit_proof", "tree_exit_proof"):
+        value = rec.get(key)
+        if value is not None:
+            values.append((key, value))
+    return values
+
+
+def _select_scope_evidence(handle_records, evidence_records, attempt_id):
+    """Choose the durable scope record to revalidate. Scope material in
+    any non-matching shape is evidence corruption/ambiguity, while a
+    scope that appears only in start-intent residue is incomplete because
+    the launched row's durable handle is the authoritative record."""
+    bound = []
+    errors = []
+    for item in evidence_records:
+        rec = item["record"]
+        material = _scope_material_present(rec)
+        is_bound = _scope_identity_present(rec, attempt_id)
+        if material and not is_bound:
+            errors.append(
+                f"{item['source']}: unbound or malformed scope identity")
+        if is_bound:
+            bound.append(item)
+    primary = None
+    if bound:
+        handle_bound = [item for item in bound
+                        if item["source"].startswith("handle:")]
+        if handle_bound:
+            primary = handle_bound[0]
+        else:
+            primary = bound[0]
+            errors.append(
+                f"{primary['source']}: scope evidence without durable handle")
+    return primary, errors
+
+
+def _runner_launch_intent_sample(runner, attempt_id):
+    """Identity sample of the runner's pre-spawn intent residue. Existence
+    alone is ambiguity for a terminal launched row; identity comparison
+    also catches creation/rewrite/removal during a recovery scan."""
+    state_path = getattr(runner, "state_path", None)
+    if isinstance(state_path, os.PathLike):
+        state_path = os.fspath(state_path)
+    if not isinstance(state_path, str) or not state_path:
+        return ("unavailable", None, None, None)
+    path = os.path.join(state_path + ".intents", f"{attempt_id}.json")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("error", None, None, None)
+    try:
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ("error", st.st_mtime_ns, st.st_ino, None)
+    return ("present", st.st_mtime_ns, st.st_ino, digest)
+
+
+def _launch_evidence_sample(conn, runner, attempt_id):
+    scheduler_sample = None
+    if conn is not None:
+        try:
+            scheduler_sample = _launch_intent_sample(conn, attempt_id)
+        except Exception:
+            scheduler_sample = _LAUNCH_INTENT_ERROR
+    try:
+        activity = _start_activity(attempt_id)
+    except Exception:
+        activity = ("error", "error")
+    return {"runner": _runner_launch_intent_sample(runner, attempt_id),
+            "scheduler": scheduler_sample,
+            "activity": activity}
+
+
+def _launch_completion_ambiguity(conn, evidence_records, attempt_id,
+                                 before, after):
+    """Evidence that a launcher may still create the recorded scope, or
+    that launch evidence changed while the scope was being revalidated.
+    A gone/empty scope is authoritative only after launch can no longer
+    land; residue and sample instability therefore both fail closed."""
+    reasons = []
+    if (any(item["source"] == "start-intent" for item in evidence_records)
+            or before["runner"] is not None or after["runner"] is not None):
+        reasons.append("runner start-intent residue")
+    for label, sample in (("before", before["scheduler"]),
+                          ("after", after["scheduler"])):
+        if sample is None:
+            continue
+        if sample == _LAUNCH_INTENT_ERROR:
+            reasons.append(f"scheduler launch intent malformed ({label})")
+        elif not (isinstance(sample, tuple) and len(sample) >= 1
+                  and _launch_intent_releasable(sample)):
+            reasons.append(
+                f"scheduler launch intent is unsettled ({label})")
+    for label, sample in (("before", before["activity"]),
+                          ("after", after["activity"])):
+        if not isinstance(sample, tuple) or len(sample) != 2:
+            reasons.append(f"start-activity evidence unavailable ({label})")
+        elif sample[1]:
+            reasons.append(f"runner start still in flight ({label})")
+    if before != after:
+        reasons.append("launch evidence changed during legacy recovery scan")
+    return reasons
+
+
+def _scope_observation(scope_item, attempt_id):
+    """Revalidate a recorded scope through the runner's D-228 interface.
+    Missing proof is recoverable when the kernel/systemd state itself is
+    empty or gone; an invalid proof label remains corrupt evidence and is
+    never upgraded by that observation."""
+    rec = dict(scope_item["record"])
+    rec.setdefault("attempt_id", attempt_id)
+    live = []
+    ambiguous = []
+    proofs = _scope_proof_values(rec)
+    for key, value in proofs:
+        try:
+            valid_proof = value in _SCOPE_PROOFS
+        except TypeError:
+            valid_proof = False
+        if not valid_proof:
+            ambiguous.append(
+                f"{scope_item['source']}: invalid scope proof {key}={value!r}")
+    try:
+        obs, info = _observe_scope_state(rec)
+    except Exception as e:
+        obs, info = "ambiguous", {"reason": f"scope observation error: {e}"}
+    if obs == "live":
+        live.append(f"{scope_item['source']}: scope cgroup is live")
+    elif obs == "ambiguous":
+        ambiguous.append(
+            f"{scope_item['source']}: scope state ambiguous: "
+            f"{info.get('reason') or info}")
+    elif obs not in ("empty", "gone"):
+        ambiguous.append(
+            f"{scope_item['source']}: unexpected scope observation {obs!r}")
+    return {"death_proven": obs in ("empty", "gone"),
+            "proof_present": bool(proofs),
+            "live": live, "ambiguous": ambiguous,
+            "observation": obs}
+
+
+def _classify_legacy_local_attempt(runner, att, *, conn=None):
+    launch_before = _launch_evidence_sample(conn, runner, att["attempt_id"])
+    handle_records, evidence_records, errors = \
+        _legacy_runner_evidence(runner, att)
+    scan = _scan_legacy_identity_evidence(evidence_records)
+    scan["ambiguous"] = errors + scan["ambiguous"]
+    scope_item, scope_errors = _select_scope_evidence(
+        handle_records, evidence_records, att["attempt_id"])
+    scan["ambiguous"] = scope_errors + scan["ambiguous"]
+    if handle_records and not any(
+            "pid" in item["record"] or "pgid" in item["record"]
+            or item["record"].get("tree_members")
+            or _scope_identity_present(item["record"], att["attempt_id"])
+            for item in handle_records):
+        scan["ambiguous"].append(
+            "local-runner-handle-process-evidence-missing")
+
+    scope_death_observation = False
+    if scope_item is not None:
+        scope = _scope_observation(scope_item, att["attempt_id"])
+        scan["live"].extend(scope["live"])
+        scan["ambiguous"].extend(scope["ambiguous"])
+        scope_death_observation = scope["death_proven"]
+    launch_after = _launch_evidence_sample(conn, runner, att["attempt_id"])
+    launch_ambiguity = _launch_completion_ambiguity(
+        conn, evidence_records, att["attempt_id"], launch_before, launch_after)
+    scan["ambiguous"].extend(launch_ambiguity)
+    # Empty/gone is a present-tense kernel/systemd proof. It is valid only
+    # when no launcher could still create the scope and the launch evidence
+    # stayed stable across the whole proc/cgroup revalidation window.
+    scope_death_proven = scope_death_observation and not launch_ambiguity
+
+    if scan["live"]:
+        scan["classification"] = "live"
+    elif scan["ambiguous"]:
+        scan["classification"] = "ambiguous"
+    elif scope_death_proven:
+        scan["classification"] = "modern"
+    elif scope_item is not None:
+        scan["classification"] = "ambiguous"
+        scan["ambiguous"].append("scope termination proof missing")
+    else:
+        scan["classification"] = "unproven"
+    return scan
+
+
+def _legacy_local_candidates(conn, project_id=None):
+    q = ("SELECT DISTINCT a.* FROM attempts a JOIN dispatch_intents d"
+         " ON d.attempt_id=a.attempt_id"
+         " WHERE a.backend='local' AND a.state IN"
+         " ('stopped','submitted','completed','failed','abandoned')"
+         " AND d.status='launched'")
+    args = ()
+    if project_id:
+        q += " AND a.project_id=?"
+        args = (project_id,)
+    return conn.execute(q + " ORDER BY a.created_at", args).fetchall()
+
+
+def _local_runner_for_recovery(conn, runners):
+    runner = runners.get("local") if runners is not None else None
+    if isinstance(getattr(runner, "state_path", None), (str, os.PathLike)):
+        return runner
+    data_dir = _data_dir(conn)
+    if not data_dir:
+        return None
+    return LocalRunner(os.path.join(data_dir, "local-runner.json"))
+
+
+def _legacy_event_exists(conn, attempt_id, kind):
+    return conn.execute(
+        "SELECT 1 FROM events WHERE attempt_id=? AND kind=? LIMIT 1",
+        (attempt_id, kind)).fetchone() is not None
+
+
+def _recover_legacy_local_attempts(conn, runners=None, *, now=None,
+                                   project_id=None):
+    """Re-check terminal pre-cgroup local attempts before capacity is
+    reused. Live recorded identity or ambiguous evidence quarantines and
+    re-binds only free slots; clean absence is explicitly labelled
+    legacy-unproven, never treated as termination proof."""
+
+    def inner():
+        report = {"legacy_quarantined": [], "legacy_unproven": [],
+                  "legacy_modern": [], "legacy_skipped": []}
+        rows = _legacy_local_candidates(conn, project_id=project_id)
+        if not rows:
+            return report
+        runner = _local_runner_for_recovery(conn, runners or {})
+        for att in rows:
+            try:
+                scan = _classify_legacy_local_attempt(runner, att, conn=conn)
+            except Exception as e:
+                scan = {"classification": "ambiguous", "live": [],
+                        "ambiguous": [f"legacy recovery error: {e}"]}
+            current = conn.execute(
+                "SELECT a.* FROM attempts a JOIN dispatch_intents d"
+                " ON d.attempt_id=a.attempt_id"
+                " WHERE a.attempt_id=? AND a.backend='local'"
+                " AND a.state IN ('stopped','submitted','completed',"
+                " 'failed','abandoned') AND d.status='launched'",
+                (att["attempt_id"],)).fetchone()
+            if current is None:
+                report["legacy_skipped"].append(att["attempt_id"])
+                continue
+            classification = scan["classification"]
+            if classification == "modern":
+                report["legacy_modern"].append(att["attempt_id"])
+                continue
+            if classification in ("live", "ambiguous"):
+                reason = ("live-identity" if classification == "live"
+                          else "ambiguous-evidence")
+                evidence = scan["live"] if classification == "live" \
+                    else scan["ambiguous"]
+                cur = conn.execute(
+                    "UPDATE attempts SET state='quarantined', updated_at=?"
+                    " WHERE attempt_id=? AND state IN"
+                    " ('stopped','submitted','completed','failed',"
+                    " 'abandoned')",
+                    (str(now), att["attempt_id"]))
+                if cur.rowcount == 0:
+                    report["legacy_skipped"].append(att["attempt_id"])
+                    continue
+                _ensure_quarantined_slots(conn, current)
+                record_event(
+                    conn, _LEGACY_QUARANTINED_EVENT, "coordinator",
+                    project_id=current["project_id"],
+                    attempt_id=current["attempt_id"],
+                    payload=json.dumps({
+                        "warning": f"legacy-{reason}-quarantined",
+                        "reason": reason,
+                        "message": "live or ambiguous pre-cgroup local "
+                                   "worker evidence; capacity stays held",
+                        "evidence": evidence[:5]}),
+                    now=now)
+                report["legacy_quarantined"].append(att["attempt_id"])
+            else:
+                if not _legacy_event_exists(
+                        conn, att["attempt_id"], _LEGACY_UNPROVEN_EVENT):
+                    record_event(
+                        conn, _LEGACY_UNPROVEN_EVENT, "coordinator",
+                        project_id=current["project_id"],
+                        attempt_id=current["attempt_id"],
+                        payload=json.dumps({
+                            "warning": _LEGACY_UNPROVEN_WARNING,
+                            "reason": "no-live-recorded-identity",
+                            "message": "stopped/released pre-cgroup local "
+                                       "worker termination is unproven"}),
+                        now=now)
+                report["legacy_unproven"].append(att["attempt_id"])
+        return report
+
+    if conn.in_transaction:
+        return inner()
+    with tx(conn):
+        return inner()
+
 
 def reserve(conn, task, *, min_assurance="none", now=None,
             runner_name=None, policy=None):
@@ -487,7 +1095,7 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     resolved once here and pinned into the durable selector (D-43/F7):
     the packet digest binds it and launch reads the stored value — the
     model is never re-resolved downstream."""
-    _restore_pending_quarantines(conn)
+    _restore_pending_quarantines(conn, now=now)
     selector = json.loads(task["account_selector"])
     account_id, reason = accounts.select_account(
         conn, selector, project_id=task["project_id"], role=task["role"],
@@ -1311,10 +1919,14 @@ def dispatch_pass(conn, project_id, runners: dict, *, now=None,
     """Dispatch eligible tasks of one project. With a single project the
     weighted fair share degenerates to plain task order, preserving the
     pre-M5 behavior. Returns {"launched": [...], "waiting": [...]}."""
-    return dispatch_pass_all(
+    out = dispatch_pass_all(
         conn, runners, now=now, policy=policy,
         project_ids=[project_id]).get(
             project_id, {"launched": [], "waiting": []})
+    legacy_warnings = _legacy_status_warnings(conn, project_id)
+    if legacy_warnings:
+        out["legacy_warnings"] = legacy_warnings
+    return out
 
 
 # Per-project cap buckets (policy.toml [projects.<id>].caps): task roles
@@ -2225,6 +2837,11 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     ids. Returns a small report."""
     report = {"reattached": [], "released": [], "quarantined": [],
               "mirror_errors": [], "defaults_applied": []}
+    legacy = _recover_legacy_local_attempts(
+        conn, runners, now=now, project_id=project_id)
+    report.update(legacy)
+    report["quarantined"].extend(legacy["legacy_quarantined"])
+    legacy_first_pass = set(legacy["legacy_quarantined"])
     q = ("SELECT attempt_id, runner FROM attempts WHERE (state IN"
          " ('reserved','quarantined')"
          " OR (state='running' AND external_handle IS NULL)"
@@ -2237,6 +2854,20 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
         args = (project_id,)
     rows = conn.execute(q, args).fetchall()
     for row in rows:
+        if row["attempt_id"] in legacy_first_pass:
+            continue
+        pre = conn.execute(
+            "SELECT backend, state FROM attempts WHERE attempt_id=?",
+            (row["attempt_id"],)).fetchone()
+        if (pre is not None and pre["backend"] == "local"
+                and pre["state"] == "quarantined"
+                and _legacy_event_exists(
+                    conn, row["attempt_id"], _LEGACY_QUARANTINED_EVENT)):
+            # A pre-cgroup row has no restart-time evidence that can
+            # prove whole-tree death. Once legacy recovery quarantines
+            # it, the ordinary probe/cancel path must not release the
+            # hold on the strength of scan-based proof artifacts.
+            continue
         runner = runners.get(row["runner"] or "fake")
         handle_for = getattr(runner, "handle_for", None)
         # D-146 fence-before-probe: FIRST mark the row reconciling by
@@ -2565,6 +3196,41 @@ def release_slots(conn, attempt_id):
         (attempt_id,))
 
 
+def _legacy_status_warnings(conn, project_id=None):
+    q = ("SELECT e.event_id, e.attempt_id, e.kind, e.payload, a.state"
+         " FROM events e JOIN attempts a ON a.attempt_id=e.attempt_id"
+         " WHERE e.kind IN (?, ?)")
+    args = [_LEGACY_UNPROVEN_EVENT, _LEGACY_QUARANTINED_EVENT]
+    if project_id:
+        q += " AND e.project_id=?"
+        args.append(project_id)
+    latest = {}
+    for row in conn.execute(q + " ORDER BY e.event_id", args):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        latest[row["attempt_id"]] = (row, payload)
+    warnings = []
+    for attempt_id, (row, payload) in latest.items():
+        if (row["kind"] == _LEGACY_QUARANTINED_EVENT
+                and row["state"] != "quarantined"):
+            continue
+        warning = payload.get("warning") or (
+            _LEGACY_UNPROVEN_WARNING
+            if row["kind"] == _LEGACY_UNPROVEN_EVENT
+            else "legacy-local-attempt-quarantined")
+        warnings.append({
+            "attempt_id": attempt_id,
+            "warning": warning,
+            "message": payload.get("message") or (
+                "pre-cgroup local worker termination is unproven"),
+            "event": row["kind"]})
+    return sorted(warnings, key=lambda item: item["attempt_id"])
+
+
 def status(conn, project_id=None):
     q = "SELECT * FROM attempts"
     args = ()
@@ -2575,9 +3241,21 @@ def status(conn, project_id=None):
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE project_id=? ORDER BY task_id",
         (project_id,)).fetchall() if project_id else []
+    legacy_warnings = _legacy_status_warnings(conn, project_id)
+    warning_by_attempt = {w["attempt_id"]: w for w in legacy_warnings}
+    attempt_rows = []
+    for row in attempts:
+        item = dict(row)
+        warning = warning_by_attempt.get(row["attempt_id"])
+        if warning is not None:
+            item["legacy_warning"] = warning["warning"]
+            item["legacy_unproven"] = (
+                warning["warning"] == _LEGACY_UNPROVEN_WARNING)
+        attempt_rows.append(item)
     return {
         "tasks": [dict(t) for t in tasks],
-        "attempts": [dict(a) for a in attempts],
+        "attempts": attempt_rows,
+        "legacy_warnings": legacy_warnings,
         "worker_slots_free": conn.execute(
             "SELECT COUNT(*) FROM worker_slots WHERE attempt_id IS NULL"
         ).fetchone()[0],
@@ -2687,18 +3365,21 @@ def _required_slot_missing(conn, att):
                 (att["attempt_id"],)).fetchone() is None)
 
 
-def _restore_pending_quarantines(conn):
+def _restore_pending_quarantines(conn, now=None):
     """INTEG-F3: re-hold reservations whose slots were stripped while
-    their launch fate was still ambiguous. If handoff/revoke cleared
-    the slot rows of a 'stopped'/'quarantined' attempt whose dispatch
-    intent is still pending — or of a 'quarantined' attempt whose
-    intent already launched, where the unresolved child keeps its
-    holds (D-139/F8) — the next reserve() restores the hold before
-    selecting any account: the child may exist, so the slots stay
-    held until reconcile proves otherwise. A 'stopped' attempt with a
-    launched intent stays excluded — its release was already
-    evidence-verified. D-139: a planning role attempt re-binds BOTH
-    its account and its worker hold."""
+    their launch fate was still ambiguous. Before any account is
+    selected, pre-cgroup stopped/launched local rows are re-checked
+    under D-228/AC-L1; modern scope-bearing rows remain excluded here
+    because their release required cgroup termination evidence. If
+    handoff/revoke cleared the slot rows of a 'stopped'/'quarantined'
+    attempt whose dispatch intent is still pending — or of a
+    'quarantined' attempt whose intent already launched, where the
+    unresolved child keeps its holds (D-139/F8) — the next reserve()
+    restores the hold before selecting any account: the child may
+    exist, so the slots stay held until reconcile proves otherwise.
+    D-139: a planning role attempt re-binds BOTH its account and its
+    worker hold."""
+    _recover_legacy_local_attempts(conn, now=now)
     rows = conn.execute(
         "SELECT a.* FROM attempts a JOIN dispatch_intents d"
         " ON d.attempt_id=a.attempt_id"

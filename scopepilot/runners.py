@@ -10,6 +10,7 @@ import shutil
 import secrets
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,17 @@ class IntentStore:
 
     def exists(self, attempt_id):
         return os.path.exists(self._path(attempt_id))
+
+    def read(self, attempt_id):
+        path = self._path(attempt_id)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None
+        if not isinstance(data, dict):
+            raise ValueError(f"intent record is not an object: {path}")
+        return data
 
     def write(self, attempt_id, kind, extra=None):
         rec = {"attempt_id": attempt_id, "kind": kind}
@@ -733,8 +745,11 @@ if cancel_requested or os.path.exists(cancel_path):
     write_exit_proof("prelaunch-no-popen-v1")
     sys.exit(91)
 
+worker_env = {k: os.environ[k]
+              for k in ("PATH", "HOME", "TERM", "SCOPEPILOT_PACKET")
+              if k in os.environ}
 proc = subprocess.Popen(sys.argv[6:], cwd=json.loads(sys.argv[1]),
-                        stdin=subprocess.DEVNULL,
+                        env=worker_env, stdin=subprocess.DEVNULL,
                         stdout=2, stderr=2, close_fds=True)
 
 def read_start(pid):
@@ -925,6 +940,334 @@ def _resolve_launcher_executable(exe, path_value):
     return resolved
 
 
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_SCOPE_UNIT_PREFIX = "sp-att-"
+_SCOPE_PROOFS = frozenset({"cgroup-procs-empty-v1", "systemd-unit-gone-v1"})
+
+
+class _ScopeNotCreatedError(RuntimeError):
+    """Raised when systemd-run exited before any transient scope existed."""
+
+
+class _AmbiguousScopeError(RuntimeError):
+    """Raised when scope creation or state cannot be safely verified."""
+
+
+def _scope_unit_name(attempt_id: str) -> str:
+    if not isinstance(attempt_id, str) or not _IDENT.match(attempt_id):
+        raise RuntimeError(
+            f"local scope: invalid attempt_id for unit name: {attempt_id!r}")
+    return f"{_SCOPE_UNIT_PREFIX}{attempt_id}.scope"
+
+
+def _resolve_host_binary(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise RuntimeError(f"local scope: {name} not found on PATH")
+    resolved = os.path.realpath(path)
+    if not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+        raise RuntimeError(f"local scope: {name} is not executable: {path!r}")
+    return resolved
+
+
+def _read_proc_cgroup_path(pid: int):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    rel = line.split("::", 1)[1].strip()
+                    return rel if rel.startswith("/") else None
+    except OSError:
+        return None
+    return None
+
+
+def _normalize_bound_cgroup_path(raw_cg: str, expected_unit: str) -> str:
+    if not isinstance(raw_cg, str) or not raw_cg.strip():
+        raise ValueError("cgroup_path is empty")
+    raw_cg = raw_cg.strip()
+    root = os.path.normpath(_CGROUP_ROOT)
+    if raw_cg == root or raw_cg.startswith(root + os.sep):
+        cg_fs = os.path.normpath(raw_cg)
+    elif raw_cg.startswith("/") and not raw_cg.startswith("/sys/"):
+        cg_fs = os.path.normpath(root + raw_cg)
+    else:
+        raise ValueError(f"unbound cgroup_path: {raw_cg!r}")
+    if not cg_fs.startswith(root + os.sep):
+        raise ValueError(f"cgroup_path outside cgroup root: {cg_fs!r}")
+    stem = expected_unit[:-len(".scope")]
+    if os.path.basename(cg_fs) not in (expected_unit, stem):
+        raise ValueError(
+            f"cgroup_path {cg_fs!r} does not match unit {expected_unit!r}")
+    return cg_fs
+
+
+def _validate_bound_scope_record(h: dict):
+    """Validate that scope metadata in a handle/intent is strictly bound to
+    its attempt_id and cgroup root. Unbound/mismatched records fail closed."""
+    if not isinstance(h, dict):
+        raise ValueError("handle record is not a dict")
+    attempt_id = h.get("attempt_id")
+    expected_unit = _scope_unit_name(attempt_id)
+    raw_unit = h.get("scope_unit")
+    if raw_unit is not None:
+        if not isinstance(raw_unit, str) or not raw_unit.strip():
+            raise ValueError(f"invalid scope_unit: {raw_unit!r}")
+        norm_unit = raw_unit.strip()
+        if not norm_unit.endswith(".scope"):
+            norm_unit += ".scope"
+        if norm_unit != expected_unit:
+            raise ValueError(
+                f"scope_unit {raw_unit!r} != {expected_unit!r}")
+    raw_cg = h.get("cgroup_path")
+    cg_fs = (_normalize_bound_cgroup_path(raw_cg, expected_unit)
+             if raw_cg is not None else None)
+    if raw_unit is None and cg_fs is None:
+        raise ValueError("missing scope_unit and cgroup_path")
+    return expected_unit, cg_fs
+
+
+def _has_scope_identity(h: dict) -> bool:
+    return isinstance(h, dict) and any(
+        k in h for k in ("scope_unit", "cgroup_path", "scope_exit_proof"))
+
+
+def _systemd_show_unit(unit: str, *, timeout: float = 5.0) -> dict:
+    try:
+        systemctl = _resolve_host_binary("systemctl")
+    except RuntimeError as e:
+        return {"ok": False, "error": str(e)}
+    try:
+        proc = subprocess.run(
+            [systemctl, "--user", "show", unit,
+             "--property=Id,LoadState,ActiveState,SubState,"
+             "ControlGroup,InvocationID"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"ok": False, "error": str(e)}
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return {"ok": False, "error": detail}
+    props = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    if ("LoadState" not in props or "ActiveState" not in props
+            or props.get("Id") not in (None, "", unit)):
+        return {"ok": False,
+                "error": f"malformed systemctl show output for {unit}"}
+    props["ok"] = True
+    return props
+
+
+def _systemd_kill_unit(unit: str, *, sig: str = "SIGKILL",
+                       timeout: float = 5.0):
+    try:
+        systemctl = _resolve_host_binary("systemctl")
+    except RuntimeError as e:
+        return False, str(e)
+    try:
+        proc = subprocess.run(
+            [systemctl, "--user", "kill", f"--signal={sig}", unit],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, str(e)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return False, detail
+    return True, ""
+
+
+def _read_cgroup_dir_state(cg_fs: str, expected_inode=None) -> dict:
+    """Read kernel cgroup v2 directory liveness and PIDs. Any unreadable or
+    malformed file or inode mismatch returns an error (fail closed)."""
+    try:
+        st = os.stat(cg_fs)
+    except FileNotFoundError:
+        return {"exists": False}
+    except OSError as e:
+        return {"exists": None, "error": f"stat {cg_fs}: {e}"}
+    if not stat.S_ISDIR(st.st_mode):
+        return {"exists": None, "error": f"cgroup path is not a dir: {cg_fs}"}
+    if expected_inode is not None:
+        try:
+            exp = list(expected_inode)
+        except TypeError:
+            return {"exists": True, "inode_mismatch": True,
+                    "error": "invalid recorded cgroup_inode"}
+        if len(exp) != 2 or exp != [st.st_dev, st.st_ino]:
+            return {
+                "exists": True, "inode_mismatch": True,
+                "error": f"cgroup inode mismatch: expected {exp}, "
+                         f"got {[st.st_dev, st.st_ino]}"}
+    pids = []
+    stack = [cg_fs]
+    while stack:
+        cur = stack.pop()
+        procs_path = os.path.join(cur, "cgroup.procs")
+        try:
+            with open(procs_path) as f:
+                raw = f.read()
+        except FileNotFoundError:
+            if cur == cg_fs:
+                return {"exists": False}
+            continue
+        except OSError as e:
+            return {"exists": True, "error": f"read {procs_path}: {e}"}
+        for tok in raw.split():
+            if not tok.isdigit() or int(tok) <= 0:
+                return {"exists": True,
+                        "error": f"malformed cgroup.procs token {tok!r}"}
+            pids.append(int(tok))
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except FileNotFoundError:
+            if cur == cg_fs:
+                return {"exists": False}
+        except OSError as e:
+            return {"exists": True, "error": f"scan {cur}: {e}"}
+
+    populated = None
+    events_path = os.path.join(cg_fs, "cgroup.events")
+    try:
+        with open(events_path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "populated":
+                    if parts[1] in ("0", "1"):
+                        populated = (parts[1] == "1")
+                    else:
+                        return {"exists": True,
+                                "error": f"malformed cgroup.events: {line!r}"}
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return {"exists": True, "error": f"read {events_path}: {e}"}
+    return {"exists": True, "pids": sorted(set(pids)), "populated": populated}
+
+
+def _write_cgroup_kill(cg_fs: str, *, expected_inode=None) -> None:
+    if expected_inode is not None:
+        st = os.stat(cg_fs)
+        if list(expected_inode) != [st.st_dev, st.st_ino]:
+            raise RuntimeError(
+                "refusing cgroup.kill on mismatched cgroup inode")
+    kill_path = os.path.join(cg_fs, "cgroup.kill")
+    with open(kill_path, "w") as f:
+        f.write("1\n")
+
+
+def _observe_scope_state(h: dict):
+    """Authoritative D-228 scope observation:
+    - ('live', info): processes still live in the scope's cgroup
+    - ('empty', info): verified cgroup dir exists with empty cgroup.procs
+      (and populated=0) and no unit identity conflict
+    - ('gone', info): cgroup dir absent and systemd confirms unit gone
+    - ('ambiguous', info): any error, unreadable cgroup, missing systemd
+      confirmation, or unit/inode identity mismatch."""
+    try:
+        unit, cg_fs = _validate_bound_scope_record(h)
+    except (ValueError, RuntimeError) as e:
+        return "ambiguous", {"reason": str(e), "identity_mismatch": True}
+
+    expected_inode = h.get("cgroup_inode")
+    expected_inv = h.get("scope_invocation_id")
+
+    if cg_fs is not None:
+        cg = _read_cgroup_dir_state(cg_fs, expected_inode=expected_inode)
+        if cg.get("inode_mismatch"):
+            return "ambiguous", {"reason": cg["error"],
+                                 "identity_mismatch": True}
+        if cg.get("error"):
+            return "ambiguous", {"reason": cg["error"]}
+        if cg.get("exists") is True:
+            if cg["pids"] or cg.get("populated") is True:
+                return "live", {"pids": cg["pids"],
+                                "populated": cg.get("populated")}
+            show = _systemd_show_unit(unit)
+            if not show.get("ok"):
+                return "ambiguous", {
+                    "reason": show.get("error") or "systemctl show failed"}
+            ac = show.get("ActiveState", "")
+            ls = show.get("LoadState", "")
+            sub = show.get("SubState", "")
+            inv = show.get("InvocationID", "")
+            live_cg = show.get("ControlGroup", "")
+            if (expected_inv and inv and inv != expected_inv
+                    and ac in ("active", "activating", "deactivating",
+                               "reloading")):
+                return "ambiguous", {
+                    "reason": "scope InvocationID mismatch",
+                    "identity_mismatch": True}
+            if live_cg:
+                try:
+                    live_cg_fs = _normalize_bound_cgroup_path(live_cg, unit)
+                except ValueError as e:
+                    return "ambiguous", {
+                        "reason": str(e), "identity_mismatch": True}
+                if live_cg_fs != cg_fs:
+                    return "ambiguous", {
+                        "reason": f"ControlGroup mismatch: {live_cg_fs}",
+                        "identity_mismatch": True}
+            return "empty", {"load_state": ls, "active_state": ac,
+                             "sub_state": sub}
+
+    show = _systemd_show_unit(unit)
+    if not show.get("ok"):
+        return "ambiguous", {
+            "reason": show.get("error") or "systemctl show failed"}
+    ls = show.get("LoadState", "")
+    ac = show.get("ActiveState", "")
+    sub = show.get("SubState", "")
+    live_cg = show.get("ControlGroup", "")
+    inv = show.get("InvocationID", "")
+    if expected_inv and inv and inv != expected_inv and ls != "not-found":
+        return "ambiguous", {
+            "reason": "scope InvocationID mismatch",
+            "identity_mismatch": True}
+    if live_cg:
+        try:
+            live_cg_fs = _normalize_bound_cgroup_path(live_cg, unit)
+        except ValueError as e:
+            return "ambiguous", {"reason": str(e), "identity_mismatch": True}
+        if cg_fs is not None and live_cg_fs != cg_fs:
+            return "ambiguous", {
+                "reason": f"ControlGroup mismatch: {live_cg_fs}",
+                "identity_mismatch": True}
+        cg_live = _read_cgroup_dir_state(
+            live_cg_fs, expected_inode=expected_inode)
+        if cg_live.get("inode_mismatch"):
+            return "ambiguous", {"reason": cg_live["error"],
+                                 "identity_mismatch": True}
+        if cg_live.get("error"):
+            return "ambiguous", {"reason": cg_live["error"]}
+        if cg_live.get("exists") is True:
+            if cg_live["pids"] or cg_live.get("populated") is True:
+                return "live", {"pids": cg_live["pids"],
+                                "populated": cg_live.get("populated")}
+            return "empty", {"load_state": ls, "active_state": ac,
+                             "sub_state": sub}
+        if ac in ("active", "activating", "deactivating", "reloading"):
+            return "ambiguous", {
+                "reason": f"unit {ac}/{sub} while cgroup missing"}
+    if ls == "not-found" and ac == "inactive" and not live_cg:
+        return "gone", {"load_state": ls, "active_state": ac,
+                        "sub_state": sub}
+    if (ls == "loaded" and ac in ("inactive", "failed")
+            and sub in ("dead", "failed", "") and not live_cg):
+        return "gone", {"load_state": ls, "active_state": ac,
+                        "sub_state": sub}
+    return "ambiguous", {
+        "reason": f"unexpected systemd state LoadState={ls!r} "
+                  f"ActiveState={ac!r} SubState={sub!r}"}
+
+
 class LocalRunner:
     """Runs an enrolled localhost CLI (backend 'local'). The account's
     `launcher` is an argv template; `{packet}` inside an argument is
@@ -932,16 +1275,18 @@ class LocalRunner:
     summary only when the packet carries none), `{packet_file}` by a
     JSON file holding that same prompt plus the packet, and the child
     is spawned in `packet['cwd']` when the packet provides one. The
-    full packet JSON is always passed as SCOPEPILOT_PACKET. Pids are
-    tracked on disk for reconciliation.
+    full packet JSON is always passed as SCOPEPILOT_PACKET. Pids and
+    D-228 transient systemd user scope identity are tracked on disk for
+    reconciliation.
 
-    M17: local workers run in a bubblewrap mount sandbox. The host root
-    is read-only, HOME and /tmp are private tmpfses, and only the
-    account's declared paths plus the attempt workdir/inbox are re-exposed
-    from the host. Worker output is appended to <data>/logs/<attempt>.log.
-    The sandboxed worker is parented to a detached supervisor, not the
-    coordinator, so --die-with-parent remains enforced without making a
-    short-lived CLI coordinator the worker's lifetime boundary.
+    M17/M22: local workers run in a bubblewrap mount sandbox inside a
+    dedicated transient cgroup v2 user scope (`sp-att-<attempt-id>.scope`).
+    The host root is read-only, /tmp, /run/user, HOME, and repos are
+    masked with tmpfses, and only the account's declared paths plus the
+    attempt workdir/inbox are re-exposed from the host. Worker output is
+    appended to <data>/logs/<attempt>.log. Cancellation writes 1 to
+    <cgroup>/cgroup.kill (fallback systemctl --user kill) and verifies
+    termination solely via empty cgroup.procs or unit gone.
     """
 
     name = "local"
@@ -950,6 +1295,20 @@ class LocalRunner:
         self.state_path = state_path
         self._intents = IntentStore(state_path + ".intents")
         self.data_dir = os.path.dirname(os.path.abspath(state_path)) or "."
+        self._lock_path = state_path + ".lock"
+        self._procs = {}
+
+    @contextlib.contextmanager
+    def _state_lock(self):
+        d = os.path.dirname(os.path.abspath(self.state_path)) or "."
+        _makedirs_durable(d)
+        with open(self._lock_path, "a") as f:
+            os.chmod(self._lock_path, 0o600)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     def _prompt(self, packet: dict) -> str:
         return (f"Task {packet.get('task_id', '?')} "
@@ -1102,6 +1461,12 @@ class LocalRunner:
         repos = os.path.join(self.data_dir, "repos")
         if os.path.isdir(repos):
             argv += ["--tmpfs", repos]
+        run_user_tmpfs = os.path.isdir("/run/user")
+        if run_user_tmpfs:
+            # Hide host user runtime sockets (/run/user/<uid>/bus, systemd,
+            # keyring) so AF_UNIX connect() cannot reach systemd --user to
+            # escape the attempt's cgroup v2 scope (D-228 / AC-S1).
+            argv += ["--tmpfs", "/run/user"]
         home_tmpfs = os.path.realpath(home) != os.path.realpath("/tmp")
         if home_tmpfs:
             argv += ["--tmpfs", home]
@@ -1148,20 +1513,105 @@ class LocalRunner:
             # itself is read-only, while the non-recursive remount leaves
             # declared rw children and the attempt mounts writable.
             argv += ["--remount-ro", home]
+        if run_user_tmpfs and not self._covered("/run/user", bound_rw):
+            argv += ["--remount-ro", "/run/user"]
         argv += ["--die-with-parent", "--new-session"]
         if cwd_present:
             argv += ["--chdir", os.path.realpath(cwd)]
         argv.append("--")
         return argv
 
+    scope_start_timeout = 10.0
+
+    @staticmethod
+    def _await_scope_entry(proc, attempt_id, scope_unit, *, timeout=10.0):
+        """Wait until `systemd-run` has placed `proc.pid` into the bound
+        transient user scope and return its cgroup/unit launch identity.
+        Raises _ScopeNotCreatedError when non-creation is proven, or
+        _AmbiguousScopeError on collision, timeout, or systemd error."""
+        deadline = time.monotonic() + timeout
+        while True:
+            rel_path = _read_proc_cgroup_path(proc.pid)
+            if rel_path and os.path.basename(rel_path) == scope_unit:
+                try:
+                    cg_fs = _normalize_bound_cgroup_path(rel_path, scope_unit)
+                except ValueError as e:
+                    raise _AmbiguousScopeError(str(e)) from e
+                if (os.path.isdir(cg_fs)
+                        and os.path.exists(os.path.join(cg_fs, "cgroup.procs"))):
+                    try:
+                        st = os.stat(cg_fs)
+                        cg_inode = [st.st_dev, st.st_ino]
+                    except OSError as e:
+                        err = _AmbiguousScopeError(
+                            f"stat {cg_fs} failed: {e}")
+                        err.partial_scope = {
+                            "scope_unit": scope_unit, "cgroup_path": cg_fs}
+                        raise err from e
+                    show = _systemd_show_unit(scope_unit)
+                    if not show.get("ok"):
+                        err = _AmbiguousScopeError(
+                            show.get("error") or "systemctl show failed")
+                        err.partial_scope = {
+                            "scope_unit": scope_unit, "cgroup_path": cg_fs,
+                            "cgroup_inode": cg_inode}
+                        raise err
+                    live_cg = show.get("ControlGroup", "")
+                    if live_cg:
+                        try:
+                            show_cg = _normalize_bound_cgroup_path(
+                                live_cg, scope_unit)
+                        except ValueError as e:
+                            err = _AmbiguousScopeError(str(e))
+                            err.partial_scope = {
+                                "scope_unit": scope_unit,
+                                "cgroup_path": cg_fs,
+                                "cgroup_inode": cg_inode}
+                            raise err from e
+                        if show_cg != cg_fs:
+                            err = _AmbiguousScopeError(
+                                f"ControlGroup mismatch: {show_cg} != {cg_fs}")
+                            err.partial_scope = {
+                                "scope_unit": scope_unit,
+                                "cgroup_path": cg_fs,
+                                "cgroup_inode": cg_inode}
+                            raise err
+                    inv_id = show.get("InvocationID") or None
+                    return {
+                        "scope_unit": scope_unit,
+                        "cgroup_path": cg_fs,
+                        "cgroup_inode": cg_inode,
+                        "scope_invocation_id": inv_id,
+                    }
+            if proc.poll() is not None:
+                show = _systemd_show_unit(scope_unit)
+                if not show.get("ok"):
+                    raise _AmbiguousScopeError(
+                        f"systemd-run exited {proc.returncode}; "
+                        f"systemctl show failed: {show.get('error')}")
+                if (show.get("LoadState") == "not-found"
+                        and show.get("ActiveState") == "inactive"
+                        and not show.get("ControlGroup")):
+                    raise _ScopeNotCreatedError(
+                        f"systemd-run exited {proc.returncode} without "
+                        f"creating scope {scope_unit}")
+                raise _AmbiguousScopeError(
+                    f"scope {scope_unit} already loaded or active "
+                    f"(LoadState={show.get('LoadState')!r}, "
+                    f"ActiveState={show.get('ActiveState')!r})")
+            if time.monotonic() >= deadline:
+                raise _AmbiguousScopeError(
+                    f"timed out waiting for {scope_unit} cgroup entry")
+            time.sleep(0.01)
+
     @staticmethod
     def _authorize_launch(launch_w, cancel_path):
         """Authorize exactly one supervisor worker Popen through the
         coordinator-visible launch gate. A cancellation marker already
         present before activation refuses the launch; if the marker appears
-        after the byte is written, termination is handled by the supervisor
-        containment proof rather than by pretending activation can be
-        recalled."""
+        after the byte is written, termination is handled by the cgroup
+        scope and supervisor containment rather than by pretending
+        activation can be recalled."""
         if os.path.exists(cancel_path):
             raise RuntimeError(
                 "local launch cancelled before worker start")
@@ -1180,10 +1630,20 @@ class LocalRunner:
 
     def start(self, packet: dict) -> str:
         attempt_id = packet["attempt_id"]
-        # AC-S3: durable intent BEFORE any spawn — a crash between this
-        # write and the durable handle leaves residue probe() must read
-        # as 'unknown', never 'never'
-        self._intents.write(attempt_id, "local")
+        scope_unit = _scope_unit_name(attempt_id)
+        scope_unit_arg = scope_unit[:-len(".scope")]
+        handle = f"local-{attempt_id}"
+        with self._state_lock():
+            existing = self._load().get("handles", {})
+            if handle in existing or self._intents.exists(attempt_id):
+                raise RuntimeError(
+                    f"local scope reuse refused: {handle!r} already has "
+                    f"persisted launch state")
+        # AC-S3 / D-228: durable intent BEFORE any spawn — records the
+        # bound scope unit first so a crash between this write and the
+        # durable handle leaves residue probe() must read as 'unknown'.
+        self._intents.write(
+            attempt_id, "local", extra={"scope_unit": scope_unit})
         log_fd = None
         proof_r = None
         proof_path = None
@@ -1217,6 +1677,17 @@ class LocalRunner:
                 self._record_sandbox_disabled(
                     packet,
                     "operator override" if bwrap else "bwrap not found")
+            systemd_run = _resolve_host_binary("systemd-run")
+            _resolve_host_binary("systemctl")
+            cg_root = os.path.normpath(_CGROUP_ROOT)
+            if not os.path.isdir(cg_root):
+                raise RuntimeError(
+                    f"local scope: cgroup root missing: {cg_root}")
+            if (cg_root == "/sys/fs/cgroup"
+                    and not os.path.exists(
+                        os.path.join(cg_root, "cgroup.controllers"))):
+                raise RuntimeError(
+                    "local scope: cgroup v2 unified hierarchy required")
             controlled_roots = []
             if cwd_present:
                 controlled_roots.append(os.path.realpath(cwd))
@@ -1256,6 +1727,10 @@ class LocalRunner:
                     bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
                     inbox=inbox, env=env, packet_file=packet_file,
                     sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
+            systemd_env = dict(env)
+            for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                if key in os.environ:
+                    systemd_env[key] = os.environ[key]
             log_fd = self._open_log(attempt_id)
             proof_dir = os.path.join(self.data_dir, "local-exit")
             # Crash loss of this post-exit evidence is fail-closed ambiguity;
@@ -1308,14 +1783,18 @@ class LocalRunner:
                     pass
             self._intents.clear(attempt_id)
             raise
+        sup_argv = [
+            sys.executable, "-I", "-S", "-c",
+            _LOCAL_SUPERVISOR_SCRIPT,
+            json.dumps(cwd if cwd_present else None), proof_path,
+            str(proof_r), str(launch_r), cancel_path] + argv
+        cmd = [
+            systemd_run, "--user", "--scope", "--quiet",
+            "--unit", scope_unit_arg, "--"] + sup_argv
         try:
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-c",
-                     _LOCAL_SUPERVISOR_SCRIPT,
-                     json.dumps(cwd if cwd_present else None), proof_path,
-                     str(proof_r), str(launch_r), cancel_path] + argv,
-                    env=env, stdin=subprocess.DEVNULL,
+                    cmd, env=systemd_env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=log_fd,
                     start_new_session=True, close_fds=True,
                     pass_fds=(proof_r, launch_r))
@@ -1363,9 +1842,46 @@ class LocalRunner:
             os.close(log_fd)
         except OSError:
             pass
-        # the child exists: re-bind the intent with its pid/identity so
-        # residue from a crash before the durable handle identifies the
-        # orphan without making a numerically reused pid signalable
+
+        proof_nonce_sha256 = hashlib.sha256(proof_nonce.encode()).hexdigest()
+        try:
+            scope_meta = self._await_scope_entry(
+                proc, attempt_id, scope_unit,
+                timeout=self.scope_start_timeout)
+        except _ScopeNotCreatedError:
+            for fd in (launch_r, launch_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._intents.clear(attempt_id)
+            raise
+        except Exception as e:
+            partial = getattr(e, "partial_scope", None)
+            if isinstance(partial, dict):
+                try:
+                    self._intents.write(
+                        attempt_id, "local",
+                        extra={
+                            **partial, "pid": proc.pid,
+                            "cancel_path": cancel_path,
+                            "exit_proof_path": proof_path,
+                            "exit_proof_nonce_sha256": proof_nonce_sha256})
+                except Exception:
+                    pass
+            for fd in (launch_r, launch_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            raise
+
+        # the supervisor is inside the transient cgroup scope and still
+        # blocked at the pre-exec launch gate: durably record scope/cgroup
+        # + pid identity in the intent BEFORE saving the handle and BEFORE
+        # authorizing payload exec (D-228 / AC-C1).
         ident = _proc_identity(proc.pid)
         try:
             pgid = os.getpgid(proc.pid)
@@ -1375,24 +1891,46 @@ class LocalRunner:
             sid = os.getsid(proc.pid)
         except OSError:
             sid = None
-        self._intents.update(
+        self._intents.write(
             attempt_id, "local",
-            extra={"pid": proc.pid,
-                   "proc_identity": list(ident) if ident else None,
-                   "pgid": pgid, "sid": sid})
-        handle = f"local-{attempt_id}"
-        state = self._load()
-        state["handles"][handle] = {
-            "attempt_id": attempt_id, "pid": proc.pid,
-            "proc_identity": list(ident) if ident else None,
-            "pgid": pgid, "sid": sid,
-            "exit_proof_path": proof_path,
-            "exit_proof_nonce_sha256": hashlib.sha256(
-                proof_nonce.encode()).hexdigest(),
-            "cancel_path": cancel_path,
-            "launch_authorized": False,
-            "status": "starting"}
-        self._save(state)
+            extra={
+                "pid": proc.pid,
+                "proc_identity": list(ident) if ident else None,
+                "pgid": pgid, "sid": sid,
+                "scope_unit": scope_meta["scope_unit"],
+                "cgroup_path": scope_meta["cgroup_path"],
+                "cgroup_inode": scope_meta["cgroup_inode"],
+                "scope_invocation_id": scope_meta.get("scope_invocation_id"),
+                "cancel_path": cancel_path,
+                "exit_proof_path": proof_path,
+                "exit_proof_nonce_sha256": proof_nonce_sha256})
+        self._procs[handle] = proc
+        with self._state_lock():
+            state = self._load()
+            if handle in state["handles"]:
+                for fd in (launch_r, launch_w):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                raise RuntimeError(
+                    f"local scope reuse refused: {handle!r} appeared "
+                    f"during launch")
+            state["handles"][handle] = {
+                "attempt_id": attempt_id, "pid": proc.pid,
+                "proc_identity": list(ident) if ident else None,
+                "pgid": pgid, "sid": sid,
+                "scope_unit": scope_meta["scope_unit"],
+                "cgroup_path": scope_meta["cgroup_path"],
+                "cgroup_inode": scope_meta["cgroup_inode"],
+                "scope_invocation_id": scope_meta.get("scope_invocation_id"),
+                "exit_proof_path": proof_path,
+                "exit_proof_nonce_sha256": proof_nonce_sha256,
+                "cancel_path": cancel_path,
+                "launch_authorized": False,
+                "status": "starting"}
+            self._save(state)
         self._intents.clear(attempt_id)         # durable handle exists
         try:
             try:
@@ -1409,22 +1947,26 @@ class LocalRunner:
         except Exception:
             # The handle is durable, so this is NOT proven non-spawn from the
             # scheduler's perspective even though the launch gate prevents a
-            # worker Popen. Leave the residue for cancel/probe to resolve
-            # through the supervisor's nonce-bound exit proof.
+            # worker Popen. Leave the residue for cancel/probe to resolve.
             raise
-        state = self._load()
-        row = state["handles"].get(handle)
-        if row is None:
-            raise RuntimeError("local launch handle disappeared")
-        row["launch_authorized"] = True
-        row["status"] = "running"
-        self._save(state)
+        with self._state_lock():
+            state = self._load()
+            row = state["handles"].get(handle)
+            if row is None:
+                raise RuntimeError("local launch handle disappeared")
+            if row.get("status") != "starting" or os.path.exists(cancel_path):
+                raise RuntimeError(
+                    "local launch cancelled before running transition")
+            row["launch_authorized"] = True
+            row["status"] = "running"
+            self._save(state)
         return handle
 
     term_grace = 0.5
     kill_grace = 1.0
     tree_poll = 0.02
     tree_stable_grace = 0.05
+    scope_kill_timeout = 4.0
 
     def _alive(self, pid):
         return _pid_alive(pid)
@@ -1628,18 +2170,29 @@ class LocalRunner:
         h = self._load()["handles"].get(handle)
         if not h:
             return {"status": "gone"}
-        # Even a persisted 'cancelled' terminal marker is revalidated after
-        # restart: pre-protocol rows used scan evidence that could miss a
-        # descendant created in a scan/signal window. Without the modern
-        # nonce-bound proof the row falls through to conservative liveness
-        # evidence instead of being reported terminal.
+        if _has_scope_identity(h):
+            obs, _info = _observe_scope_state(h)
+            status = {
+                "live": "running",
+                "empty": "exited",
+                "gone": "exited",
+            }.get(obs, "unknown")
+            out = {"status": status, "pid": h.get("pid")}
+            if h.get("scope_unit") is not None:
+                out["scope_unit"] = h.get("scope_unit")
+            if h.get("cgroup_path") is not None:
+                out["cgroup_path"] = h.get("cgroup_path")
+            return out
+        # Legacy pre-cgroup row: even a persisted 'cancelled' terminal
+        # marker is revalidated after restart via M19-F5 rules.
         status = self._tree_status(h)
         return {"status": status, "pid": h["pid"]}
 
     def send_answer(self, handle: str, decision: str) -> None:
-        state = self._load()
-        state["handles"].setdefault(handle, {})["last_answer"] = decision
-        self._save(state)
+        with self._state_lock():
+            state = self._load()
+            state["handles"].setdefault(handle, {})["last_answer"] = decision
+            self._save(state)
 
     def _exit_proof_tree(self, h):
         """Supervisor-written descendant evidence, bound to the handle's
@@ -1717,11 +2270,164 @@ class LocalRunner:
             time.sleep(self.tree_poll)
         return False
 
-    def cancel(self, handle: str) -> None:
-        state = self._load()
-        h = state["handles"].get(handle)
-        if not h:
+    @staticmethod
+    def _diagnostic_tree_snapshot(h):
+        """Diagnostic-only /proc snapshot. Never authoritative for death proof,
+        and errors never fail or delay cancellation (D-228)."""
+        pid = h.get("pid")
+        ident = h.get("proc_identity")
+        if not isinstance(pid, int) or not ident:
+            return None
+        try:
+            members = _snapshot_process_tree(pid, ident)
+            return {} if members is None else members
+        except Exception:
+            return None
+
+    def _reap_handle_proc(self, handle):
+        proc = self._procs.get(handle)
+        if proc is None:
             return
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=0.5)
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            self._procs.pop(handle, None)
+
+    def _await_unit_unload(self, h, obs, info, *, max_wait=0.3):
+        deadline = time.monotonic() + max_wait
+        while (obs == "empty"
+               and info.get("active_state") == "deactivating"
+               and time.monotonic() < deadline):
+            time.sleep(min(self.tree_poll, 0.01))
+            obs, info = _observe_scope_state(h)
+        return obs, info
+
+    def _save_scoped_outcome(self, handle, h, *, status, proof=None,
+                             error=None, diag_members=None,
+                             from_intent=False):
+        attempt_id = h.get("attempt_id")
+        if from_intent and status == "unknown":
+            # Keep IntentStore residue instead of publishing a synthetic
+            # handle on unresolved intent recovery so probe() stays 'unknown'.
+            return
+        with self._state_lock():
+            state = self._load()
+            target = dict(h) if from_intent else state["handles"].get(handle)
+            if target is None:
+                return
+            if diag_members is not None:
+                self._remember_tree(target, diag_members)
+            target["status"] = status
+            if proof is not None:
+                target["scope_exit_proof"] = proof
+                target["tree_exit_proof"] = proof
+                target.pop("termination_unknown", None)
+                target.pop("scope_termination_error", None)
+            elif status == "unknown":
+                target["termination_unknown"] = True
+                if error:
+                    target["scope_termination_error"] = error
+            else:
+                target.pop("termination_unknown", None)
+            state["handles"][handle] = target
+            self._save(state)
+        if from_intent and status == "cancelled" and attempt_id:
+            self._intents.clear(attempt_id)
+
+    def _cancel_scoped_handle(self, handle: str, h: dict, *,
+                              from_intent: bool = False) -> None:
+        diag_members = self._diagnostic_tree_snapshot(h)
+        try:
+            unit, cg_fs = _validate_bound_scope_record(h)
+        except (ValueError, RuntimeError) as e:
+            self._save_scoped_outcome(
+                handle, h, status="unknown", error=str(e),
+                diag_members=diag_members, from_intent=from_intent)
+            raise RuntimeError(f"local cancel: {e}") from e
+
+        obs, info = _observe_scope_state(h)
+        if obs in ("empty", "gone"):
+            obs, info = self._await_unit_unload(h, obs, info)
+            if obs in ("empty", "gone"):
+                proof = ("cgroup-procs-empty-v1" if obs == "empty"
+                         else "systemd-unit-gone-v1")
+                self._save_scoped_outcome(
+                    handle, h, status="cancelled", proof=proof,
+                    diag_members=diag_members, from_intent=from_intent)
+                self._reap_handle_proc(handle)
+                return
+
+        if obs == "ambiguous" and info.get("identity_mismatch"):
+            reason = info.get("reason") or "scope identity mismatch"
+            self._save_scoped_outcome(
+                handle, h, status="unknown", error=reason,
+                diag_members=diag_members, from_intent=from_intent)
+            raise RuntimeError(
+                f"local cancel: scope termination unverified: {reason}")
+
+        if not from_intent:
+            self._save_scoped_outcome(
+                handle, h, status="cancelling", diag_members=diag_members)
+
+        cancel_err = None
+        try:
+            self._write_cancel_request(h.get("cancel_path"))
+        except Exception as e:
+            cancel_err = str(e)
+
+        deadline = time.monotonic() + self.scope_kill_timeout
+        last_kill = 0.0
+        last_kill_err = None
+        last_obs_err = None
+        expected_inode = h.get("cgroup_inode")
+        while True:
+            now = time.monotonic()
+            if now - last_kill >= 0.1 or last_kill == 0.0:
+                killed_primary = False
+                if cg_fs is not None:
+                    try:
+                        _write_cgroup_kill(
+                            cg_fs, expected_inode=expected_inode)
+                        killed_primary = True
+                    except (OSError, RuntimeError) as e:
+                        last_kill_err = str(e)
+                if not killed_primary:
+                    ok_kill, err_kill = _systemd_kill_unit(
+                        unit, sig="SIGKILL")
+                    if not ok_kill:
+                        last_kill_err = err_kill
+                last_kill = now
+            obs, info = _observe_scope_state(h)
+            if obs in ("empty", "gone"):
+                obs, info = self._await_unit_unload(h, obs, info)
+                if obs in ("empty", "gone"):
+                    proof = ("cgroup-procs-empty-v1" if obs == "empty"
+                             else "systemd-unit-gone-v1")
+                    self._save_scoped_outcome(
+                        handle, h, status="cancelled", proof=proof,
+                        diag_members=diag_members, from_intent=from_intent)
+                    self._reap_handle_proc(handle)
+                    return
+            if obs == "ambiguous":
+                last_obs_err = info.get("reason")
+                if info.get("identity_mismatch"):
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self.tree_poll)
+
+        reason = (last_obs_err or last_kill_err or cancel_err
+                  or "scope did not become empty or gone within bounded wait")
+        self._save_scoped_outcome(
+            handle, h, status="unknown", error=reason,
+            diag_members=diag_members, from_intent=from_intent)
+        raise RuntimeError(
+            f"local cancel: scope termination unverified: {reason}")
+
+    def _cancel_legacy_handle(self, handle: str, state: dict, h: dict) -> None:
         if (h.get("status") == "cancelled"
                 and self._terminal_tree_death_verified(h)):
             return
@@ -1853,6 +2559,33 @@ class LocalRunner:
         h["status"] = "cancelled"
         h.pop("termination_unknown", None)
         self._save(state)
+
+    def cancel(self, handle: str) -> None:
+        state = self._load()
+        h = state["handles"].get(handle)
+        from_intent = False
+        if not h:
+            if isinstance(handle, str) and handle.startswith("local-"):
+                attempt_id = handle[len("local-"):]
+                try:
+                    intent = self._intents.read(attempt_id)
+                except (OSError, ValueError) as e:
+                    raise RuntimeError(
+                        f"local cancel: intent evidence unreadable: {e}"
+                    ) from e
+                if intent is not None:
+                    h = dict(intent)
+                    h.setdefault("attempt_id", attempt_id)
+                    from_intent = True
+            if not h:
+                return
+        if _has_scope_identity(h):
+            self._cancel_scoped_handle(handle, h, from_intent=from_intent)
+            return
+        if from_intent:
+            raise RuntimeError(
+                "local cancel: pre-scope intent cannot prove termination")
+        self._cancel_legacy_handle(handle, state, h)
 
     def collect(self, handle: str) -> dict:
         info = self.inspect(handle)

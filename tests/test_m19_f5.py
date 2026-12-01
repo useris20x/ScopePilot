@@ -19,6 +19,7 @@ import pytest
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.db import tx
+import scopepilot.runners as runners
 from scopepilot.runners import LocalRunner, _owned_pid, _proc_identity
 
 from helpers import attempt_row, exact, free_account_slots, make_task, task_row
@@ -406,9 +407,10 @@ def test_m19_f5_integration_reconcile_restores_slots_on_legacy_evidence(
 @pytest.mark.integration
 def test_m19_f5_integration_modern_protocol_cancel_still_releases(
         env, tmp_path, monkeypatch, capsys):
-    """M19-F5 regression guard: the modern ECHILD protocol is unaffected.
-    CLI stop kills the supervisor, launcher and sleep child, persists the
-    versioned proof marker, verifies death, and releases the reservation."""
+    """M19-F5/AC-C2 regression guard: modern D-228 cgroup scope containment
+    kills the supervisor, launcher, and sleep child via cgroup.kill, persists
+    the cgroup scope termination proof marker, verifies death, and releases
+    the reservation."""
     account_id = "acct-f5-modern"
     (runner, attempt_id, handle, row, workdir) = _start_tree_attempt(
         env, tmp_path, monkeypatch, account_id)
@@ -426,8 +428,10 @@ def test_m19_f5_integration_modern_protocol_cancel_still_releases(
 
         restarted = LocalRunner(os.path.join(env.data_dir, "local-runner.json"))
         persisted = restarted._load()["handles"][handle]
-        assert persisted["tree_exit_proof"] == (
-            "supervisor-subreaper-echild-v1")
+        assert persisted["scope_exit_proof"] in runners._SCOPE_PROOFS
+        assert persisted["tree_exit_proof"] == persisted["scope_exit_proof"]
+        obs, _ = runners._observe_scope_state(persisted)
+        assert obs in ("empty", "gone")
         assert restarted.inspect(handle)["status"] == "exited"
         assert _owned_pid(supervisor_pid, supervisor_ident) != "ours"
         assert _owned_pid(launcher_pid, launcher_ident) != "ours"
