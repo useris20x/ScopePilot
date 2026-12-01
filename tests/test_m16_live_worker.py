@@ -1,12 +1,32 @@
 """Opt-in real local worker canary (AC-W3)."""
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
 
 import pytest
+
+
+CANARY_CHECK = ["python3", "-c",
+                "import canary; assert canary.add(2,3)==5 and canary.add(-1,1)==0"]
+RATE_LIMIT = re.compile(r"rate[ -]?limit(?:ed|ing)?|too many requests|\b429\b", re.IGNORECASE)
+
+
+def test_ac_l4_coordinator_check_rejects_bad_candidate(tmp_path):
+    candidate = tmp_path / "canary.py"
+    candidate.write_text("def add(a, b): return 5\n")
+    assert subprocess.run(CANARY_CHECK, cwd=tmp_path, capture_output=True).returncode != 0
+    candidate.write_text("def add(a, b): return a + b\n")
+    assert subprocess.run(CANARY_CHECK, cwd=tmp_path, capture_output=True).returncode == 0
+
+
+def test_ac_l3_rate_limit_detection():
+    assert RATE_LIMIT.search("Provider rate-limited the request")
+    assert RATE_LIMIT.search("HTTP 429: Too Many Requests")
+    assert not RATE_LIMIT.search("worker is preparing a candidate")
 
 
 @pytest.mark.live
@@ -40,10 +60,16 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
     cli("account", "enroll", "--id", "devin-canary", "--alias", "devin-canary",
         "--provider", "cognition", "--harness", "devin", "--owner", "operator",
         "--grant", "canary:worker:local", "--launcher",
-        "devin --model swe-2-flash-high --permission-mode dangerous --respect-workspace-trust false --print {packet}")
+        "devin --model swe-2-1-high --permission-mode dangerous --respect-workspace-trust false --print {packet}",
+        "--sandbox-ro", os.path.expanduser("~/.local/share/devin/cli"),
+        "--sandbox-ro", os.path.expanduser("~/.local/bin"),
+        "--sandbox-rw", os.path.expanduser("~/.config/devin"),
+        "--sandbox-rw", os.path.expanduser("~/.local/share/devin"),
+        "--sandbox-rw", os.path.expanduser("~/.cache/devin"),
+        "--sandbox-rw", os.path.expanduser("~/.devin"))
     cli("account", "verify", "--id", "devin-canary", "--assurance", "operator-attested")
     cli("check", "define", "--id", "pytest-canary", "--project", "canary",
-        "--argv", json.dumps([sys.executable, "-m", "pytest", "-q", "tests/test_canary.py"]))
+        "--argv", json.dumps(CANARY_CHECK))
     cli("task", "add", "--id", "canary-task", "--project", "canary",
         "--goal-rev", "G1", "--milestone-rev", "M1", "--outcome-id", "O1",
         "--role", "worker", "--backend", "local", "--selector",
@@ -61,13 +87,17 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
         while time.monotonic() < deadline:
             status = cli("run", "status", "--project", "canary")
             assert any(a["attempt_id"] == attempt for a in status["attempts"])
-            result = subprocess.run(["git", "rev-parse", "--verify", ref], cwd=canon,
+            result = subprocess.run(["git", "rev-parse", "--verify", ref],
+                                    cwd=data / "inbox" / f"{attempt}.git",
                                     text=True, capture_output=True)
             if result.returncode == 0:
                 sha = result.stdout.strip()
                 break
+            log = data / "logs" / f"{attempt}.log"
+            if log.exists() and RATE_LIMIT.search(log.read_text(errors="replace")):
+                pytest.skip("provider rate-limited; stopping live worker")
             time.sleep(5)
-        assert sha, "candidate ref absent after 20 minutes (worker output is not captured)"
+        assert sha, "candidate ref absent after 20 minutes; see attempt log"
         cli("attempt", "submit", "--id", attempt, "--candidate", sha,
             "--idempotency-key", "canary-submission")
         verification = cli("submission", "verify", "--attempt", attempt, "--project", "canary")

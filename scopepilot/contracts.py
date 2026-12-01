@@ -42,6 +42,12 @@ def add_task(conn, *, task_id, task_revision, project_id, goal_revision,
         raise Conflict(f"{task_id}: no outcome or dependency mapping")
     deps = dependencies or []
     validate_dependencies(conn, project_id, task_id, deps)
+    if base_sha is None:
+        project = conn.execute(
+            "SELECT base_sha FROM projects WHERE project_id=?",
+            (project_id,)).fetchone()
+        if project is not None:
+            base_sha = project["base_sha"]
     conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"

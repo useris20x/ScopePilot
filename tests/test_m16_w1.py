@@ -94,6 +94,7 @@ def test_ac_w1_packet_prompt_and_cwd_substitution(tmp_path):
     runner = LocalRunner(str(tmp_path / "local.json"))
     prompt = "APPROVED PROMPT t1 r1: ship the slice\npush HEAD:ref"
     packet = _packet(
+        sandbox_ro_paths=[sys.base_prefix], sandbox_rw_paths=[str(tmp_path)],
         prompt=prompt, cwd=str(workdir),
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} arg {{packet}}")
@@ -118,6 +119,7 @@ def test_ac_w1_packet_file_prompt_substitution(tmp_path):
     runner = LocalRunner(str(tmp_path / "local.json"))
     prompt = "APPROVED PROMPT delivered via packet file"
     packet = _packet(
+        sandbox_ro_paths=[sys.base_prefix], sandbox_rw_paths=[str(tmp_path)],
         prompt=prompt,
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} file {{packet_file}}")
@@ -136,6 +138,7 @@ def test_ac_w1_prompt_fallback_only_when_absent(tmp_path):
     evidence.mkdir()
     runner = LocalRunner(str(tmp_path / "local.json"))
     packet = _packet(
+        sandbox_ro_paths=[sys.base_prefix], sandbox_rw_paths=[str(tmp_path)],
         task_id="t9", task_revision=3, base_sha="abc123",
         allowed_paths=["lib/"],
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
@@ -160,6 +163,7 @@ def test_ac_w1_empty_prompt_is_not_replaced_by_fallback(tmp_path, mode):
     runner = LocalRunner(str(tmp_path / "local.json"))
     token = "{packet_file}" if mode == "file" else "{packet}"
     packet = _packet(
+        sandbox_ro_paths=[sys.base_prefix], sandbox_rw_paths=[str(tmp_path)],
         prompt="",
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} {mode} {token}")
@@ -275,15 +279,19 @@ def test_d192_local_dispatch_candidate_via_attempt_inbox(env, tmp_path):
     canon, head = _canon(env)
     evidence = tmp_path / "ev"
     evidence.mkdir()
-    worker = tmp_path / "worker.py"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    worker = tools / "worker.py"
     worker.write_text(_WORKER)
     make_account(env, "loc-1", grants=[("p1", "worker", "local")])
     env.conn.execute(
-        "UPDATE accounts SET launcher=? WHERE account_id='loc-1'",
-        (f"{sys.executable} {worker} {evidence} {{packet}}",))
+        "UPDATE accounts SET launcher=?, sandbox_ro_paths=?, sandbox_rw_paths=? "
+        "WHERE account_id='loc-1'",
+        (f"{sys.executable} {worker} {evidence} {{packet}}",
+         json.dumps([sys.base_prefix, str(tools)]), json.dumps([str(evidence)])))
     make_task(env, "t1", selector=exact("loc-1"), backend="local",
               base_sha=head)
-    runner = LocalRunner(str(tmp_path / "local.json"))
+    runner = LocalRunner(os.path.join(env.data_dir, "local.json"))
 
     out = scheduler.dispatch_pass(env.conn, "p1", {"local": runner},
                                   now=env.clock.now())
@@ -326,6 +334,8 @@ def test_d192_local_dispatch_candidate_via_attempt_inbox(env, tmp_path):
     # the push landed in the inbox and was mirrored into canonical
     sha = (evidence / "sha").read_text().strip()
     assert gitops.git("rev-parse", ref, cwd=inbox) == sha
+    scheduler.submit_candidate(env.conn, attempt_id=attempt_id, candidate_sha=sha,
+                               idempotency_key="m16-submit", now=env.clock.now())
     assert gitops.git("rev-parse", ref, cwd=canon) == sha
     assert gitops.git("cat-file", "-e", f"{sha}:worker-output.txt",
                       cwd=canon) == ""

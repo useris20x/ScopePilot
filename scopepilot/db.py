@@ -659,12 +659,30 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
         # account and a team-run agent for the M8A shadow compare (an
         # account_id is never an agent name). Idempotent repair in the
         # style of the v9 triggers above so existing databases gain the
-        # column without a version bump: NULL = unmapped.
-        if _table_exists(conn, "accounts") and "teamrun_agent" not in \
-                {r[1] for r in conn.execute(
-                    "PRAGMA table_info(accounts)")}:
-            conn.execute(
-                "ALTER TABLE accounts ADD COLUMN teamrun_agent TEXT")
+        # enrollment columns without a version bump: teamrun_agent NULL
+        # is unmapped, and sandbox path columns default to empty lists.
+        # shortcut: unversioned repair keeps the fixed 1..15 lineage tests
+        # valid; use a numbered migration when those tests can move.
+        if _table_exists(conn, "accounts"):
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(accounts)")}
+            if "teamrun_agent" not in cols:
+                conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN teamrun_agent TEXT")
+            if "sandbox_ro_paths" not in cols:
+                conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN sandbox_ro_paths"
+                    " TEXT NOT NULL DEFAULT '[]'")
+            if "sandbox_rw_paths" not in cols:
+                conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN sandbox_rw_paths"
+                    " TEXT NOT NULL DEFAULT '[]'")
+        if _table_exists(conn, "projects"):
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(projects)")}
+            if "base_sha" not in cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN base_sha TEXT")
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")

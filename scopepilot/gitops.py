@@ -1,6 +1,10 @@
 import os
+import shutil
 import stat
 import subprocess
+import tempfile
+
+from .errors import Conflict, ScopePilotError
 
 ATTEMPT_REF_PREFIX = "refs/scopepilot/attempts/"
 CHECKPOINT_REF_PREFIX = "refs/scopepilot/checkpoints/"
@@ -30,16 +34,54 @@ def rev_parse_or_none(repo, ref):
         return None
 
 
-def init_canonical(repos_dir: str, project_id: str) -> str:
-    path = os.path.join(repos_dir, f"{project_id}.git")
-    if not os.path.exists(path):
-        git("init", "--bare", "-b", "staging", path)
+def _write_update_hook(path):
     hooks = os.path.join(path, "hooks")
     hook = os.path.join(hooks, "update")
     with open(hook, "w") as f:
         f.write(UPDATE_HOOK)
     os.chmod(hook, stat.S_IRWXU)
+
+
+def init_canonical(repos_dir: str, project_id: str) -> str:
+    path = os.path.join(repos_dir, f"{project_id}.git")
+    if not os.path.exists(path):
+        git("init", "--bare", "-b", "staging", path)
+    _write_update_hook(path)
     return path
+
+
+def adopt_canonical(repos_dir: str, project_id: str, source_path: str,
+                    ref: str = "HEAD") -> tuple[str, str]:
+    """Create a project's canonical repo by fetching a local source ref
+    into refs/heads/staging. The final repo appears only after the fetch
+    succeeds; every failure removes the temporary repo."""
+    path = os.path.join(repos_dir, f"{project_id}.git")
+    if os.path.exists(path):
+        raise Conflict(f"canonical repo exists: {path}")
+    os.makedirs(repos_dir, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".{project_id}.adopt-", dir=repos_dir)
+    try:
+        git("init", "--bare", "-b", "staging", tmp)
+        _write_update_hook(tmp)
+        source = os.path.abspath(source_path)
+        try:
+            git("fetch", "--no-tags", source, f"{ref}:refs/heads/staging",
+                cwd=tmp)
+        except subprocess.CalledProcessError as e:
+            detail = (e.stderr or "").strip() or str(e)
+            raise ScopePilotError(
+                f"cannot adopt {source_path} at {ref}: {detail}") from e
+        sha = git("rev-parse", "--verify", "refs/heads/staging^{commit}",
+                  cwd=tmp)
+        try:
+            os.rename(tmp, path)
+        except OSError as e:
+            raise ScopePilotError(
+                f"cannot install canonical repo {path}: {e}") from e
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return path, sha
 
 
 def attempt_ref(attempt_id: str) -> str:

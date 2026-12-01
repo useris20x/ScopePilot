@@ -44,6 +44,9 @@ def main(argv=None):
     c.add_argument("--journey", default="")
     c.add_argument("--template", help="skeleton dir (default: built-in)")
     c.add_argument("--sot-dir", help="source-of-truth destination")
+    c.add_argument("--from-repo", help="adopt a local git repository")
+    c.add_argument("--ref", help="source ref to adopt with --from-repo "
+                                 "(default: HEAD)")
     c = ssub.add_parser("set-spend-limit")
     c.add_argument("--project", required=True)
     c.add_argument("--usd", type=float, required=True)
@@ -77,6 +80,12 @@ def main(argv=None):
     c.add_argument("--limit-week", type=int, help="max seconds per week")
     c.add_argument("--teamrun-agent",
                    help="team-run ledger agent this account maps to")
+    c.add_argument("--sandbox-ro", dest="sandbox_ro_paths",
+                   action="append", default=[], metavar="PATH",
+                   help="additional read-only sandbox path, repeatable")
+    c.add_argument("--sandbox-rw", dest="sandbox_rw_paths",
+                   action="append", default=[], metavar="PATH",
+                   help="additional read-write sandbox path, repeatable")
     c = ssub.add_parser("verify")
     c.add_argument("--id", required=True)
     c.add_argument("--assurance", required=True,
@@ -373,17 +382,43 @@ def _dispatch(args, conn, clock):
             return reports.list_reports(conn, project_id=args.project, since=args.since)
     if args.cmd == "project" and args.sub == "create":
         from . import template
+        if args.ref is not None and not args.from_repo:
+            raise ScopePilotError("--ref requires --from-repo")
+        if conn.execute(
+                "SELECT 1 FROM projects WHERE project_id=?",
+                (args.id,)).fetchone():
+            raise ScopePilotError(f"project {args.id} already exists")
         sot = args.sot_dir or f"{args.data_dir}/sot/{args.id}"
-        digest, base_sha = template.materialize(sot, args.id, args.template)
-        conn.execute(
-            "INSERT INTO projects (project_id, owner, goal_revision, outcome,"
-            " journey, sot_path, template_digest, sot_base_sha, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (args.id, args.owner, args.goal_rev, args.outcome, args.journey,
-             sot, digest, base_sha, str(now)))
-        gitops.init_canonical(f"{args.data_dir}/repos", args.id)
+        canonical = os.path.join(args.data_dir, "repos", f"{args.id}.git")
+        canonical_existed = os.path.exists(canonical)
+        sot_created = False
+        try:
+            digest, sot_base_sha = template.materialize(
+                sot, args.id, args.template)
+            sot_created = True
+            project_base_sha = None
+            if args.from_repo:
+                _, project_base_sha = gitops.adopt_canonical(
+                    f"{args.data_dir}/repos", args.id, args.from_repo,
+                    args.ref if args.ref is not None else "HEAD")
+            else:
+                gitops.init_canonical(f"{args.data_dir}/repos", args.id)
+            conn.execute(
+                "INSERT INTO projects (project_id, owner, goal_revision,"
+                " outcome, journey, sot_path, template_digest, sot_base_sha,"
+                " base_sha, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (args.id, args.owner, args.goal_rev, args.outcome,
+                 args.journey, sot, digest, sot_base_sha, project_base_sha,
+                 str(now)))
+        except Exception:
+            if not canonical_existed:
+                shutil.rmtree(canonical, ignore_errors=True)
+            if sot_created:
+                shutil.rmtree(sot, ignore_errors=True)
+            raise
         return {"project_id": args.id, "sot": sot,
-                "template_digest": digest, "sot_base_sha": base_sha}
+                "template_digest": digest, "sot_base_sha": sot_base_sha,
+                "base_sha": project_base_sha}
 
     if args.cmd == "account":
         if args.sub == "enroll":
@@ -398,7 +433,10 @@ def _dispatch(args, conn, clock):
                             harness=args.harness, alias=args.alias,
                             owner=args.owner, credential_ref=args.credential_ref,
                             capacity=args.capacity,
-                            teamrun_agent=args.teamrun_agent, now=now)
+                            teamrun_agent=args.teamrun_agent,
+                            sandbox_ro_paths=args.sandbox_ro_paths,
+                            sandbox_rw_paths=args.sandbox_rw_paths,
+                            now=now)
             if args.credential_ref:
                 os.makedirs(os.path.dirname(abs_home), exist_ok=True)
                 if os.path.islink(abs_home) or os.path.exists(abs_home):
