@@ -135,8 +135,9 @@ from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
 from .scheduler import (DEFAULT_DISPATCH_MODEL, _account_active,
                         _bump_task_fence, _ensure_quarantined_slots,
-                        _release_and_finish, _recycle_task_if_unclaimed,
-                        packet_digest, release_slots, stop_attempt)
+                        _orphaned_mark_prior, _release_and_finish,
+                        _recycle_task_if_unclaimed, packet_digest,
+                        release_slots, stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
 # (AO 0.15.6 --help: "Claude Code or Codex account id to start on").
@@ -1861,7 +1862,16 @@ def resolve_attempt(conn, attempt_id, *, session_id=None, none=False,
 
 def _resolve_session(conn, att, attempt_id, session_id, sessions, now):
     """`ao resolve --session`: verify the named session against a fresh
-    listing and the persisted spawn snapshot, then bind it under CAS."""
+    listing and the persisted spawn snapshot, then bind it under CAS.
+
+    AC-X1/F4: the bind transaction re-reads the attempt's fence — the
+    captured row is what the fence/account authority checks judge, so a
+    reconcile fence-before-probe mark on the row (or the fence changed
+    since `att` was captured) makes that judgement stale: binding
+    'running' under a live mark can strand submission authority on the
+    dead mark's fence, and binding under a captured mark burns a
+    resumable session as inert quarantine evidence. The guard refuses
+    retryably — nothing written, spawn lock retained."""
     snap = _spawn_snapshot(conn, attempt_id)
     if snap is None or not snap["branch"]:
         raise Conflict(
@@ -1893,7 +1903,7 @@ def _resolve_session(conn, att, attempt_id, session_id, sessions, now):
             "snapshot — it predates this spawn and is not evidence")
     with tx(conn):
         cur = conn.execute(
-            "SELECT state, external_handle FROM attempts"
+            "SELECT * FROM attempts"
             " WHERE attempt_id=?", (attempt_id,)).fetchone()
         lock = conn.execute(
             "SELECT * FROM ao_spawn_lock WHERE attempt_id=?",
@@ -1905,6 +1915,18 @@ def _resolve_session(conn, att, attempt_id, session_id, sessions, now):
             raise Conflict(
                 f"attempt {attempt_id} resolved concurrently "
                 f"(state={None if cur is None else cur['state']})")
+        # AC-X1/F4: the captured row is trusted only while the fence it
+        # carries is still the fence on record — a reconcile
+        # fence-before-probe mark on the fresh row, or any fence change
+        # since capture (a mark's bump or restore inside the verify
+        # window), makes the captured authority evidence stale.
+        if (cur["fence"] != att["fence"]
+                or _orphaned_mark_prior(conn, cur) is not None):
+            raise Conflict(
+                f"attempt {attempt_id}: its fence changed while the "
+                "session was verified — a scheduler reconcile pass "
+                "holds or held a mark on the row; nothing written and "
+                "the spawn lock stays held — retry `ao resolve`")
         other = conn.execute(
             "SELECT attempt_id FROM attempts WHERE external_handle=?"
             " AND attempt_id<>?", (session_id, attempt_id)).fetchone()

@@ -7,6 +7,7 @@ quarantines keep the mark (runner evidence, not an operator bind,
 resolves them; reattach restores ``prior`` itself), and the
 'quarantined' state — never the fence — stays the no-authority gate.
 """
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,9 +19,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import helpers
 from scopepilot import ao_agent, scheduler
 from scopepilot.db import tx
+from scopepilot.errors import Conflict
 from test_ao_agent import (attempt, fake_ao, free_slots, live_session,
                            make_account, make_ao_task, reserve_attempt,
-                           set_live_sessions, _ao_env)
+                           set_live_sessions, _ao_env, _record_snapshot)
 
 
 def _running_null_handle(env, att_id):
@@ -344,3 +346,207 @@ def test_ac_x1_f3_successor_owned_fence_not_unwrapped(
                                    now=env.clock.now())
     assert out["state"] == "quarantined"
     assert attempt(env, att_id)["state"] == "quarantined"
+
+
+# --------------------------- AC-X1-F4: resolve vs in-flight reconcile mark
+
+
+def _resolve_during_verify(env, monkeypatch, att_id, session_id, during):
+    """`ao resolve --session` with `during()` run in the verify window
+    — the `_session_ls` seam is the only code point between the
+    attempt-row capture at the top of resolve_attempt and the bind
+    transaction at the bottom of _resolve_session. One-shot: the real
+    listing is restored before `during()` runs, so a later retry sees
+    the unpatched seam."""
+    real_ls = ao_agent._session_ls
+
+    def ls(project):
+        monkeypatch.setattr(ao_agent, "_session_ls", real_ls)
+        rows = real_ls(project)
+        during()
+        return rows
+
+    monkeypatch.setattr(ao_agent, "_session_ls", ls)
+    return ao_agent.resolve_attempt(
+        env.conn, att_id, session_id=session_id, now=env.clock.now())
+
+
+def _assert_resolve_untouched(env, att_id):
+    """Nothing was written: still quarantined, no bound handle, the
+    spawn lock row retained, the pending intent alive, no bind event."""
+    att = attempt(env, att_id)
+    assert att["state"] == "quarantined"
+    assert att["external_handle"] is None
+    assert env.conn.execute(
+        "SELECT 1 FROM ao_spawn_lock WHERE attempt_id=?",
+        (att_id,)).fetchone() is not None
+    assert env.conn.execute(
+        "SELECT 1 FROM dispatch_intents WHERE attempt_id=?"
+        " AND status='pending'", (att_id,)).fetchone() is not None
+    assert env.conn.execute(
+        "SELECT 1 FROM events WHERE kind='ao.session_bound'"
+        " AND attempt_id=?", (att_id,)).fetchone() is None
+    return att
+
+
+def _dead_owner_lock(env, att_id):
+    """Rewrite the claim-time lock row as a dead coordinator's crash
+    remnant — same flock file (free), an owner pid that provably no
+    longer exists and no recorded spawn child — so `ao resolve`'s
+    spawn-lock check passes on the crash shape it exists for."""
+    proc = subprocess.Popen(["sleep", "60"])
+    try:
+        start = ao_agent._proc_start(proc.pid)
+        assert start is not None
+    finally:
+        proc.terminate()
+        proc.wait()
+    env.conn.execute(
+        "UPDATE ao_spawn_lock SET owner_pid=?, owner_start=?,"
+        " spawn_pid=NULL, spawn_start=NULL, spawn_pid_ns=NULL"
+        " WHERE attempt_id=?", (proc.pid, start, att_id))
+
+
+def _f4_quarantined(env, fake_ao, tmp_path):
+    """The F4 race substrate: a real claimed AO attempt stranded
+    mid-spawn — runner CAS marker set, spawn lock held by a DEAD
+    coordinator, the live session never bound, quarantined on
+    ambiguous evidence. This is the shape `ao resolve` exists for."""
+    head, _ = _ao_env(env, fake_ao, tmp_path)
+    make_ao_task(env, "t1", "a1", base_sha=head)
+    att_id = reserve_attempt(env)
+    env.conn.execute(
+        "UPDATE attempts SET runner='ao' WHERE attempt_id=?", (att_id,))
+    ao_agent._claim_reserved(env.conn, att_id, "a1", env.clock.now())
+    branch = ao_agent._worker_branch(att_id, head)
+    _record_snapshot(env, att_id, branch)
+    set_live_sessions(
+        fake_ao, [live_session("sess-abc123", branch=branch)])
+    env.conn.execute(
+        "UPDATE attempts SET state='quarantined' WHERE attempt_id=?",
+        (att_id,))
+    _dead_owner_lock(env, att_id)
+    return att_id
+
+
+def test_ac_x1_f4_mark_in_flight_at_bind_refuses_then_retry_runs(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F4 (integration, D-176): a reconcile mark taken AFTER
+    resolve captured the attempt row and still on the row at bind
+    time makes the captured fence evidence stale — resolve writes
+    nothing, retains the spawn lock and refuses with a retryable
+    message; once the dead pass's mark is restored the retry binds
+    the session to 'running' — no stranded session."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    live = helpers.task_row(env, "t1")["active_fence"]
+
+    def take_mark():
+        _orphan_mark(env, att_id, monkeypatch)   # crash after the bump
+
+    with pytest.raises(Conflict) as ei:
+        _resolve_during_verify(
+            env, monkeypatch, att_id, "sess-abc123", take_mark)
+    assert "retry" in str(ei.value)
+    att = _assert_resolve_untouched(env, att_id)
+    assert att["fence"] != live               # the mark stayed on the row
+    # the real machinery unorphans and restores the live fence
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert rep["quarantined"] == [att_id]
+    assert attempt(env, att_id)["fence"] == live
+    out = ao_agent.resolve_attempt(env.conn, att_id,
+                                   session_id="sess-abc123",
+                                   now=env.clock.now())
+    assert out["state"] == "running"
+    att = attempt(env, att_id)
+    task = helpers.task_row(env, "t1")
+    assert att["external_handle"] == "sess-abc123"
+    assert att["fence"] == task["active_fence"]
+    assert task["status"] == "in_progress"
+
+
+def test_ac_x1_f4_capture_under_mark_then_restore_refuses(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F4 (integration, D-176): resolve CAPTURES the attempt row
+    while a reconcile mark sits on it, and the dead pass's restore
+    lands inside the verify window — the fence on record differs from
+    the captured mark, so resolve refuses retryably rather than
+    burning the session as inert quarantine evidence. The retry binds
+    to 'running'."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    live = helpers.task_row(env, "t1")["active_fence"]
+    _orphan_mark(env, att_id, monkeypatch)     # mark present at capture
+    assert attempt(env, att_id)["fence"] != live
+
+    def restore_mark():
+        rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                  now=env.clock.now())
+        assert rep["quarantined"] == [att_id]
+
+    with pytest.raises(Conflict) as ei:
+        _resolve_during_verify(
+            env, monkeypatch, att_id, "sess-abc123", restore_mark)
+    assert "retry" in str(ei.value)
+    att = _assert_resolve_untouched(env, att_id)
+    assert att["fence"] == live               # restored, not clobbered
+    out = ao_agent.resolve_attempt(env.conn, att_id,
+                                   session_id="sess-abc123",
+                                   now=env.clock.now())
+    assert out["state"] == "running"
+    assert attempt(env, att_id)["external_handle"] == "sess-abc123"
+
+
+def test_ac_x1_f4_persisted_mark_refuses_via_orphan_check(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F4 (unit, D-176): the fence unchanged between capture and
+    bind is not enough — when the captured value IS a reconcile mark
+    still sitting on the row, the orphan-mark check on the fresh row
+    refuses the bind (a 'running' write under a live mark could never
+    be unwrapped: reconcile skips running+handle rows, stranding
+    submission authority on the dead mark's fence)."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    live = helpers.task_row(env, "t1")["active_fence"]
+    _orphan_mark(env, att_id, monkeypatch)     # mark present at capture
+    mark = attempt(env, att_id)["fence"]
+    assert mark != live
+    with pytest.raises(Conflict) as ei:
+        # no mid-verify hook: captured mark == on-record mark, so only
+        # the orphan detection — not fence inequality — can catch this
+        ao_agent.resolve_attempt(env.conn, att_id,
+                                 session_id="sess-abc123",
+                                 now=env.clock.now())
+    assert "retry" in str(ei.value)
+    att = _assert_resolve_untouched(env, att_id)
+    assert att["fence"] == mark
+    rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                              now=env.clock.now())
+    assert rep["quarantined"] == [att_id]
+    out = ao_agent.resolve_attempt(env.conn, att_id,
+                                   session_id="sess-abc123",
+                                   now=env.clock.now())
+    assert out["state"] == "running"
+
+
+def test_ac_x1_f4_mark_restored_mid_verify_resolves_running(
+        env, fake_ao, tmp_path, monkeypatch):
+    """AC-X1-F4 (integration, D-176): a reconcile pass that marks and
+    RESTORES the fence inside the verify window leaves the row exactly
+    as captured — the guard must not over-refuse: resolve binds the
+    session to 'running' on the first call, no stranded session."""
+    att_id = _f4_quarantined(env, fake_ao, tmp_path)
+    live = helpers.task_row(env, "t1")["active_fence"]
+
+    def full_pass():
+        rep = scheduler.reconcile(env.conn, {"fake": env.runner},
+                                  now=env.clock.now())
+        assert rep["quarantined"] == [att_id]
+
+    out = _resolve_during_verify(
+        env, monkeypatch, att_id, "sess-abc123", full_pass)
+    assert out["state"] == "running"
+    att = attempt(env, att_id)
+    task = helpers.task_row(env, "t1")
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-abc123"
+    assert att["fence"] == live == task["active_fence"]
+    assert task["status"] == "in_progress"
