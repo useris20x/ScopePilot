@@ -360,7 +360,7 @@ def test_ac_s2_unit_exit_proof_empty_is_terminal_only_when_bound(tmp_path):
     nonce = "proof-secret"
     proof_path.write_text(json.dumps({
         "pid": 99999999, "nonce": nonce, "complete": True,
-        "members": {}}))
+        "members": {}, "evidence": "subreaper-wait-echild-v1"}))
 
     def handle_row():
         return {"attempt_id": "att", "pid": 99999999,

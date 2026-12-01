@@ -1563,10 +1563,27 @@ class LocalRunner:
             time.sleep(self.tree_poll)
         return False, members
 
+    def _terminal_tree_death_verified(self, h):
+        """Whether the persisted proof authoritatively terminalises this
+        handle. A terminal marker in the handle is only a label: recovery
+        must revalidate the nonce/pid-bound, explicitly versioned ECHILD
+        (or pre-launch no-Popen) proof and the trusted root's death every
+        time. Legacy scan-derived proofs and bare 'cancelled' rows do not
+        satisfy this check."""
+        pid = h.get("pid")
+        ident = h.get("proc_identity")
+        if not isinstance(pid, int) or not ident:
+            return False
+        if self._valid_exit_proof(h) is None:
+            return False
+        return _owned_pid(pid, ident) == "gone"
+
     def _tree_status(self, h):
         """Terminal status only from the recorded whole-tree evidence once
         cancellation evidence exists; before cancellation the supervisor's
         identity-guarded liveness is the live-process observation."""
+        if self._terminal_tree_death_verified(h):
+            return "exited"
         raw = h.get("tree_members")
         if raw is not None:
             try:
@@ -1581,10 +1598,10 @@ class LocalRunner:
             state = _tree_evidence_state(members)
             if state == "live":
                 return "running"
-            if state == "dead" and h.get("tree_exit_proof") in (
-                    "supervisor-empty-v1",
-                    "supervisor-subreaper-echild-v1"):
-                return "exited"
+            # Scan-derived death, including a persisted legacy
+            # supervisor-empty/contained-empty marker, is never proof after
+            # restart. Only the validated ECHILD/no-Popen proof above can
+            # terminalise the row.
             return "unknown"
         if h.get("termination_unknown"):
             return "unknown"
@@ -1595,11 +1612,10 @@ class LocalRunner:
                 return "running"
             if verdict == "unverifiable":
                 return "unknown"
-            proof = self._exit_proof_tree(h)
             # New supervisors prove an empty descendant tree before natural
             # exit. Without that proof, a dead/missing root is ambiguity,
             # never evidence that descendants died — including legacy rows.
-            return "exited" if proof is not None and not proof else "unknown"
+            return "unknown"
         state = _pid_state(h["pid"])
         if state == "alive":
             return "running"
@@ -1612,13 +1628,12 @@ class LocalRunner:
         h = self._load()["handles"].get(handle)
         if not h:
             return {"status": "gone"}
-        if h.get("status") == "cancelled":
-            # cancel() persists this state only after whole-tree death was
-            # verified; keep the runner's long-standing external terminal
-            # spelling ('exited') for scheduler/compatibility.
-            status = "exited"
-        else:
-            status = self._tree_status(h)
+        # Even a persisted 'cancelled' terminal marker is revalidated after
+        # restart: pre-protocol rows used scan evidence that could miss a
+        # descendant created in a scan/signal window. Without the modern
+        # nonce-bound proof the row falls through to conservative liveness
+        # evidence instead of being reported terminal.
+        status = self._tree_status(h)
         return {"status": status, "pid": h["pid"]}
 
     def send_answer(self, handle: str, decision: str) -> None:
@@ -1650,18 +1665,17 @@ class LocalRunner:
             # Only an empty tree is trustworthy post-exit evidence: the
             # supervisor writes it after authoritative wait/ECHILD lineage
             # proof while it was still live (or proves no worker Popen ever
-            # occurred). Rows created by the modern launch protocol must
-            # carry one of those explicit evidence versions; a missing
-            # version is accepted only for legacy/test rows that predate the
-            # protocol. A non-empty post-exit snapshot can never prove that
-            # no descendant forked after the snapshot.
+            # occurred). The evidence version is mandatory for every row.
+            # Pre-protocol proofs have no version because they were derived
+            # from repeated /proc scans; those scans could miss a child
+            # created in a scan/signal window, so compatibility must fail
+            # closed rather than treat them as whole-tree death. A non-empty
+            # post-exit snapshot can never prove that no descendant forked
+            # after the snapshot.
             evidence = proof.get("evidence")
             valid_evidence = {"subreaper-wait-echild-v1",
                               "prelaunch-no-popen-v1"}
-            modern_row = ("cancel_path" in h or "launch_authorized" in h)
-            if evidence is not None and evidence not in valid_evidence:
-                return None
-            if modern_row and evidence not in valid_evidence:
+            if evidence not in valid_evidence:
                 return None
             if proof.get("members") != {}:
                 return None
@@ -1706,8 +1720,15 @@ class LocalRunner:
     def cancel(self, handle: str) -> None:
         state = self._load()
         h = state["handles"].get(handle)
-        if not h or h.get("status") == "cancelled":
+        if not h:
             return
+        if (h.get("status") == "cancelled"
+                and self._terminal_tree_death_verified(h)):
+            return
+        # A persisted pre-protocol 'cancelled' row is not terminal proof:
+        # fall through and require the modern proof protocol again. If that
+        # evidence is absent the failure path below marks the row unknown
+        # instead of preserving a vulnerable terminal marker as authority.
         pid = h.get("pid")
         ident = h.get("proc_identity")
         if not isinstance(pid, int) or not ident:
