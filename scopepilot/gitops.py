@@ -27,6 +27,13 @@ def git(*args, cwd=None, _stdin=None):
     ).stdout.strip()
 
 
+def git_no_hooks(*args, cwd=None, _stdin=None):
+    """Git with repository hooks disabled. Required when a command may
+    read worker-writable repository data on the host."""
+    return git("-c", "core.hooksPath=/dev/null", *args,
+               cwd=cwd, _stdin=_stdin)
+
+
 def rev_parse_or_none(repo, ref):
     try:
         return git("rev-parse", "--verify", "-q", ref, cwd=repo)

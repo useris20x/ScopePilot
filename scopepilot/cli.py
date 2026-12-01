@@ -7,8 +7,9 @@ import shutil
 import sys
 
 from . import accounts, ao_adapter, ao_agent, contracts, cutover, decisions
-from . import gates, gitops, handoff, milestone, planner, policy, promotion
-from . import readiness, scheduler, shadow_compare, teamrun_import, verifier
+from . import gates, gitops, handoff, milestone, planner, policy, project_create
+from . import promotion, readiness, scheduler, shadow_compare, teamrun_import
+from . import verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -381,44 +382,12 @@ def _dispatch(args, conn, clock):
             reports.export_pending(conn, args.data_dir, now=now)
             return reports.list_reports(conn, project_id=args.project, since=args.since)
     if args.cmd == "project" and args.sub == "create":
-        from . import template
-        if args.ref is not None and not args.from_repo:
-            raise ScopePilotError("--ref requires --from-repo")
-        if conn.execute(
-                "SELECT 1 FROM projects WHERE project_id=?",
-                (args.id,)).fetchone():
-            raise ScopePilotError(f"project {args.id} already exists")
-        sot = args.sot_dir or f"{args.data_dir}/sot/{args.id}"
-        canonical = os.path.join(args.data_dir, "repos", f"{args.id}.git")
-        canonical_existed = os.path.exists(canonical)
-        sot_created = False
-        try:
-            digest, sot_base_sha = template.materialize(
-                sot, args.id, args.template)
-            sot_created = True
-            project_base_sha = None
-            if args.from_repo:
-                _, project_base_sha = gitops.adopt_canonical(
-                    f"{args.data_dir}/repos", args.id, args.from_repo,
-                    args.ref if args.ref is not None else "HEAD")
-            else:
-                gitops.init_canonical(f"{args.data_dir}/repos", args.id)
-            conn.execute(
-                "INSERT INTO projects (project_id, owner, goal_revision,"
-                " outcome, journey, sot_path, template_digest, sot_base_sha,"
-                " base_sha, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (args.id, args.owner, args.goal_rev, args.outcome,
-                 args.journey, sot, digest, sot_base_sha, project_base_sha,
-                 str(now)))
-        except Exception:
-            if not canonical_existed:
-                shutil.rmtree(canonical, ignore_errors=True)
-            if sot_created:
-                shutil.rmtree(sot, ignore_errors=True)
-            raise
-        return {"project_id": args.id, "sot": sot,
-                "template_digest": digest, "sot_base_sha": sot_base_sha,
-                "base_sha": project_base_sha}
+        return project_create.create_project(
+            conn, args.data_dir, project_id=args.id, owner=args.owner,
+            goal_revision=args.goal_rev, outcome=args.outcome,
+            journey=args.journey, template_dir=args.template,
+            sot_dir=args.sot_dir, from_repo=args.from_repo, ref=args.ref,
+            now=now)
 
     if args.cmd == "account":
         if args.sub == "enroll":
