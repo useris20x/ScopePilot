@@ -8,6 +8,7 @@ import sys
 import time
 
 import pytest
+from scopepilot.runners import LocalRunner
 
 
 CANARY_CHECK = ["python3", "-c",
@@ -27,6 +28,25 @@ def test_ac_l3_rate_limit_detection():
     assert RATE_LIMIT.search("Provider rate-limited the request")
     assert RATE_LIMIT.search("HTTP 429: Too Many Requests")
     assert not RATE_LIMIT.search("worker is preparing a candidate")
+
+
+def assert_worker_running(runner, attempt, log):
+    handle = runner.handle_for(attempt)
+    if handle and runner.inspect(handle)["status"] in {"exited", "gone"}:
+        lines = log.read_text(errors="replace").splitlines()[-20:] if log.exists() else []
+        pytest.fail("worker exited without a candidate ref; last 20 log lines:\n" + "\n".join(lines))
+
+
+def test_ac_l3_dead_worker_fails_with_log_tail(tmp_path):
+    class DeadRunner:
+        def handle_for(self, attempt): return "handle"
+        def inspect(self, handle): return {"status": "exited"}
+    log = tmp_path / "attempt.log"
+    log.write_text("\n".join(str(i) for i in range(25)))
+    with pytest.raises(pytest.fail.Exception, match="worker exited without a candidate ref") as exc:
+        assert_worker_running(DeadRunner(), "attempt", log)
+    assert "\n4\n" not in str(exc.value)
+    assert "\n5\n" in str(exc.value)
 
 
 @pytest.mark.live
@@ -61,7 +81,6 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
         "--provider", "cognition", "--harness", "devin", "--owner", "operator",
         "--grant", "canary:worker:local", "--launcher",
         "devin --model swe-2-1-high --permission-mode dangerous --respect-workspace-trust false --print {packet}",
-        "--sandbox-ro", os.path.expanduser("~/.local/share/devin/cli"),
         "--sandbox-ro", os.path.expanduser("~/.local/bin"),
         "--sandbox-rw", os.path.expanduser("~/.config/devin"),
         "--sandbox-rw", os.path.expanduser("~/.local/share/devin"),
@@ -96,6 +115,7 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
             log = data / "logs" / f"{attempt}.log"
             if log.exists() and RATE_LIMIT.search(log.read_text(errors="replace")):
                 pytest.skip("provider rate-limited; stopping live worker")
+            assert_worker_running(LocalRunner(str(data / "local-runner.json")), attempt, log)
             time.sleep(5)
         assert sha, "candidate ref absent after 20 minutes; see attempt log"
         cli("attempt", "submit", "--id", attempt, "--candidate", sha,
