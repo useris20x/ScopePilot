@@ -241,6 +241,32 @@ def _fence_current(conn, att):
     return row is not None and row["active_fence"] == att["fence"]
 
 
+def _orphaned_mark_prior(conn, att):
+    """D-173/F3: the pre-mark authority an orphaned reconcile mark
+    hides. A pass that crashed after its fence bump committed leaves
+    attempts.fence holding a mark while tasks.active_fence still holds
+    THIS attempt's own reservation fence. Every active_fence writer
+    installs a FRESH fences row — a successor attempt's reservation
+    fence or an ownerless stop/handoff/revoke fence — so a live
+    active_fence owned by this same attempt under a diverging
+    attempts.fence is reachable only through a dead pass's bump.
+    Returns that live fence — the value the dead pass would have
+    judged staleness against and restored — or None when the attempt
+    owns the fence outright or was genuinely superseded."""
+    task = conn.execute(
+        "SELECT active_fence FROM tasks WHERE task_id=? AND task_revision=?",
+        (att["task_id"], att["task_revision"])).fetchone()
+    if (task is None or task["active_fence"] is None
+            or task["active_fence"] == att["fence"]):
+        return None
+    own = conn.execute(
+        "SELECT attempt_id FROM fences WHERE fence=?",
+        (task["active_fence"],)).fetchone()
+    if own is not None and own["attempt_id"] == att["attempt_id"]:
+        return task["active_fence"]
+    return None
+
+
 # D-139 (AC-S1/AC-S2): the planner's architect/critic rounds run on the
 # same bounded provider capacity as implementation work, so a planning
 # reservation must hold a global worker slot as well as its account
@@ -2013,10 +2039,18 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
         if att["state"] in ("stopped", "failed", "abandoned",
                             "submitted", "completed"):
             return  # already terminal: never clobber state or re-release
-        if _fence_current(conn, att):
+        if (_fence_current(conn, att)
+                or (att["backend"] == "ao"
+                    and _orphaned_mark_prior(conn, att) is not None)):
             # revoke submission authority only while this attempt still
-            # holds the fence — after a handoff the fence belongs to the
-            # successor and a late stop must not fence it out (F1)
+            # holds the fence — directly, or for an AO attempt through
+            # an orphaned reconcile mark (D-173/F3: reconcile unwraps
+            # an AO orphan to the live fence, so a stop that skipped
+            # the revocation here would let `ao resolve` resurrect a
+            # stopped attempt; non-AO orphans keep their mark — the
+            # stale reading IS the D-146 fail-closed handling) — after
+            # a handoff the fence belongs to the successor and a late
+            # stop must not fence it out (F1)
             _bump_task_fence(
                 conn, att["task_id"], att["task_revision"], now)
         if (att["state"] in ("reserved", "quarantined")
@@ -2093,6 +2127,23 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             if (att0["state"] in ("reserved", "quarantined")
                     or (att0["state"] in ("running", "stopped")
                         and att0["external_handle"] is None)):
+                prior = att0["fence"]
+                if att0["backend"] == "ao":
+                    # D-173/F3: att0.fence may itself be an orphaned
+                    # mark a dead earlier pass left — for an AO attempt
+                    # that residue is fatal: `ao resolve` authenticates
+                    # the quarantined attempt by fence == active_fence,
+                    # so a persisted mark orphans it in quarantine
+                    # forever. Unwrap to the task's live fence (still
+                    # this attempt's own) so this pass restores or
+                    # resolves exactly as the dead pass would have.
+                    # Non-AO marks are NOT unwrapped: their stale
+                    # reading is the D-146 fail-closed handling, and
+                    # runner evidence — not an operator bind — resolves
+                    # them.
+                    unwrapped = _orphaned_mark_prior(conn, att0)
+                    if unwrapped is not None:
+                        prior = unwrapped
                 cur = conn.execute(
                     "INSERT INTO fences (attempt_id, created_at)"
                     " VALUES (?, ?)", (row["attempt_id"], str(now)))
@@ -2100,7 +2151,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 conn.execute(
                     "UPDATE attempts SET fence=? WHERE attempt_id=?",
                     (bumped, row["attempt_id"]))
-                prior, marked = att0["fence"], True
+                marked = True
         if not marked:
             continue                          # resolved concurrently
         probe, before, after, intent_before, intent_after = \

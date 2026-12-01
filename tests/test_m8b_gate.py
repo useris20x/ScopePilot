@@ -1193,6 +1193,24 @@ def test_ac_g1_nonfinite_last_import_timestamp_fails_closed(env):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("stored_value", [1700000000.0, "1700000000.0"])
+def test_ac_f1_numeric_import_timestamp_float_and_string_are_equivalent(env, stored_value):
+    """D-173: TEXT storage accepts either form when it parses to a finite time."""
+    make_project(env, "p1")
+    _set_mode(env, "p1")
+    ledger = _ledger(env.tmp_path, {"tw": _task(status="pending")})
+    teamrun_import.import_ledger(env.conn, ledger, project_id="p1",
+                                 now=env.clock.now())
+    env.conn.execute(
+        "UPDATE events SET created_at=? WHERE kind=? AND project_id=?",
+        (stored_value, teamrun_import.MANIFEST_EVENT, "p1"))
+    assert cutover._last_import(env.conn, "p1")["created_at"] == 1700000000.0
+    _write_report(env, ledger=ledger, created_at=1700000001.0)
+    result = cutover.cutover(env.conn, "p1", approval="test", now=env.clock.now())
+    assert result["mode"] == "live"
+
+
+@pytest.mark.unit
 def test_ac_f1_unit_nonfinite_report_created_at_fails_closed(env):
     """AC-F1: the report's own compare clock must be a finite float —
     a missing, bool, str, int or NaN/+inf/-inf created_at can never
