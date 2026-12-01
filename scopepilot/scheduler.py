@@ -116,11 +116,12 @@ def _selector_for_attempt(conn, task, attempt_id):
 
 
 def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
-    """Fill terminal-attempt death evidence without overwriting the
-    first durable observation."""
+    """Persist terminal diagnostics and explain any unavailable evidence."""
     att = _attempt(conn, attempt_id)
     try:
-        wall = max(0.0, float(now or 0) - float(att["created_at"]))
+        if now is None:
+            raise TypeError("terminal timestamp unavailable")
+        wall = max(0.0, float(now) - float(att["created_at"]))
     except (TypeError, ValueError):
         wall = None
     d = diagnostics or {}
@@ -133,6 +134,32 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
             except ValueError:
                 exit_signal = f"SIG{-exit_code}"
         exit_code = None
+    fields = {
+        "exit_code": exit_code,
+        "exit_signal": exit_signal,
+        "wall_seconds": wall,
+        "last_output_at": d.get("last_output_at"),
+        "log_bytes": d.get("log_bytes"),
+    }
+    reasons = dict(d.get("unknown_reasons") or {})
+    if exit_code is None and exit_signal is None:
+        reason = "runner supplied neither exit code nor signal"
+        reasons.setdefault("exit_code", reason)
+        reasons.setdefault("exit_signal", reason)
+    elif exit_code is None:
+        reasons.setdefault("exit_code", "process ended by signal")
+    elif exit_signal is None:
+        reasons.setdefault("exit_signal", "process ended with an exit code")
+    if wall is None:
+        reasons.setdefault(
+            "wall_seconds",
+            "terminal timestamp or attempt creation time is unavailable")
+    if fields["last_output_at"] is None:
+        reasons.setdefault("last_output_at",
+                           "runner supplied no last-output timestamp")
+    if fields["log_bytes"] is None:
+        reasons.setdefault("log_bytes", "runner supplied no log byte count")
+    first_end = att["ended_at"] is None
     conn.execute(
         "UPDATE attempts SET ended_at=COALESCE(ended_at, ?),"
         " exit_code=COALESCE(exit_code, ?),"
@@ -141,8 +168,70 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
         " last_output_at=COALESCE(last_output_at, ?),"
         " log_bytes=COALESCE(log_bytes, ?)"
         " WHERE attempt_id=?",
-        (now, exit_code, exit_signal, wall, d.get("last_output_at"),
-         d.get("log_bytes"), attempt_id))
+        (now, exit_code, exit_signal, wall, fields["last_output_at"],
+         fields["log_bytes"], attempt_id))
+    if first_end:
+        record_event(
+            conn, "attempt.ended", "coordinator",
+            project_id=att["project_id"], attempt_id=attempt_id,
+            payload=json.dumps({
+                "diagnostics": fields,
+                "null_reasons": {key: reasons[key] for key, value
+                                 in fields.items()
+                                 if value is None and key in reasons},
+            }), now=now)
+
+
+_ATTEMPT_DIAGNOSTIC_FIELDS = (
+    "exit_code", "exit_signal", "last_output_at", "log_bytes",
+)
+
+
+def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
+                             unavailable_reason=None):
+    """Merge caller- or runner-provided terminal evidence without guessing."""
+    result = dict(diagnostics or {})
+    reasons = dict(result.get("unknown_reasons") or {})
+    handle = att["external_handle"]
+    runner_evidence = {}
+    if runner is not None and handle is not None:
+        for operation in ("inspect", "collect"):
+            method = getattr(runner, operation, None)
+            if not callable(method):
+                continue
+            try:
+                evidence = method(handle)
+            except Exception as exc:
+                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                    reasons.setdefault(
+                        key, f"runner {operation} failed ({type(exc).__name__})")
+                continue
+            if isinstance(evidence, dict):
+                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                    if evidence.get(key) is not None:
+                        runner_evidence[key] = evidence[key]
+    for key, value in runner_evidence.items():
+        if result.get(key) is None:
+            result[key] = value
+    reason = unavailable_reason
+    if runner is not None and handle is None:
+        reason = "attempt has no external handle"
+    if reason:
+        code = result.get("exit_code")
+        sig = result.get("exit_signal")
+        has_code = (isinstance(code, int) and code >= 0) or (
+            code is not None and not isinstance(code, int))
+        has_signal = sig is not None or (isinstance(code, int) and code < 0)
+        for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+            if result.get(key) is not None:
+                continue
+            if key == "exit_signal" and has_code:
+                continue
+            if key == "exit_code" and has_signal:
+                continue
+            reasons.setdefault(key, reason)
+    result["unknown_reasons"] = reasons
+    return result
 
 
 def _contract_fields(conn, task, *, attempt_id, account_id, fence,
@@ -944,7 +1033,7 @@ def launch(conn, runner, attempt, *, now=None):
     return None
 
 
-def _fail_launch(conn, attempt, error, now):
+def _fail_launch(conn, attempt, error, now, diagnostics=None):
     """Launch never reached a child: abandon the intent, free the
     reservation and recycle the task. Conditional on the attempt still
     being 'reserved' — a concurrent stop/quarantine owns resolution."""
@@ -955,7 +1044,13 @@ def _fail_launch(conn, attempt, error, now):
             (str(now), attempt["attempt_id"]))
         if cur.rowcount == 0:
             return
-        record_attempt_end(conn, attempt["attempt_id"], now=now)
+        if diagnostics is None:
+            diagnostics = {
+                "unknown_reasons": {
+                    key: "launch created no child; process diagnostics do not apply"
+                    for key in _ATTEMPT_DIAGNOSTIC_FIELDS}}
+        record_attempt_end(conn, attempt["attempt_id"], now=now,
+                           diagnostics=diagnostics)
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=?", (attempt["attempt_id"],))
@@ -1005,11 +1100,21 @@ def _resolve_start_error(conn, runner, attempt, err, now):
             except Exception:
                 pass              # cancel returning is not proof (F11)
             if _termination_verified(runner, handle):
-                _fail_launch(conn, attempt, str(err), now)
+                _fail_launch(
+                    conn, attempt, str(err), now,
+                    diagnostics=_attempt_end_diagnostics(
+                        dict(attempt, external_handle=handle), runner,
+                        unavailable_reason=(
+                            "runner did not provide terminal diagnostics")))
                 return
         # could not prove the child dead — quarantine below
     elif probe == "never":
-        _fail_launch(conn, attempt, str(err), now)
+        _fail_launch(
+            conn, attempt, str(err), now,
+            diagnostics={
+                "unknown_reasons": {
+                    key: "runner proved the process was never launched"
+                    for key in _ATTEMPT_DIAGNOSTIC_FIELDS}})
         return
     # 'unknown', 'never' while a start was in flight at probe time
     # (the spawn may still land), or a launched child whose death is
@@ -2060,7 +2165,8 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
 
 
 def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
-                     report_digest="", report=None, now=None):
+                     report_digest="", report=None, now=None, runner=None,
+                     diagnostics=None):
     """Validate live submission authority (fence + state), then commit a
     submission receipt. Identical retries return the original receipt."""
     with tx(conn):
@@ -2114,7 +2220,14 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         # unresolved-AO-spawn guard inside release_slots keys on the
         # pre-submit state; releasing after the state update would
         # hide a claimed NULL-handle attempt behind a terminal state.
-        record_attempt_end(conn, attempt_id, now=now)
+        end_diagnostics = _attempt_end_diagnostics(
+            att, runner, diagnostics,
+            unavailable_reason=(
+                "runner adapter was not supplied to submission"
+                if runner is None else
+                "runner did not provide terminal diagnostics"))
+        record_attempt_end(conn, attempt_id, now=now,
+                           diagnostics=end_diagnostics)
         release_slots(conn, attempt_id)
         conn.execute(
             "UPDATE attempts SET state='submitted', updated_at=?"
@@ -2139,7 +2252,8 @@ def spawn_in_flight(att) -> bool:
             and att["external_handle"] is None)
 
 
-def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
+def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
+                 runner=None, diagnostics=None):
     with tx(conn):
         att = _attempt(conn, attempt_id)
         if att["state"] in ("stopped", "failed", "abandoned",
@@ -2176,7 +2290,9 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped"):
                              {"reason": f"stop-{att['state']}"}),
                          now=now)
         else:
-            _release_and_finish(conn, attempt_id, final_state, now)
+            _release_and_finish(
+                conn, attempt_id, final_state, now, runner=runner,
+                diagnostics=diagnostics)
             # recycle only on the release path, and only when no other
             # live attempt claims the task (F8): a quarantined attempt
             # keeps the task reserved until reconcile resolves it
@@ -2330,7 +2446,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 _release_and_finish(
                     conn, att["attempt_id"],
                     "abandoned" if att["state"] == "reserved"
-                    else "stopped", now)
+                    else "stopped", now, runner=runner)
                 _recycle_task_if_unclaimed(
                     conn, att["task_id"], att["task_revision"],
                     att["attempt_id"])
@@ -2355,7 +2471,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         " WHERE attempt_id=? AND status='pending'",
                         (att["attempt_id"],))
                     _release_and_finish(conn, att["attempt_id"], "stopped",
-                                        now)
+                                        now, runner=runner)
                     _recycle_task_if_unclaimed(
                         conn, att["task_id"], att["task_revision"],
                         att["attempt_id"])
@@ -2577,8 +2693,16 @@ def _bump_task_fence(conn, task_id, task_revision, now):
         (cur.lastrowid, task_id, task_revision))
 
 
-def _release_and_finish(conn, attempt_id, state, now):
-    record_attempt_end(conn, attempt_id, now=now)
+def _release_and_finish(conn, attempt_id, state, now, *, runner=None,
+                        diagnostics=None):
+    att = _attempt(conn, attempt_id)
+    reason = ("runner adapter was not supplied to terminal transition"
+              if runner is None else
+              "runner did not provide terminal diagnostics")
+    end_diagnostics = _attempt_end_diagnostics(
+        att, runner, diagnostics, unavailable_reason=reason)
+    record_attempt_end(conn, attempt_id, now=now,
+                       diagnostics=end_diagnostics)
     release_slots(conn, attempt_id)
     conn.execute(
         "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?",

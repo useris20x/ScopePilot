@@ -4,6 +4,10 @@ from importlib import resources
 
 from .errors import Conflict
 
+
+class InvalidThreatMap(Conflict):
+    """Raised when a tier-A candidate's threat_map fails validation."""
+
 _ID_RE = re.compile(r"^(T\d+)\s")
 _NA_RE = re.compile(r"^n/a: (.+)$")
 _MITIGATED_RE = re.compile(r"^mitigated: (.+):([1-9]\d*); test: (.+)$")
@@ -79,10 +83,10 @@ def _valid_entry(value) -> bool:
 def validate_threat_map(mapping, required_ids) -> None:
     required = parse_threat_ids(required_ids) if required_ids else []
     if mapping is None:
-        raise Conflict("threat_map missing required entries: "
-                       + ", ".join(required))
+        raise InvalidThreatMap("threat_map missing required entries: "
+                               + ", ".join(required))
     if not isinstance(mapping, dict):
-        raise Conflict("threat_map must be an object")
+        raise InvalidThreatMap("threat_map must be an object")
 
     missing = []
     for tid in required:
@@ -91,13 +95,14 @@ def validate_threat_map(mapping, required_ids) -> None:
                 or (isinstance(value, str) and not value.strip())):
             missing.append(tid)
     if missing:
-        raise Conflict("threat_map missing required entries: "
-                       + ", ".join(missing))
+        raise InvalidThreatMap("threat_map missing required entries: "
+                               + ", ".join(missing))
 
     known = set(checklist_ids())
     unknown = [key for key in mapping if key not in known]
     if unknown:
-        raise Conflict("unknown threat id(s): " + ", ".join(map(str, unknown)))
+        raise InvalidThreatMap(
+            "unknown threat id(s): " + ", ".join(map(str, unknown)))
     for tid, value in mapping.items():
         if not _valid_entry(value):
-            raise Conflict(f"bad threat_map format for {tid}")
+            raise InvalidThreatMap(f"bad threat_map format for {tid}")

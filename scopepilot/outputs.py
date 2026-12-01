@@ -35,10 +35,10 @@ Callers verify task binding through `Result.expect(**fields)` so
 subject binding stays checkable.
 
 `classify_failure(result, log_text)` decides whether a failed attempt
-consumes its budget. It always returns one of quota, auth, model,
-timeout, infra or incorrect_result — evidenced provider-side causes
-return counts_against_budget=False; an unusable, misbound or
-unexplained artifact is "incorrect_result" and counts.
+consumes its budget. It returns one of quota, auth, model, timeout,
+infra, killed, unknown or incorrect_result — evidenced provider-side
+causes return counts_against_budget=False; an unusable, misbound,
+unexplained or unconfirmed failure counts against the budget.
 """
 
 import json
@@ -234,10 +234,11 @@ def _object_extent(text, i, single=True):
 class Failure:
     """How a failed attempt is charged.
 
-    error_class is quota|auth|model|timeout|infra|incorrect_result —
-    never "other". Provider-side classes are transient for the task
-    (counts_against_budget=False); an unexplained failure is charged as
-    incorrect_result so it cannot retry forever.
+    error_class is quota|auth|model|timeout|infra|killed|unknown|
+    incorrect_result — never "other". Provider-side classes are
+    transient for the task (counts_against_budget=False); an unexplained
+    or unconfirmed failure counts against the budget so it cannot retry
+    forever.
     """
     error_class: str
     counts_against_budget: bool
@@ -290,7 +291,7 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     if result is not None and result.error == BINDING_MISMATCH:
         return Failure("incorrect_result", True,
                        "output binds a different subject")
-    if exit_signal is None and isinstance(exit_code, int) and exit_code < 0:
+    if exit_signal is None and type(exit_code) is int and exit_code < 0:
         try:
             exit_signal = signal.Signals(-exit_code).name
         except ValueError:
@@ -298,6 +299,11 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     if exit_signal and not (log_text or "").strip():
         return Failure("killed", False,
                        f"terminated by {exit_signal} with an empty log")
+    if log_text is None or not str(log_text).strip():
+        return Failure("unknown", True, "missing or empty backend log")
+    if type(exit_code) is not int:
+        return Failure("unknown", True,
+                       "missing or non-integer exit status")
     hit = _log_class(log_text)
     if hit:
         cls, pat = hit

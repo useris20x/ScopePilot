@@ -69,7 +69,7 @@ def drain(conn, account_id, now=None):
                  payload=json.dumps({"account_id": account_id}), now=now)
 
 
-def revoke(conn, account_id, now=None):
+def revoke(conn, account_id, now=None, *, runners=None, diagnostics=None):
     _get(conn, account_id)
     # D-58/C2: the whole revoke is ONE transaction. The connection is
     # autocommit (isolation_level=None), so without BEGIN IMMEDIATE the
@@ -87,7 +87,8 @@ def revoke(conn, account_id, now=None):
             (account_id,),
         )
         live = conn.execute(
-            "SELECT a.attempt_id, a.task_id, a.task_revision"
+            "SELECT a.attempt_id, a.task_id, a.task_revision,"
+            " a.external_handle, a.backend, a.runner"
             " FROM attempts a"
             " WHERE a.account_id=? AND a.state IN"
             " ('reserved','running','waiting_decision','cancelling',"
@@ -97,7 +98,17 @@ def revoke(conn, account_id, now=None):
         from . import scheduler
         for att in live:
             _bump_fence(conn, att["task_id"], att["task_revision"], now)
-            scheduler.record_attempt_end(conn, att["attempt_id"], now=now)
+            runner = (runners or {}).get(att["runner"] or att["backend"])
+            attempt_diagnostics = scheduler._attempt_end_diagnostics(
+                att, runner,
+                (diagnostics or {}).get(att["attempt_id"]),
+                unavailable_reason=(
+                    "runner adapter was not supplied to account revoke"
+                    if runner is None else
+                    "runner did not provide terminal diagnostics"))
+            scheduler.record_attempt_end(
+                conn, att["attempt_id"], now=now,
+                diagnostics=attempt_diagnostics)
             _release_slots(conn, att["attempt_id"])
             conn.execute(
                 "UPDATE attempts SET state='stopped', updated_at=?"

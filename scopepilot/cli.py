@@ -479,7 +479,7 @@ def _dispatch(args, conn, clock):
                     (args.id,)):
                 ao_agent.ensure_no_live_session(
                     conn, r["attempt_id"], now=now)
-            accounts.revoke(conn, args.id, now=now)
+            accounts.revoke(conn, args.id, now=now, runners=_all_runners(args))
             return {"account_id": args.id, "lifecycle": "revoked"}
         if args.sub == "enable":
             accounts.set_enabled(conn, args.id, True, now=now)
@@ -643,7 +643,8 @@ def _dispatch(args, conn, clock):
         sid = scheduler.submit_candidate(
             conn, attempt_id=args.id, candidate_sha=args.candidate,
             idempotency_key=args.idempotency_key,
-            report_digest=args.report_digest, report=report, now=now)
+            report_digest=args.report_digest, report=report, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))
         return {"submission_id": sid}
 
     if args.cmd == "attempt" and args.sub == "show":
@@ -668,7 +669,8 @@ def _dispatch(args, conn, clock):
         ao_agent.ensure_session_dead(conn, args.id, now=now)
         return {"successor": handoff.handoff(
             conn, attempt_id=args.id, to_backend=args.backend,
-            reason=args.reason, checkpoint_sha=args.checkpoint, now=now)}
+            reason=args.reason, checkpoint_sha=args.checkpoint, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))}
 
     if args.cmd == "attempt" and args.sub == "attach":
         handoff.attach(conn, attempt_id=args.id,
@@ -795,6 +797,15 @@ def _all_runners(args):
     return {"fake": FakeRunner(f"{args.data_dir}/fake-runner.json"),
             "acpx": AcpxRunner(f"{args.data_dir}/profiles/acpx"),
             "local": LocalRunner(f"{args.data_dir}/local-runner.json")}
+
+
+def _attempt_runner(conn, attempt_id, runners):
+    row = conn.execute(
+        "SELECT runner, backend FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if row is None:
+        return None
+    return runners.get(row["runner"] or row["backend"])
 
 
 def _ao_detect_all(conn, now, project_id=None):

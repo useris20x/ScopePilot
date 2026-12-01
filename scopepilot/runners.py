@@ -35,6 +35,32 @@ def _output_log_stats(log_path, err_path):
     return {"log_bytes": total, "last_output_at": newest}
 
 
+_OUTPUT_TAIL_BYTES = 64 * 1024
+
+
+def _output_log_tails(output_path, log_path):
+    """Read bounded tails from the already-sanitized durable runner files."""
+    def tail(path):
+        if not path:
+            return ""
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                start = max(0, f.tell() - _OUTPUT_TAIL_BYTES)
+                f.seek(start)
+                data = f.read(_OUTPUT_TAIL_BYTES)
+        except OSError:
+            return ""
+        if start > 0:
+            i = 0
+            while i < 3 and i < len(data) and (data[i] & 0xC0) == 0x80:
+                i += 1
+            data = data[i:]
+        return data.decode("utf-8", errors="replace")
+
+    return {"output": tail(output_path), "log": tail(log_path)}
+
+
 def _fsync_dir(path):
     """fsync a directory so a just-created/removed entry in it is
     durable across a crash (AC-S3). Fails CLOSED: an open/fsync error
@@ -1211,6 +1237,7 @@ class AcpxRunner:
         # provider output was sanitized by the supervisor before it
         # ever reached these files; classify on the recovered evidence
         stats = _output_log_stats(h["log_path"], h["err_path"])
+        tails = _output_log_tails(h["log_path"], h["err_path"])
         exit_signal = None
         if isinstance(rc, int) and rc < 0:
             try:
@@ -1220,7 +1247,7 @@ class AcpxRunner:
         if h.get("status") == "cancelled":
             return {"outcome": "permanent_failure", "handle": handle,
                     "status": "cancelled", "pid": h["pid"],
-                    "exit_signal": exit_signal, **stats}
+                    "exit_signal": exit_signal, **stats, **tails}
         events, malformed = self._read_events(h["log_path"])
         outcome, detail = _classify_events(
             events, malformed, exit_code=rc if rc is not None else -1)
@@ -1228,7 +1255,7 @@ class AcpxRunner:
                 "pid": h["pid"], "exit_code": rc,
                 "exit_signal": exit_signal,
                 "events": len(events), "malformed_events": malformed,
-                "detail": detail, **stats}
+                "detail": detail, **stats, **tails}
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.
@@ -1430,7 +1457,7 @@ class AcpxRunner:
                         events.append(json.loads(line))
                     except json.JSONDecodeError:
                         malformed += 1
-        except FileNotFoundError:
+        except OSError:
             pass
         return events, malformed
 
