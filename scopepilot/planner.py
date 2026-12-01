@@ -86,6 +86,8 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import subprocess
 import threading
 import time
 
@@ -537,6 +539,96 @@ def _pushed_result(conn, attempt_id, role, *, data_dir, clock):
     return _parse_result(raw, role), True
 
 
+def _open_inbox_file(root, parts):
+    """Open a ref file beneath the worker-writable inbox without
+    following symlinks at the root, any directory component or the
+    final file. Returns an fd or None."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dirfd = None
+    try:
+        dirfd = os.open(root, os.O_RDONLY | nofollow | directory)
+        for part in parts[:-1]:
+            nextfd = os.open(part, os.O_RDONLY | nofollow | directory,
+                             dir_fd=dirfd)
+            os.close(dirfd)
+            dirfd = nextfd
+        return os.open(parts[-1], os.O_RDONLY | nofollow | nonblock,
+                       dir_fd=dirfd)
+    except OSError:
+        return None
+    finally:
+        if dirfd is not None:
+            os.close(dirfd)
+
+
+def _read_inbox_file(root, parts, limit):
+    fd = _open_inbox_file(root, parts)
+    if fd is None:
+        return None
+    data = b""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        return None
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
+def _oid(text):
+    value = (text or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        return value.lower()
+    return None
+
+
+def _inbox_ref_sha(inbox, ref):
+    """Resolve a ref from the bare inbox's loose/packed ref files.
+    This must not invoke host git: the inbox is worker-writable, so the
+    planner must never use it as git cwd or GIT_DIR. The only
+    inbox-related host git in this flow is scheduler's canonical-side
+    fetch. Symlink escapes are refused component by component, which
+    prevents a canonical mirror file from masquerading as inbox state."""
+    parts = ref.split("/")
+    if (not ref.startswith("refs/")
+            or any(p in ("", ".", "..") for p in parts)):
+        return None
+    loose = _read_inbox_file(inbox, parts, 128)
+    if loose is not None:
+        return _oid(loose)
+    packed = _read_inbox_file(inbox, ["packed-refs"], 1024 * 1024)
+    if packed is None:
+        return None
+    for line in packed.splitlines():
+        if not line or line.startswith(("#", "^")):
+            continue
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == ref:
+            return _oid(fields[0])
+    return None
+
+
+def _trusted_rev_parse_or_none(repo, ref):
+    try:
+        return gitops.git_no_hooks("rev-parse", "--verify", "-q", ref,
+                                   cwd=repo)
+    except subprocess.CalledProcessError:
+        return None
+
+
 def _candidate_sha(canon, inbox, ref):
     """(sha, None) or (None, detail): resolve the attempt's candidate
     sha. The per-attempt inbox is AUTHORITATIVE — the workdir's fetch
@@ -550,10 +642,10 @@ def _candidate_sha(canon, inbox, ref):
     sandbox-side) — never resurrect it."""
     if not os.path.isdir(inbox):
         return None, "candidate inbox missing"
-    inbox_sha = gitops.rev_parse_or_none(inbox, ref)
+    inbox_sha = _inbox_ref_sha(inbox, ref)
     if inbox_sha is not None:
         return inbox_sha, None
-    canon_sha = (gitops.rev_parse_or_none(canon, ref)
+    canon_sha = (_trusted_rev_parse_or_none(canon, ref)
                  if os.path.isdir(canon) else None)
     if canon_sha is not None:
         return None, (f"candidate ref inconsistent: canonical holds"
@@ -567,14 +659,14 @@ def _result_blob(repo, sha, name):
     the blob size is checked BEFORE the read so an oversize artifact
     never materializes in memory."""
     try:
-        size = int(gitops.git("cat-file", "-s", f"{sha}:{name}",
-                              cwd=repo))
+        size = int(gitops.git_no_hooks("cat-file", "-s", f"{sha}:{name}",
+                                       cwd=repo))
     except Exception:
         return None, "result file missing"
     if size > RESULT_FILE_MAX_BYTES:
         return None, "result file exceeds 1 MiB bound"
     try:
-        return gitops.git("show", f"{sha}:{name}", cwd=repo), None
+        return gitops.git_no_hooks("show", f"{sha}:{name}", cwd=repo), None
     except Exception:
         return None, "result file unreadable"
 

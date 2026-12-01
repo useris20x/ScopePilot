@@ -1,11 +1,13 @@
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import secrets
 import signal
 import sqlite3
 import subprocess
@@ -164,50 +166,318 @@ def _probe_with_intents(runner, attempt_id):
     return "never" if os.path.exists(runner.state_path) else "unknown"
 
 
-def _pid_alive(pid) -> bool:
-    """/proc state: zombies ("Z") report alive to kill(pid,0) — check the
-    state char so a terminated child reads as exited."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except (FileNotFoundError, IndexError, PermissionError):
-        pass
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError, OverflowError,
-            TypeError):
-        return False
+class _ProcTable(dict):
+    """A /proc snapshot plus completeness evidence. A numeric entry that
+    cannot be read makes the scan incomplete: absence from the visible
+    rows is not proof that no worker process is hidden."""
+
+    def __init__(self, rows=(), errors=()):
+        super().__init__(rows)
+        self.errors = list(errors)
+        self.incomplete = bool(errors)
 
 
-def _proc_identity(pid):
-    """(boot_id, starttime) of a live process — the identity recorded at
-    launch so a reconstructed runner can prove a pid is still the child
-    it spawned before signalling it (PID-reuse guard)."""
+class _TreeEvidence(dict):
+    """Process-tree evidence plus conservative ambiguity markers."""
+
+    def __init__(self, rows=(), *, incomplete=False, ambiguous=False,
+                 reasons=()):
+        super().__init__(rows)
+        self.incomplete = incomplete
+        self.ambiguous = ambiguous
+        self.reasons = list(reasons)
+
+
+def _read_process_info(pid):
+    """One consistent /proc stat sample for pid, with boot-bound identity."""
     try:
         with open("/proc/sys/kernel/random/boot_id") as f:
             boot = f.read().strip()
-        with open(f"/proc/{pid}/stat") as f:
-            start = f.read().rsplit(")", 1)[1].split()[19]
-        return (boot, start)
-    except (OSError, IndexError):
+    except OSError as e:
+        raise RuntimeError("process identity unreadable: boot id") from e
+    with open(f"/proc/{pid}/stat") as f:
+        parts = f.read().rsplit(")", 1)[1].split()
+    return {
+        "ppid": int(parts[1]), "pgid": int(parts[2]),
+        "sid": int(parts[3]), "state": parts[0],
+        "identity": (boot, parts[19])}
+
+
+def _pid_state(pid):
+    """Tri-state process liveness: 'alive', confirmed-absent 'gone', or
+    'unknown'. EPERM/unreadable evidence is never confused with ESRCH."""
+    if not isinstance(pid, int) or pid <= 0:
+        return "unknown"
+    try:
+        info = _read_process_info(pid)
+    except FileNotFoundError:
+        info = None
+    except (OSError, IndexError, ValueError, TypeError, RuntimeError):
+        info = None
+    else:
+        return "gone" if info["state"] == "Z" else "alive"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except (PermissionError, OverflowError, TypeError, OSError):
+        return "unknown"
+    # kill(pid, 0) proves existence, but without a readable state the
+    # process may be a zombie or may have raced the stat read.
+    return "unknown"
+
+
+def _pid_alive(pid) -> bool:
+    """True only for confirmed non-zombie liveness. Legacy callers use a
+    bool; security decisions use _pid_state() so unreadable evidence stays
+    distinct from confirmed absence."""
+    return _pid_state(pid) == "alive"
+
+
+def _proc_identity(pid):
+    """(boot_id, starttime) of a readable process — the identity recorded
+    at launch so a reconstructed runner can prove a pid is still the child
+    it spawned before signalling it (PID-reuse guard)."""
+    try:
+        return _read_process_info(pid)["identity"]
+    except (OSError, IndexError, ValueError, TypeError, RuntimeError):
         return None
 
 
 def _owned_pid(pid, identity):
     """PID-reuse guard (policy: signal only on matching boot ID and
     start time). 'ours' — live process matches the recorded identity;
-    'gone' — pid dead or held by a different process (the child is
-    provably dead either way); 'unverifiable' — identity missing or
-    unreadable, so the pid must never be signalled."""
-    if not _pid_alive(pid):
+    'gone' — pid is confirmed absent or held by a different process (the
+    child is provably dead either way); 'unverifiable' — identity or proc
+    evidence is missing/unreadable, so the pid must never be signalled."""
+    state = _pid_state(pid)
+    if state == "gone":
         return "gone"
-    if not identity:
+    if state != "alive" or not identity:
+        return "unverifiable"
+    try:
+        expected = tuple(identity)
+    except TypeError:
         return "unverifiable"
     live = _proc_identity(pid)
     if live is None:
         return "unverifiable"
-    return "ours" if live == tuple(identity) else "gone"
+    return "ours" if live == expected else "gone"
+
+
+def _read_proc_table():
+    """Snapshot /proc as pid -> parent/group/session/boot-time identity.
+    Total scan failure raises; individual unreadable numeric entries make
+    the returned table incomplete instead of silently looking empty."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+    except OSError as e:
+        raise RuntimeError("process evidence unreadable: boot id") from e
+    try:
+        names = os.listdir("/proc")
+    except OSError as e:
+        raise RuntimeError("process evidence unreadable: /proc listing") from e
+    table = {}
+    errors = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                parts = f.read().rsplit(")", 1)[1].split()
+            table[int(name)] = {
+                "ppid": int(parts[1]), "pgid": int(parts[2]),
+                "sid": int(parts[3]), "state": parts[0],
+                "identity": (boot, parts[19])}
+        except FileNotFoundError:
+            continue                    # exited during the scan
+        except (OSError, IndexError, ValueError) as e:
+            errors.append(f"pid {name}: {e}")
+    return _ProcTable(table, errors=errors)
+
+
+def _process_tree_closure(seed, table):
+    """Close trusted seed pids over descendants and their process
+    groups/sessions. The seeds must already be trustworthy for THIS table
+    (for example an identity-verified live root); group/session numbers
+    alone are never lineage evidence for a stale seed."""
+    selected = {pid for pid in seed if pid in table}
+    changed = True
+    while changed:
+        changed = False
+        groups = {table[pid]["pgid"] for pid in selected}
+        sessions = {table[pid]["sid"] for pid in selected}
+        for pid, info in table.items():
+            if pid in selected:
+                continue
+            if (info["ppid"] in selected
+                    or info["pgid"] in groups
+                    or info["sid"] in sessions):
+                selected.add(pid)
+                changed = True
+    return {pid: dict(table[pid]) for pid in selected}
+
+
+def _snapshot_process_tree(root_pid, root_identity, table=None):
+    """Whole observable tree rooted at a live identity-verified process,
+    or None when the root cannot be verified (ambiguous evidence)."""
+    if table is None:
+        table = _read_proc_table()
+    root = table.get(root_pid)
+    if (root is None or root.get("state") == "Z" or not root_identity
+            or root["identity"] != tuple(root_identity)):
+        return None
+    members = _process_tree_closure({root_pid}, table)
+    return _TreeEvidence(
+        members, incomplete=getattr(table, "incomplete", False),
+        reasons=getattr(table, "errors", ()))
+
+
+def _expand_process_tree(members, table=None):
+    """Refresh recorded tree evidence without adopting reused pids.
+
+    Only a pid whose current boot-id/start-time still matches its recorded
+    identity is a trusted anchor. Current descendants and current members
+    of that live anchor's groups/sessions are added. A numerically reused
+    pid keeps the OLD recorded identity in the evidence, is never used as
+    an anchor, and therefore can never make its unrelated group or session
+    signalable. If such a reused pid is nevertheless reached through
+    trusted lineage, the evidence is ambiguous rather than authoritative.
+    """
+    if table is None:
+        table = _read_proc_table()
+    reasons = list(getattr(members, "reasons", ()))
+    reasons.extend(getattr(table, "errors", ()))
+    out = _TreeEvidence(
+        incomplete=(getattr(members, "incomplete", False)
+                    or getattr(table, "incomplete", False)),
+        ambiguous=getattr(members, "ambiguous", False),
+        reasons=reasons)
+    anchors = []
+    for pid, info in members.items():
+        recorded = dict(info)
+        current = table.get(pid)
+        try:
+            recorded_identity = tuple(recorded.get("identity") or ())
+        except TypeError:
+            recorded_identity = ()
+        if (current is not None and recorded_identity
+                and current["identity"] == recorded_identity):
+            recorded.update({
+                "ppid": current["ppid"], "pgid": current["pgid"],
+                "sid": current["sid"], "state": current.get("state"),
+                "identity": current["identity"]})
+            if current.get("state") != "Z":
+                anchors.append(pid)
+        out[pid] = recorded
+
+    if anchors:
+        discovered = _process_tree_closure(anchors, table)
+        for pid, info in discovered.items():
+            if pid not in out:
+                out[pid] = dict(info)
+                continue
+            try:
+                recorded_identity = tuple(out[pid].get("identity") or ())
+            except TypeError:
+                recorded_identity = ()
+            if recorded_identity == tuple(info["identity"]):
+                out[pid].update(info)
+            else:
+                # The numeric pid was reused and the replacement is reachable
+                # from the tree. It may be a legitimate new descendant or an
+                # unrelated process; either way the old evidence can no
+                # longer prove the whole tree by itself.
+                out.ambiguous = True
+                out.reasons.append(f"pid {pid}: reused inside tree lineage")
+    return out
+
+
+def _tree_evidence_state(members):
+    """'live', 'dead' or 'unknown' for recorded whole-tree evidence.
+    In particular, no live member is NOT death proof while any member or
+    the proc scan itself is unverifiable/incomplete/ambiguous."""
+    if not members:
+        return "unknown"
+    verdicts = []
+    for pid, info in members.items():
+        try:
+            verdicts.append(_owned_pid(pid, info.get("identity")))
+        except Exception:
+            verdicts.append("unverifiable")
+    if "ours" in verdicts:
+        return "live"
+    if ("unverifiable" in verdicts
+            or getattr(members, "incomplete", False)
+            or getattr(members, "ambiguous", False)):
+        return "unknown"
+    return "dead"
+
+
+def _tree_has_live_member(members):
+    return _tree_evidence_state(members) == "live"
+
+
+def _validate_tree_pgids(members):
+    own = os.getpgrp()
+    bad = sorted({info["pgid"] for info in members.values()
+                  if info["pgid"] <= 1 or info["pgid"] == own})
+    if bad:
+        raise RuntimeError(
+            f"refusing to signal unsafe process group(s): {bad}")
+
+
+def _current_group_member(pid, identity, pgid):
+    """Immediate pre-killpg proof that THIS identity still belongs to THIS
+    pgid. A stale snapshot pgid is never enough, and unsafe groups are
+    refused even if a matching member appears to exist."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return False
+    try:
+        expected = tuple(identity)
+    except TypeError:
+        return False
+    try:
+        current = _read_process_info(pid)
+    except (OSError, IndexError, ValueError, TypeError, RuntimeError):
+        return False
+    return (current["state"] != "Z" and current["identity"] == expected
+            and current["pgid"] == pgid)
+
+
+def _signal_process_tree(members, sig):
+    """Signal every verified tree process group, then each verified member.
+    Immediately before every killpg, an identity-matching live member must
+    still belong to that same PGID. Numerically reused pids and stale or
+    recycled group/session numbers are never signal authority."""
+    _validate_tree_pgids(members)
+    errors = []
+    by_group = {}
+    for pid, info in members.items():
+        by_group.setdefault(info["pgid"], []).append((pid, info))
+    for pgid, group_members in sorted(by_group.items()):
+        if not any(_current_group_member(pid, info.get("identity"), pgid)
+                   for pid, info in group_members):
+            continue
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError) as e:
+            errors.append(f"pgid {pgid}: {e}")
+    for pid, info in members.items():
+        if _owned_pid(pid, info.get("identity")) != "ours":
+            continue
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError) as e:
+            errors.append(f"pid {pid}: {e}")
+    if errors:
+        raise RuntimeError("process tree signal failed: "
+                           + "; ".join(errors))
 
 
 class Runner(Protocol):
@@ -332,9 +602,29 @@ class FakeRunner:
 # child's status. stderr is the already-open attempt log fd, and the
 # worker shares it for stdout/stderr.
 _LOCAL_SUPERVISOR_SCRIPT = r"""
-import json, os, signal, subprocess, sys
+import ctypes, json, os, signal, subprocess, sys, time
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
-proc = subprocess.Popen(sys.argv[2:], cwd=json.loads(sys.argv[1]),
+subreaper = False
+try:
+    subreaper = ctypes.CDLL("libc.so.6").prctl(36, 1) == 0  # PR_SET_CHILD_SUBREAPER
+except Exception:
+    pass
+if not subreaper:
+    sys.exit(90)       # without subreaper lineage, empty-tree proof is unsafe
+proof_path = sys.argv[2]
+proof_fd = int(sys.argv[3])
+# The nonce reaches only this supervisor through an inherited fd. It is
+# read and closed before the worker is spawned, so the worker cannot
+# inherit it or learn it from the supervisor command line.
+nonce_bytes = b""
+while True:
+    chunk = os.read(proof_fd, 128)
+    if not chunk:
+        break
+    nonce_bytes += chunk
+os.close(proof_fd)
+nonce = nonce_bytes.decode()
+proc = subprocess.Popen(sys.argv[4:], cwd=json.loads(sys.argv[1]),
                         stdin=subprocess.DEVNULL,
                         stdout=2, stderr=2, close_fds=True)
 
@@ -345,7 +635,86 @@ def fwd(sig, frame):
         pass
 signal.signal(signal.SIGTERM, fwd)
 signal.signal(signal.SIGINT, fwd)
+
+def scan_rows():
+    try:
+        rows = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat") as f:
+                    parts = f.read().rsplit(")", 1)[1].split()
+                rows[int(name)] = (int(parts[1]), parts[0], parts[19])
+            except FileNotFoundError:
+                continue
+            except Exception:
+                return None
+    except Exception:
+        return None
+    return rows
+
+def descendant_pids(rows):
+    children = {}
+    for pid, row in rows.items():
+        children.setdefault(row[0], []).append(pid)
+    stack = list(children.get(os.getpid(), ()))
+    out = set()
+    while stack:
+        pid = stack.pop()
+        if pid in out or pid not in rows:
+            continue
+        out.add(pid)
+        stack.extend(children.get(pid, ()))
+    return out
+
+def kill_descendants():
+    # The supervisor is still alive and is the subreaper, so ppid ancestry
+    # is trustworthy here. Kill every observable descendant, then repeat:
+    # a fork during one scan is caught by the next scan before exit.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        rows = scan_rows()
+        if rows is None:
+            return False
+        live = []
+        for pid in descendant_pids(rows):
+            ppid, state, start = rows[pid]
+            if state != "Z":
+                live.append((pid, start))
+        if not live:
+            return True
+        for pid, start in live:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    parts = f.read().rsplit(")", 1)[1].split()
+                if parts[0] != "Z" and parts[19] == start:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        time.sleep(0.02)
+    return False
+
+def write_exit_proof():
+    if not kill_descendants():
+        return
+    proof = {"pid": os.getpid(), "nonce": nonce, "complete": True,
+             "members": {}}
+    tmp = proof_path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(proof, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, proof_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+
 rc = proc.wait()
+write_exit_proof()
 if rc < 0:
     signal.signal(-rc, signal.SIG_DFL)
     os.kill(os.getpid(), -rc)
@@ -470,8 +839,9 @@ class LocalRunner:
 
     def _resolve_inbox(self, packet, cwd):
         """Locate the attempt push inbox without trusting the worker: an
-        explicit packet path first, then the conventional data-dir inbox,
-        then the clone's coordinator-owned origin push URL."""
+        explicit packet path first, then the conventional data-dir inbox.
+        The checkout is worker-writable, so its remote configuration is
+        never evidence and host Git is never invoked in it here."""
         attempt_id = packet["attempt_id"]
         inbox = packet.get("inbox") or packet.get("push_inbox")
         if inbox:
@@ -483,19 +853,6 @@ class LocalRunner:
                                  f"{attempt_id}.git")
         if os.path.isdir(candidate):
             return os.path.realpath(candidate)
-        if cwd:
-            try:
-                out = subprocess.run(
-                    ["git", "-C", cwd, "remote", "get-url", "--push",
-                     "origin"], stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=10)
-                url = out.stdout.strip()
-                if url.startswith("file://"):
-                    url = url[7:]
-                if out.returncode == 0 and url and os.path.isdir(url):
-                    return os.path.realpath(url)
-            except (OSError, subprocess.SubprocessError):
-                pass
         return None
 
     def _open_log(self, attempt_id):
@@ -601,6 +958,9 @@ class LocalRunner:
         # as 'unknown', never 'never'
         self._intents.write(attempt_id, "local")
         log_fd = None
+        proof_r = None
+        proof_path = None
+        proof_nonce = None
         try:
             launcher = packet.get("launcher")
             if not launcher:
@@ -667,10 +1027,34 @@ class LocalRunner:
                     inbox=inbox, env=env, packet_file=packet_file,
                     sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
             log_fd = self._open_log(attempt_id)
+            proof_dir = os.path.join(self.data_dir, "local-exit")
+            # Crash loss of this post-exit evidence is fail-closed ambiguity;
+            # it does not need the pre-spawn directory fsync that durable
+            # handles/intents require.
+            os.makedirs(proof_dir, exist_ok=True)
+            proof_path = os.path.join(proof_dir, f"{attempt_id}.json")
+            try:
+                os.unlink(proof_path)
+            except FileNotFoundError:
+                pass
+            proof_nonce = secrets.token_hex(32)
+            proof_r, proof_w = os.pipe()
+            try:
+                nonce_bytes = proof_nonce.encode()
+                written = 0
+                while written < len(nonce_bytes):
+                    written += os.write(proof_w, nonce_bytes[written:])
+            finally:
+                os.close(proof_w)
         except Exception:
             # every failure BEFORE the spawn call proves no child
             # exists — discharge the intent so probe may honestly
             # answer 'never'
+            if proof_r is not None:
+                try:
+                    os.close(proof_r)
+                except OSError:
+                    pass
             if log_fd is not None:
                 try:
                     os.close(log_fd)
@@ -679,12 +1063,22 @@ class LocalRunner:
             self._intents.clear(attempt_id)
             raise
         try:
-            proc = subprocess.Popen(
-                [sys.executable, "-c", _LOCAL_SUPERVISOR_SCRIPT,
-                 json.dumps(cwd if cwd_present else None)] + argv,
-                env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=log_fd,
-                start_new_session=True, close_fds=True)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c",
+                     _LOCAL_SUPERVISOR_SCRIPT,
+                     json.dumps(cwd if cwd_present else None), proof_path,
+                     str(proof_r)] + argv,
+                    env=env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=log_fd,
+                    start_new_session=True, close_fds=True,
+                    pass_fds=(proof_r,))
+            finally:
+                try:
+                    os.close(proof_r)
+                except OSError:
+                    pass
+                proof_r = None
         except OSError:
             # Popen's documented spawn-failure class (fork or exec
             # failure surfaces via the errpipe protocol) provably
@@ -711,41 +1105,265 @@ class LocalRunner:
             os.close(log_fd)
         except OSError:
             pass
-        # the child exists: re-bind the intent with its pid so residue
-        # from a crash before the durable handle identifies the orphan
-        self._intents.update(attempt_id, "local",
-                             extra={"pid": proc.pid})
+        # the child exists: re-bind the intent with its pid/identity so
+        # residue from a crash before the durable handle identifies the
+        # orphan without making a numerically reused pid signalable
+        ident = _proc_identity(proc.pid)
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = None
+        try:
+            sid = os.getsid(proc.pid)
+        except OSError:
+            sid = None
+        self._intents.update(
+            attempt_id, "local",
+            extra={"pid": proc.pid,
+                   "proc_identity": list(ident) if ident else None,
+                   "pgid": pgid, "sid": sid})
         handle = f"local-{attempt_id}"
         state = self._load()
         state["handles"][handle] = {
             "attempt_id": attempt_id, "pid": proc.pid,
+            "proc_identity": list(ident) if ident else None,
+            "pgid": pgid, "sid": sid,
+            "exit_proof_path": proof_path,
+            "exit_proof_nonce_sha256": hashlib.sha256(
+                proof_nonce.encode()).hexdigest(),
             "status": "running"}
         self._save(state)
         self._intents.clear(attempt_id)         # durable handle exists
         return handle
 
+    term_grace = 0.5
+    kill_grace = 1.0
+    tree_poll = 0.02
+
     def _alive(self, pid):
         return _pid_alive(pid)
+
+    @staticmethod
+    def _pack_tree(members):
+        return {str(pid): {
+            "ppid": info["ppid"], "pgid": info["pgid"],
+            "sid": info["sid"],
+            "identity": list(info["identity"])}
+            for pid, info in members.items()}
+
+    @staticmethod
+    def _unpack_tree(raw, *, incomplete=False, ambiguous=False, reasons=()):
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("tree evidence is not an object")
+        members = _TreeEvidence(
+            incomplete=incomplete, ambiguous=ambiguous, reasons=reasons)
+        for key, info in raw.items():
+            ident = info.get("identity")
+            if not isinstance(ident, (list, tuple)) or len(ident) != 2:
+                raise ValueError("tree evidence identity is invalid")
+            members[int(key)] = {
+                "ppid": int(info["ppid"]), "pgid": int(info["pgid"]),
+                "sid": int(info["sid"]), "identity": tuple(ident)}
+        return members
+
+    @staticmethod
+    def _remember_tree(h, members):
+        h["tree_members"] = LocalRunner._pack_tree(members)
+        h["tree_incomplete"] = bool(getattr(members, "incomplete", False))
+        h["tree_ambiguous"] = bool(getattr(members, "ambiguous", False))
+        reasons = list(getattr(members, "reasons", ()))
+        if reasons:
+            h["tree_evidence_errors"] = reasons[-10:]
+        else:
+            h.pop("tree_evidence_errors", None)
+
+    def _terminate_tree(self, members):
+        """TERM then KILL a snapshotted tree, refreshing evidence while any
+        recorded parent/group remains. Returns (verified_dead, evidence).
+        Lack of a live member is never treated as death while the evidence
+        is unreadable, incomplete or ambiguous."""
+        members = _expand_process_tree(members)
+        _validate_tree_pgids(members)
+        for sig, grace in ((signal.SIGTERM, self.term_grace),
+                           (signal.SIGKILL, self.kill_grace)):
+            members = _expand_process_tree(members)
+            state = _tree_evidence_state(members)
+            if state == "dead":
+                return True, members
+            if state == "live":
+                _signal_process_tree(members, sig)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                members = _expand_process_tree(members)
+                if _tree_evidence_state(members) == "dead":
+                    return True, members
+                time.sleep(self.tree_poll)
+        members = _expand_process_tree(members)
+        return _tree_evidence_state(members) == "dead", members
+
+    def _tree_status(self, h):
+        """Terminal status only from the recorded whole-tree evidence once
+        cancellation evidence exists; before cancellation the supervisor's
+        identity-guarded liveness is the live-process observation."""
+        raw = h.get("tree_members")
+        if raw is not None:
+            try:
+                members = self._unpack_tree(
+                    raw,
+                    incomplete=bool(h.get("tree_incomplete")),
+                    ambiguous=bool(h.get("tree_ambiguous")),
+                    reasons=h.get("tree_evidence_errors", ()))
+                members = _expand_process_tree(members)
+            except Exception:
+                return "unknown"
+            state = _tree_evidence_state(members)
+            if state == "live":
+                return "running"
+            if state == "dead":
+                return "exited"
+            return "unknown"
+        if h.get("termination_unknown"):
+            return "unknown"
+        ident = h.get("proc_identity")
+        if ident:
+            verdict = _owned_pid(h["pid"], ident)
+            if verdict == "ours":
+                return "running"
+            if verdict == "unverifiable":
+                return "unknown"
+            proof = self._exit_proof_tree(h)
+            # New supervisors prove an empty descendant tree before natural
+            # exit. Without that proof, a dead/missing root is ambiguity,
+            # never evidence that descendants died — including legacy rows.
+            return "exited" if proof is not None and not proof else "unknown"
+        state = _pid_state(h["pid"])
+        if state == "alive":
+            return "running"
+        # Without a recorded boot/start identity there is no trustworthy
+        # lineage evidence at all; even a confirmed-absent numeric pid is
+        # not proof that the original worker's descendants are gone.
+        return "unknown"
 
     def inspect(self, handle: str) -> dict:
         h = self._load()["handles"].get(handle)
         if not h:
             return {"status": "gone"}
-        return {"status": "running" if self._alive(h["pid"]) else "exited",
-                "pid": h["pid"]}
+        if h.get("status") == "cancelled":
+            # cancel() persists this state only after whole-tree death was
+            # verified; keep the runner's long-standing external terminal
+            # spelling ('exited') for scheduler/compatibility.
+            status = "exited"
+        else:
+            status = self._tree_status(h)
+        return {"status": status, "pid": h["pid"]}
 
     def send_answer(self, handle: str, decision: str) -> None:
         state = self._load()
         state["handles"].setdefault(handle, {})["last_answer"] = decision
         self._save(state)
 
+    def _exit_proof_tree(self, h):
+        """Supervisor-written descendant evidence, bound to the handle's
+        pid and per-launch nonce. Invalid/absent proof is ambiguity, never
+        evidence of death."""
+        path = h.get("exit_proof_path")
+        nonce_hash = h.get("exit_proof_nonce_sha256")
+        if not path or not nonce_hash:
+            return None
+        try:
+            with open(path) as f:
+                proof = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if (not isinstance(proof, dict) or proof.get("complete") is not True
+                or proof.get("pid") != h.get("pid")):
+            return None
+        nonce = proof.get("nonce")
+        if (not isinstance(nonce, str)
+                or hashlib.sha256(nonce.encode()).hexdigest() != nonce_hash):
+            return None
+        try:
+            # Only an empty tree is trustworthy post-exit evidence: the
+            # supervisor writes it after reaping descendants while it was
+            # still live. A non-empty post-exit snapshot cannot prove that
+            # no descendant forked after the snapshot.
+            if proof.get("members") != {}:
+                return None
+            return self._unpack_tree(proof.get("members"))
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def cancel(self, handle: str) -> None:
         state = self._load()
         h = state["handles"].get(handle)
-        if h and self._alive(h["pid"]):
-            os.kill(h["pid"], signal.SIGTERM)
-            h["status"] = "cancelled"
+        if not h or h.get("status") == "cancelled":
+            return
+        pid = h.get("pid")
+        ident = h.get("proc_identity")
+        if not isinstance(pid, int) or not ident:
+            h["status"] = "unknown"
+            h["termination_unknown"] = True
             self._save(state)
+            raise RuntimeError(
+                "local cancel: missing pid identity evidence")
+
+        members = None
+        dead = False
+        try:
+            if h.get("tree_members") is not None:
+                members = self._unpack_tree(
+                    h.get("tree_members"),
+                    incomplete=bool(h.get("tree_incomplete")),
+                    ambiguous=bool(h.get("tree_ambiguous")),
+                    reasons=h.get("tree_evidence_errors", ()))
+                members = _expand_process_tree(members)
+                dead = _tree_evidence_state(members) == "dead"
+            if not dead:
+                if members is None:
+                    members = _snapshot_process_tree(pid, ident)
+                    if members is None:
+                        members = self._exit_proof_tree(h)
+                    if members is None:
+                        raise RuntimeError(
+                            "supervisor identity/tree evidence ambiguous")
+                if not members:
+                    # The supervisor proved at child exit that no descendant
+                    # existed. Empty evidence is terminal only because it is
+                    # nonce/pid-bound supervisor evidence; an empty /proc scan
+                    # by itself is never proof.
+                    dead = True
+                else:
+                    self._remember_tree(h, members)
+                    h["status"] = "cancelling"
+                    h.pop("termination_unknown", None)
+                    self._save(state)
+                    dead, members = self._terminate_tree(members)
+        except Exception as e:
+            if members is not None:
+                try:
+                    self._remember_tree(h, members)
+                except Exception:
+                    pass
+            h["status"] = "unknown"
+            h["termination_unknown"] = True
+            self._save(state)
+            raise RuntimeError(
+                f"local cancel: process tree termination unverified: {e}"
+            ) from e
+
+        self._remember_tree(h, members)
+        if not dead:
+            h["status"] = "unknown"
+            h["termination_unknown"] = True
+            self._save(state)
+            raise RuntimeError(
+                "local cancel: process tree did not exit within the "
+                "bounded wait")
+        h["status"] = "cancelled"
+        h.pop("termination_unknown", None)
+        self._save(state)
 
     def collect(self, handle: str) -> dict:
         info = self.inspect(handle)
@@ -1614,24 +2232,11 @@ class AcpxRunner:
 
     def _resolve_inbox(self, packet, cwd, attempt_dir, attempt_id):
         """The attempt's rw inbox (§7.2): packet['inbox'] when given,
-        else the worktree's existing local push URL, else the
-        conventional <data>/inbox/<attempt>.git, else a fresh per-
-        attempt dir. Always returns an existing realpath directory."""
+        else the conventional <data>/inbox/<attempt>.git, else a fresh
+        per-attempt dir. The checkout is worker-writable, so its remote
+        configuration is never evidence and host Git is never invoked in
+        it here. Always returns an existing realpath directory."""
         inbox = packet.get("inbox")
-        if not inbox:
-            try:
-                out = subprocess.run(
-                    ["git", "-C", cwd, "remote", "get-url", "--push",
-                     "origin"],
-                    stdin=subprocess.DEVNULL, capture_output=True,
-                    text=True, timeout=10)
-                url = out.stdout.strip()
-                if url.startswith("file://"):
-                    url = url[7:]
-                if out.returncode == 0 and url and os.path.isdir(url):
-                    inbox = url
-            except (OSError, subprocess.SubprocessError):
-                pass
         if not inbox:
             candidate = os.path.realpath(os.path.join(
                 os.path.dirname(cwd), os.pardir, "inbox",

@@ -2,9 +2,11 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -1158,6 +1160,9 @@ def _launch_packet(conn, attempt):
     cwd = _attempt_workspace(conn, attempt)
     if cwd:
         packet["cwd"] = cwd
+        data_dir = _data_dir(conn)
+        packet["inbox"] = os.path.join(
+            data_dir, "inbox", f"{attempt['attempt_id']}.git")
     if attempt["account_id"]:
         row = conn.execute(
             "SELECT launcher FROM accounts WHERE account_id=?",
@@ -1227,13 +1232,12 @@ def _attempt_workspace(conn, attempt):
         return None
     workdirs = os.path.join(data_dir, "workdirs")
     os.makedirs(workdirs, exist_ok=True)
-    workdir = gitops.attempt_workdir(canon, workdirs, attempt["attempt_id"],
-                                     attempt["base_sha"])
-    _bind_attempt_push(canon, data_dir, workdir, attempt["attempt_id"])
-    return workdir
+    inbox = _ensure_attempt_inbox(canon, data_dir, attempt["attempt_id"])
+    return gitops.attempt_workdir(canon, workdirs, attempt["attempt_id"],
+                                  attempt["base_sha"], origin_url=inbox)
 
 
-def _bind_attempt_push(canon, data_dir, workdir, attempt_id):
+def _ensure_attempt_inbox(canon, data_dir, attempt_id):
     """§7.2/INTEG-F2: the worker may publish only inside its own attempt
     namespace and must never learn the canonical path — the clone's
     origin fetch AND push URLs both point at a per-attempt inbox whose
@@ -1246,10 +1250,14 @@ def _bind_attempt_push(canon, data_dir, workdir, attempt_id):
     so the hook no-ops and the coordinator mirrors inbox -> canonical in
     submit_candidate/reconcile."""
     inbox = os.path.join(data_dir, "inbox", f"{attempt_id}.git")
-    if not os.path.isdir(inbox):
-        os.makedirs(os.path.dirname(inbox), exist_ok=True)
-        gitops.git_no_hooks("init", "--bare", inbox)
-        hooks = os.path.join(inbox, "hooks")
+    if os.path.isdir(inbox):
+        return inbox
+    parent = os.path.dirname(inbox)
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".{attempt_id}.inbox-", dir=parent)
+    try:
+        gitops.git_no_hooks("init", "--bare", tmp)
+        hooks = os.path.join(tmp, "hooks")
         for name, body in (("update", _INBOX_UPDATE_HOOK.replace(
                                "__ATTEMPT_ID__", attempt_id)),
                            ("pre-receive", _INBOX_PRE_RECEIVE.replace(
@@ -1265,9 +1273,13 @@ def _bind_attempt_push(canon, data_dir, workdir, attempt_id):
         stale = os.path.join(hooks, "post-receive")
         if os.path.exists(stale):
             os.remove(stale)
-    gitops.git("remote", "set-url", "origin", inbox, cwd=workdir)
-    gitops.git("remote", "set-url", "--push", "origin", inbox,
-               cwd=workdir)
+        if os.path.exists(inbox):
+            raise FileExistsError(inbox)
+        os.rename(tmp, inbox)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return inbox
 
 
 def _data_dir(conn):

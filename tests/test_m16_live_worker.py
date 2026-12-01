@@ -106,11 +106,14 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
         while time.monotonic() < deadline:
             status = cli("run", "status", "--project", "canary")
             assert any(a["attempt_id"] == attempt for a in status["attempts"])
-            result = subprocess.run(["git", "rev-parse", "--verify", ref],
-                                    cwd=data / "inbox" / f"{attempt}.git",
-                                    text=True, capture_output=True)
+            result = subprocess.run(
+                ["git", "-C", str(canon), "-c", "core.hooksPath=/dev/null",
+                 "fetch", "--no-tags", str(data / "inbox" / f"{attempt}.git"),
+                 f"+{ref}:{ref}"], text=True, capture_output=True)
             if result.returncode == 0:
-                sha = result.stdout.strip()
+                sha = subprocess.check_output(
+                    ["git", "-C", str(canon), "rev-parse", "--verify", ref],
+                    text=True).strip()
                 break
             log = data / "logs" / f"{attempt}.log"
             if log.exists() and RATE_LIMIT.search(log.read_text(errors="replace")):

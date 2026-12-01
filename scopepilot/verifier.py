@@ -40,11 +40,12 @@ _STATUS_EXEC_FAILED = "exec-failed"
 _CHECK_EXEC_FAILED = "[scopepilot] check executable failed to exec:"
 _PYTHON = os.path.realpath(sys.executable or "/usr/bin/python3")
 _EXEC_SUPERVISOR = f"""
-import os, signal, subprocess, sys
+import os, sys
 status_path = os.environ.pop({_STATUS_FILE_ENV!r}, "")
 nonce = os.environ.pop({_STATUS_NONCE_ENV!r}, "")
 if not status_path or not nonce:
     sys.exit(125)
+import signal, subprocess
 
 def write_status(text):
     with open(status_path, "w", encoding="ascii") as f:
@@ -54,9 +55,14 @@ try:
     write_status("")
 except OSError:
     sys.exit(125)
-exe = sys.argv[1]
+check_cwd = sys.argv[1]
+exe = sys.argv[2]
 try:
-    proc = subprocess.Popen([exe] + sys.argv[2:])
+    os.chdir(check_cwd)
+except OSError:
+    sys.exit(125)
+try:
+    proc = subprocess.Popen([exe] + sys.argv[3:])
 except OSError as exc:
     try:
         write_status({_STATUS_EXEC_FAILED!r} + ":" + nonce)
@@ -80,13 +86,15 @@ if rc < 0:
 sys.exit(rc)
 """
 _CHECK_WRAPPER = (
+    "cd -P -- \"$0\" || exit 127; "
     "exe=$(command -v -- \"$1\" 2>/dev/null) || exe=; "
     "case $exe in */*) ;; *) exe= ;; esac; "
     "if [ -z \"$exe\" ] || [ ! -x \"$exe\" ]; then "
     "printf '[scopepilot] check executable unresolved or not executable: "
-    "%s\\n' \"$1\" >&2; exit 127; fi; shift; exec "
-    + shlex.quote(_PYTHON) + " -c " + shlex.quote(_EXEC_SUPERVISOR)
-    + " \"$exe\" \"$@\"")
+    "%s\\n' \"$1\" >&2; exit 127; fi; shift; "
+    "cd / || exit 127; exec "
+    + shlex.quote(_PYTHON) + " -I -S -c " + shlex.quote(_EXEC_SUPERVISOR)
+    + " \"$0\" \"$exe\" \"$@\"")
 
 
 def define_check(conn, *, project_id, check_id, version=1, argv,
@@ -272,7 +280,7 @@ def _sandbox_cmd(bwrap, argv, wt, home, status_path):
     cmd += ["--unshare-net", "--unshare-pid",
             "--die-with-parent", "--new-session",
             "--", "/bin/sh", "-c", _CHECK_WRAPPER,
-            "scopepilot-check", *argv]
+            wt_r, *argv]
     return cmd, wt_r
 
 
@@ -302,9 +310,9 @@ def _run_bwrap(argv, wt, home, env, timeout_s, status_path):
     env = dict(env)
     env[_STATUS_NONCE_ENV] = nonce
     env[_STATUS_FILE_ENV] = status_r
-    cmd, wt_r = _sandbox_cmd(bwrap, argv, wt, home, status_r)
+    cmd, _wt_r = _sandbox_cmd(bwrap, argv, wt, home, status_r)
     try:
-        proc = subprocess.run(cmd, cwd=wt_r, env=env, capture_output=True,
+        proc = subprocess.run(cmd, cwd="/", env=env, capture_output=True,
                               text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         return None, _timeout_log(exc, timeout_s, sandboxed=True), "timeout"

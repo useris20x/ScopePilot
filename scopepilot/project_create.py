@@ -2,6 +2,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 
 from . import gitops, template
 from .errors import Conflict, ScopePilotError
@@ -56,6 +57,53 @@ def claim_canonical(repos_dir: str, project_id: str) -> tuple[str, os.stat_resul
     return path, claim_stat
 
 
+def claim_sot(path: str) -> os.stat_result:
+    """Reserve the source-of-truth path before materializing it.
+
+    The final directory itself is the exclusive claim, so a concurrent
+    create cannot have its partial tree mistaken for ours or be removed
+    by this invocation's failure cleanup.
+    """
+    parent = os.path.dirname(path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as e:
+        raise ScopePilotError(
+            f"cannot prepare source-of-truth parent {parent}: {e}") from e
+    try:
+        os.mkdir(path)
+    except FileExistsError as e:
+        raise Conflict(f"source-of-truth dir exists: {path}") from e
+    except OSError as e:
+        raise ScopePilotError(
+            f"cannot claim source-of-truth dir {path}: {e}") from e
+    try:
+        return os.lstat(path)
+    except OSError as e:
+        shutil.rmtree(path, ignore_errors=True)
+        raise ScopePilotError(
+            f"cannot inspect claimed source-of-truth dir {path}: {e}") from e
+
+
+def _materialize_claimed_sot(path: str, project_id: str, template_dir):
+    """Materialize beside the claimed empty dir, then move entries in.
+
+    template.materialize() owns cleanup of its staging tree; the claimed
+    final path remains the only cleanup unit for create_project().
+    """
+    parent = os.path.dirname(path) or "."
+    container = tempfile.mkdtemp(prefix=".materialize-", dir=parent)
+    try:
+        staging = os.path.join(container, "tree")
+        digest, base_sha = template.materialize(
+            staging, project_id, template_dir)
+        for name in os.listdir(staging):
+            os.rename(os.path.join(staging, name), os.path.join(path, name))
+        return digest, base_sha
+    finally:
+        shutil.rmtree(container, ignore_errors=True)
+
+
 def _init_claimed_canonical(path: str) -> None:
     gitops.git("init", "--bare", "-b", "staging", path)
     _write_update_hook(path)
@@ -102,9 +150,9 @@ def create_project(conn, data_dir: str, *, project_id: str, owner: str,
         else:
             _init_claimed_canonical(canonical)
             project_base_sha = None
-        digest, sot_base_sha = template.materialize(
+        sot_stat = claim_sot(sot)
+        digest, sot_base_sha = _materialize_claimed_sot(
             sot, project_id, template_dir)
-        sot_stat = os.lstat(sot)
         conn.execute(
             "INSERT INTO projects (project_id, owner, goal_revision,"
             " outcome, journey, sot_path, template_digest, sot_base_sha,"
