@@ -391,16 +391,51 @@ def test_project_mode_skipped(env):
 # unit: ao_adapter
 # ------------------------------------------------------------------
 
-def _ao_not_found():
-    return ScopePilotError(
-        "ao command failed (rc=1): ao project get p1 --json\n"
-        "Unknown project (PROJECT_NOT_FOUND) [request x/1]")
-
-
 def _ao_pre_exec():
     e = ScopePilotError("ao binary not found")
     e.pre_exec = True
     return e
+
+
+def _ao_seam(monkeypatch, *, listed=("p1",), list_payload=None,
+             list_error=None, get_error=None, get_ids=None, config=None):
+    """Monkeypatch ao_adapter.run_ao with a strict fake for the two
+    read-only project list/get calls the readiness gate uses."""
+    calls = []
+
+    def run(args, **kwargs):
+        args = [str(a) for a in args]
+        calls.append(args)
+        if args == ["project", "list", "--json"]:
+            if list_error is not None:
+                raise list_error
+            if list_payload is not None:
+                return list_payload
+            return {"projects": [
+                {"id": pid, "name": pid, "kind": "single_repo",
+                 "sessionPrefix": pid} for pid in listed]}
+        if (len(args) == 4 and args[:2] == ["project", "get"]
+                and args[3] == "--json"):
+            if get_error is not None:
+                raise get_error
+            pid = args[2]
+            return {"project": {
+                "id": (get_ids or {}).get(pid, pid),
+                "config": config or {}}}
+        raise AssertionError(f"unexpected ao argv: {args!r}")
+
+    monkeypatch.setattr(ao_adapter, "run_ao", run)
+    return calls
+
+
+def _ao_enable_state(data_dir, project_id):
+    """Create the saved-state marker status() needs and return a live
+    config carrying the packaged rules marker."""
+    state_dir = os.path.join(data_dir, "ao-adapter")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, project_id + ".json"), "w") as f:
+        f.write("{}")
+    return {"orchestratorRules": ao_adapter._rules_marker()}
 
 
 @pytest.mark.unit
@@ -411,24 +446,80 @@ def test_ao_adapter_skipped_without_project(env):
 
 @pytest.mark.unit
 def test_ao_adapter_absent_project_skipped(env, monkeypatch):
-    def boom(pid):
-        raise _ao_not_found()
-    monkeypatch.setattr(ao_adapter, "_project", boom)
+    calls = _ao_seam(monkeypatch, listed=("other",))
     r = readiness._prod_ao_adapter(env.data_dir, "p1")
     assert r["status"] == "skipped"
-    assert "absent" in r["reason"]
+    assert r["reason"] == "ao-project-absent"
+    assert calls == [["project", "list", "--json"]]
+
+
+@pytest.mark.unit
+def test_ao_adapter_present_and_enabled_passes(env, monkeypatch):
+    config = _ao_enable_state(env.data_dir, "p1")
+    _ao_seam(monkeypatch, listed=("p1",), config=config)
+    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+    assert r["status"] == "pass", r
+    assert r["reason"] == "ao-adapter-enabled"
+
+
+@pytest.mark.unit
+def test_ao_adapter_get_mismatched_id_fails(env, monkeypatch):
+    _ao_seam(monkeypatch, listed=("p1",), get_ids={"p1": "other"})
+    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+    assert r["status"] == "fail"
+    assert "unexpected data" in r["reason"]
+
+
+@pytest.mark.unit
+def test_ao_adapter_get_not_found_error_never_skips(env, monkeypatch):
+    """A listed project whose get fails with not-found text is a probe
+    failure, never absence: error text is not evidence (D-199)."""
+    err = ScopePilotError(
+        "ao command failed (rc=1): ao project get p1 --json\n"
+        "Unknown project (PROJECT_NOT_FOUND) [request x/1]")
+    _ao_seam(monkeypatch, listed=("p1",), get_error=err)
+    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+    assert r["status"] == "fail"
+    assert "ao-probe-failed" in r["reason"]
+
+
+@pytest.mark.unit
+def test_ao_adapter_not_found_id_present_never_skips(env, monkeypatch):
+    """Even an id containing the not-found token follows list
+    membership, never error/name text."""
+    pid = "project-not-found"
+    config = _ao_enable_state(env.data_dir, pid)
+    _ao_seam(monkeypatch, listed=(pid,), config=config)
+    r = readiness._prod_ao_adapter(env.data_dir, pid)
+    assert r["status"] == "pass", r
+
+
+@pytest.mark.unit
+def test_ao_adapter_list_failure_fails(env, monkeypatch):
+    _ao_seam(monkeypatch,
+             list_error=ScopePilotError("ao daemon unreachable"))
+    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+    assert r["status"] == "fail"
+    assert "ao-probe-failed" in r["reason"]
+
+
+@pytest.mark.unit
+def test_ao_adapter_list_not_found_error_fails(env, monkeypatch):
+    """A failed list carrying project-not-found text still fails:
+    absence comes only from a successful valid list."""
+    err = ScopePilotError(
+        "ao command failed (rc=1): ao project list --json\n"
+        "Unknown project (PROJECT_NOT_FOUND) [request x/1]")
+    _ao_seam(monkeypatch, list_error=err)
+    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+    assert r["status"] == "fail"
 
 
 @pytest.mark.unit
 def test_ao_adapter_unavailable_fails(env, monkeypatch):
-    """D-198: a pre-exec failure (no ao binary) means existence cannot
-    be determined — that is NOT project-absence, so the gate fails
-    rather than skipping. The reason must come from the pre_exec
-    branch, not the not-found skip: the message itself contains
-    'not found'."""
-    def boom(pid):
-        raise _ao_pre_exec()
-    monkeypatch.setattr(ao_adapter, "_project", boom)
+    """D-198: a pre-exec list failure (no ao binary) means existence
+    cannot be determined — fail, never skip."""
+    _ao_seam(monkeypatch, list_error=_ao_pre_exec())
     r = readiness._prod_ao_adapter(env.data_dir, "p1")
     assert r["status"] == "fail"
     assert "unavailable" in r["reason"]
@@ -436,26 +527,29 @@ def test_ao_adapter_unavailable_fails(env, monkeypatch):
 
 
 @pytest.mark.unit
-def test_ao_adapter_unrelated_not_found_fails(env, monkeypatch):
-    """A daemon error saying 'not found' WITHOUT project context is
-    not explicit project-absence — unqueryable fails, never skips."""
-    def boom(pid):
-        raise ScopePilotError(
-            "ao command failed (rc=1): ao project get p1 --json\n"
-            "upstream registry shard not found")
-    monkeypatch.setattr(ao_adapter, "_project", boom)
+@pytest.mark.parametrize("payload", [
+    [],
+    {},
+    {"projects": {}},
+    {"projects": [{}]},
+    {"projects": [{"id": "bad id"}]},
+    {"projects": [], "meta": {}},
+    {"projects": [{"id": "p1"}, {"id": 7}]},
+])
+def test_ao_adapter_malformed_list_fails(env, monkeypatch, payload):
+    _ao_seam(monkeypatch, list_payload=payload)
     r = readiness._prod_ao_adapter(env.data_dir, "p1")
-    assert r["status"] == "fail"
-    assert "ao-probe-failed" in r["reason"]
+    assert r["status"] == "fail", payload
+    assert r["reason"] == "ao-project-list-malformed"
 
 
 @pytest.mark.unit
-def test_ao_adapter_probe_error_fails(env, monkeypatch):
-    def boom(pid):
-        raise ScopePilotError("ao daemon unreachable")
-    monkeypatch.setattr(ao_adapter, "_project", boom)
-    r = readiness._prod_ao_adapter(env.data_dir, "p1")
+def test_ao_adapter_invalid_project_id_fails_before_list(
+        env, monkeypatch):
+    calls = _ao_seam(monkeypatch)
+    r = readiness._prod_ao_adapter(env.data_dir, "bad id")
     assert r["status"] == "fail"
+    assert calls == []
 
 
 @pytest.mark.unit
@@ -465,8 +559,7 @@ def test_ao_adapter_probe_error_fails(env, monkeypatch):
     ("drifted", "fail"),
 ])
 def test_ao_adapter_status_mapping(env, monkeypatch, word, want):
-    monkeypatch.setattr(ao_adapter, "_project",
-                        lambda pid: {"id": pid})
+    _ao_seam(monkeypatch, listed=("p1",))
     monkeypatch.setattr(ao_adapter, "status",
                         lambda d, p: word)
     r = readiness._prod_ao_adapter(env.data_dir, "p1")
@@ -475,8 +568,7 @@ def test_ao_adapter_status_mapping(env, monkeypatch, word, want):
 
 @pytest.mark.unit
 def test_ao_adapter_status_error_fails(env, monkeypatch):
-    monkeypatch.setattr(ao_adapter, "_project",
-                        lambda pid: {"id": pid})
+    _ao_seam(monkeypatch, listed=("p1",))
     def boom(d, p):
         raise ScopePilotError("read-back failed")
     monkeypatch.setattr(ao_adapter, "status", boom)
@@ -641,9 +733,7 @@ def test_run_production_readiness_shape_and_readonly(env, monkeypatch):
     monkeypatch.setattr(readiness.shutil, "which",
                         lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
 
-    def ao_absent(pid):
-        raise _ao_not_found()
-    monkeypatch.setattr(ao_adapter, "_project", ao_absent)
+    _ao_seam(monkeypatch, listed=())
 
     before = env.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     results = readiness.run_production_readiness(
@@ -703,9 +793,7 @@ def _cli_provision(env, monkeypatch):
     monkeypatch.setattr(readiness.shutil, "which",
                         lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
 
-    def ao_absent(pid):
-        raise _ao_not_found()
-    monkeypatch.setattr(ao_adapter, "_project", ao_absent)
+    _ao_seam(monkeypatch, listed=())
 
 
 def _cli_run(env, capsys, *extra):
@@ -779,10 +867,7 @@ def test_cli_production_each_failure(env, monkeypatch, capsys,
         monkeypatch.setattr(readiness, "_tcp_probe",
                             lambda prefix, port, timeout_s=15: 0)
     elif break_it == "ao":
-        monkeypatch.setattr(ao_adapter, "_project",
-                            lambda pid: {"id": pid})
-        monkeypatch.setattr(ao_adapter, "status",
-                            lambda d, p: "disabled")
+        _ao_seam(monkeypatch, listed=("p1",))  # get config {} -> disabled
     rc, out = _cli_run(env, capsys, "--project", "p1")
     assert rc == 1, out
     assert _check(out, want)["status"] == "fail"
@@ -840,7 +925,7 @@ def test_cli_production_missing_db_fails_closed(monkeypatch, capsys,
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
                         lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
-    monkeypatch.setattr(ao_adapter, "_project", _ao_not_found)
+    _ao_seam(monkeypatch, listed=())
     rc = cli.main(["--data-dir", str(empty), "readiness",
                    "--production"])
     out = json.loads(capsys.readouterr().out)
@@ -933,9 +1018,7 @@ def test_cli_production_wal_sidecar_fails_closed(tmp_path, monkeypatch,
     monkeypatch.setattr(readiness.shutil, "which",
                         lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
 
-    def ao_absent(pid):
-        raise _ao_not_found()
-    monkeypatch.setattr(ao_adapter, "_project", ao_absent)
+    _ao_seam(monkeypatch, listed=())
 
     before = _dir_snapshot(data)
     rc = cli.main(["--data-dir", data, "readiness", "--production",

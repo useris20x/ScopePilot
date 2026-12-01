@@ -777,15 +777,10 @@ def run_readiness(conn, data_dir, *, canary=False,
 
 _PROD_BACKUP_MAX_AGE_S = 24 * 3600
 _NET_PROBE_TIMEOUT_S = 15
-# stderr signatures of `ao project get` reporting no such project
-# (real AO 0.15.6 prints "Unknown project (PROJECT_NOT_FOUND)"). The
-# not-found token must share a line with 'project' so an unrelated
-# "... not found" daemon error can never masquerade as project
-# absence — unqueryable fails the gate, it does not skip (D-198).
-_AO_NOT_FOUND = re.compile(
-    r"unknown project|no such project"
-    r"|[^\n]*project[^\n]*not[_ -]?found"
-    r"|[^\n]*not[_ -]?found[^\n]*project", re.I)
+# Project absence is decided only by the read-only
+# `ao project list --json` contract: a failed or malformed list can never
+# masquerade as absence — unqueryable fails the gate, it does not skip
+# (D-198/D-199).
 # In-sandbox probe: exit 0 when the loopback target accepts, 42 when
 # the connect fails — anything else means the probe itself broke.
 _NET_PROBE = (
@@ -1050,20 +1045,22 @@ def _prod_project_mode(conn, project_id, db_error=None):
 
 
 def _prod_ao_adapter(data_dir, project_id):
-    """ao_adapter: when an AO project with the same id exists it must be
-    adapter-enabled; when AO explicitly reports no such project the
-    check is skipped. An UNQUERYABLE AO — missing binary (pre_exec),
-    unreachable daemon, timeout — means existence cannot be
-    determined, so the gate FAILS rather than skipping: absence is
-    never established by inability to probe (D-198). status()
-    performs the ``ao project get`` itself, so its exceptions carry
-    the absent-project / pre-exec / probe-failed classification."""
+    """ao_adapter: existence comes only from the read-only
+    ``ao project list --json``. A valid response has exactly the
+    top-level ``projects`` list, and every row carries a valid id;
+    absence there skips the check. A failed/malformed list fails
+    closed — absence is never inferred from error text (D-198/D-199).
+    A listed project must then pass the existing get/enabled status
+    check; any get error fails."""
     name = "ao_adapter"
     if not project_id:
         return _prod_check(name, "skipped", "no --project")
     from . import ao_adapter
+    if not ao_adapter._PROJECT_ID_RE.match(project_id):
+        return _prod_check(name, "fail", "invalid AO project id")
     try:
-        word = ao_adapter.status(data_dir, project_id)
+        listed = ao_adapter.run_ao(["project", "list", "--json"],
+                                   parse_json=True)
     except ScopePilotError as e:
         if getattr(e, "pre_exec", False):
             return _prod_check(
@@ -1071,8 +1068,36 @@ def _prod_ao_adapter(data_dir, project_id):
                 "ao-unavailable: cannot determine whether the AO "
                 "project exists (" + _sanitize(
                     str(e), redact=(data_dir,))[:120] + ")")
-        if _AO_NOT_FOUND.search(str(e)):
-            return _prod_check(name, "skipped", "ao-project-absent")
+        return _prod_check(
+            name, "fail",
+            "ao-probe-failed: " + _sanitize(
+                str(e), redact=(data_dir,))[:160])
+    except Exception as e:
+        return _prod_check(
+            name, "fail",
+            "ao-probe-error: " + _sanitize(str(e))[:160])
+    malformed = (
+        not isinstance(listed, dict) or set(listed) != {"projects"}
+        or not isinstance(listed["projects"], list))
+    ids = set()
+    if not malformed:
+        for entry in listed["projects"]:
+            if not isinstance(entry, dict):
+                malformed = True
+                break
+            pid = entry.get("id")
+            if (not isinstance(pid, str)
+                    or not ao_adapter._PROJECT_ID_RE.match(pid)):
+                malformed = True
+                break
+            ids.add(pid)
+    if malformed:
+        return _prod_check(name, "fail", "ao-project-list-malformed")
+    if project_id not in ids:
+        return _prod_check(name, "skipped", "ao-project-absent")
+    try:
+        word = ao_adapter.status(data_dir, project_id)
+    except ScopePilotError as e:
         return _prod_check(
             name, "fail",
             "ao-probe-failed: " + _sanitize(
