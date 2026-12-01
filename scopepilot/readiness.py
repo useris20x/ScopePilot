@@ -928,15 +928,17 @@ def _prod_data_dir_private(data_dir):
                        f"data_dir_mode=0700 {detail}")
 
 
-def _prod_backup_recent(data_dir, now):
-    """backup_recent: the newest VALID completed backup under the data
-    dir's own backups root — ``<data_dir>/backups/`` — must be younger
+def _prod_backup_recent(data_dir, now, conn=None):
+    """backup_recent: the newest VALID completed backup of THIS data dir
+    under its own backups root — ``<data_dir>/backups/`` — must be younger
     than 24 h. A backup counts only when promotion.validate_backup proves
     the completion manifest (written last by promotion.backup) exactly
-    matches the payload file digests and the backed-up DB passes a
-    read-only quick_check; incomplete or reused-destination debris is not
-    evidence. The completion manifest's mtime is the backup completion
-    time. A future-dated manifest fails closed."""
+    matches the payload file digests, the backed-up DB passes a read-only
+    quick_check, and the persistent source identity in that backup matches
+    the current source. Validation performs no writes; when the source DB
+    cannot be read correctly it fails closed. The completion manifest's
+    mtime is the backup completion time. A future-dated manifest fails
+    closed."""
     from . import promotion
     name = "backup_recent"
     root = os.path.join(data_dir, "backups")
@@ -961,7 +963,8 @@ def _prod_backup_recent(data_dir, now):
     ordered.sort(reverse=True)
     newest, invalid = None, []
     for _has_manifest, _hint, backup_dir in ordered:
-        ok, reason, completed = promotion.validate_backup(backup_dir)
+        ok, reason, completed = promotion.validate_backup(
+            backup_dir, source_data_dir=data_dir, source_conn=conn)
         if ok:
             newest = (completed, backup_dir)
             break
@@ -1145,7 +1148,7 @@ def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
     checks = [
         ("verifier_sandbox", lambda: _prod_verifier_sandbox()),
         ("data_dir_private", lambda: _prod_data_dir_private(data_dir)),
-        ("backup_recent", lambda: _prod_backup_recent(data_dir, now)),
+        ("backup_recent", lambda: _prod_backup_recent(data_dir, now, conn)),
         ("worker_slots",
          lambda: _prod_worker_slots(conn, db_error)),
         ("accounts",
@@ -1256,7 +1259,8 @@ def run_production_gate(data_dir, *, project_id=None, now=None):
                 reason = ("db-changed-during-read: coordinator active, "
                           "rerun")
                 for result in results:
-                    db_backed = result["name"] in ("worker_slots", "accounts") \
+                    db_backed = result["name"] in (
+                        "backup_recent", "worker_slots", "accounts") \
                         or (result["name"] == "project_mode" and project_id)
                     if db_backed:
                         result["status"] = "fail"

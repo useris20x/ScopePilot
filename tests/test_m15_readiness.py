@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import stat
-import tempfile
 
 import pytest
 
@@ -30,18 +29,18 @@ def _fresh_backup(data_dir, now=None, name="snap-20261201T0000"):
     """A real promotion.backup output under <data_dir>/backups/<name>,
     with its completion-manifest mtime pinned 1h before ``now`` (real
     time when omitted) so the gate sees a deterministic age. The backup
-    source is a temporary migrated data dir, never ``data_dir`` itself,
-    so constructing the fixture cannot repair or checkpoint the data dir
-    under test."""
+    source is the tested data dir; unrelated sources no longer satisfy
+    D-200/F4."""
     import time
-    bdir = os.path.join(data_dir, "backups", name)
-    with tempfile.TemporaryDirectory() as src:
-        conn = connect(src)
+    source = data_dir
+    if not os.path.exists(os.path.join(source, DB_NAME)):
+        conn = connect(source)
         try:
             migrate(conn, FakeClock())
         finally:
             conn.close()
-        promotion.backup(src, bdir)
+    bdir = os.path.join(data_dir, "backups", name)
+    promotion.backup(source, bdir)
     path = os.path.join(bdir, promotion.BACKUP_MANIFEST_NAME)
     t = (now if now is not None else time.time()) - 3600
     os.utime(path, (t, t))
@@ -80,6 +79,10 @@ def _wal_only_data_dir(tmp_path):
         accounts.grant(conn, "w1", "p1", "worker", "local")
         data = tmp_path / "data"
         data.mkdir()
+        # Back up the source before snapshotting db+WAL. The copied data dir
+        # is the same database lineage, but its live sidecars still make
+        # identity validation fail closed rather than read a stale image.
+        promotion.backup(str(src), str(data / "backups" / "snap-live"))
         db = os.path.join(str(src), DB_NAME)
         wal = db + "-wal"
         assert os.path.exists(wal), "fixture needs uncommitted-to-db WAL"
@@ -253,7 +256,9 @@ def test_backup_recent_fresh_invalid_db_fails_quick_check(tmp_path):
     bdir = os.path.dirname(manifest)
     with open(os.path.join(bdir, DB_NAME), "wb") as f:
         f.write(b"not a sqlite database")
-    promotion._write_backup_manifest(bdir)   # digest matches the bad DB
+    with open(manifest) as f:
+        source_identity = json.load(f)["source_identity"]
+    promotion._write_backup_manifest(bdir, source_identity)
     os.utime(manifest, (now - 60, now - 60))
     r = readiness._prod_backup_recent(str(data), now)
     assert r["status"] == "fail"
@@ -1073,7 +1078,7 @@ def test_production_gate_wal_created_between_check_and_read_fails(
 
     assert created
     assert os.path.exists(os.path.join(root, DB_NAME + "-wal"))
-    for name in ("worker_slots", "accounts", "project_mode"):
+    for name in ("backup_recent", "worker_slots", "accounts", "project_mode"):
         r = _check(results, name)
         assert r["status"] == "fail"
         assert r["reason"] == ("db-changed-during-read: coordinator active, "
@@ -1088,7 +1093,6 @@ def test_cli_production_wal_sidecar_fails_closed(tmp_path, monkeypatch,
     first' — never a falsely-healthy read of the stale main file;
     every non-db check still reports; and the run writes nothing."""
     data = str(_wal_only_data_dir(tmp_path))
-    _fresh_backup(data)          # real clock: cli.main uses Clock()
     monkeypatch.setattr(readiness, "_tcp_probe",
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
@@ -1106,9 +1110,13 @@ def test_cli_production_wal_sidecar_fails_closed(tmp_path, monkeypatch,
         r = _check(out, name)
         assert r["status"] == "fail", r
         assert "stop the coordinator" in r["reason"]
-    # non-db checks are unaffected by the WAL state
+    # Independent non-db checks are unaffected. backup_recent is now
+    # source-identity-bound, so it too fails closed rather than reading the
+    # current database through a stale immutable image.
     assert _check(out, "data_dir_private")["status"] == "pass"
-    assert _check(out, "backup_recent")["status"] == "pass"
+    backup = _check(out, "backup_recent")
+    assert backup["status"] == "fail"
+    assert "source-db-sidecar-present" in backup["reason"]
     assert _check(out, "verifier_sandbox")["status"] == "pass"
     assert _check(out, "ao_adapter")["status"] == "skipped"
     assert _dir_snapshot(data) == before

@@ -5,19 +5,21 @@ The sandbox argv is::
 
     bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp
           --bind WT WT --bind HOME_TMP HOME_TMP
-          --unshare-net --die-with-parent --new-session -- argv...
+          --unshare-net --unshare-pid
+          --die-with-parent --new-session -- argv...
 
 so the host filesystem is read-only (a fresh /tmp aside), the network
 is isolated, and the only writable binds are the temporary check
 worktree and its private HOME. SCOPEPILOT_VERIFIER_SANDBOX=off (or a
 per-call ``sandbox="off"``) is the recorded operator escape hatch.
 Infrastructure failures (missing/failed bwrap, payload never started,
-timeout) record ``exit_status`` NULL — no exit code was observed, so
-the result can never equal a configured ``expected_exit``.
+exec failure, timeout) record ``exit_status`` NULL — no exit code was
+observed, so the result can never equal a configured ``expected_exit``.
 """
 import hashlib
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -313,6 +315,97 @@ def test_missing_executable_expected_exit_127_fails_both_gates(
 
 
 @pytest.mark.integration
+def test_missing_interpreter_exec_failure_fails_both_gates(
+        env, sandbox_ok, tmp_path):
+    """D-200/F2: an executable whose shebang interpreter is absent passes
+    command -v and the executable-bit check, but exec(2) fails. The
+    close-on-exec pipe keeps that infrastructure failure distinct from a
+    real payload 127: both objective gates bind NULL plus an error."""
+    canon, base, seed = make_repo(env.tmp_path / "r-bad-interp")
+    script = tmp_path / "missing-interpreter-check"
+    script.write_text("#!/definitely-missing/scopepilot-interpreter\n")
+    script.chmod(0o755)
+    _define(env, [str(script)], check_id="cbadinterp")
+    _expect_exit(env.conn, "cbadinterp", 127)
+    make_account(env, "acc-a", grants=[("p1", "worker", "fake")])
+    make_task(env, "t1", selector=exact("acc-a"), base_sha=base,
+              allowed_paths=["notes.py"], checks=["cbadinterp@1"],
+              criteria=["AC-1"])
+    att = scheduler.dispatch_pass(
+        env.conn, "p1", {"fake": env.runner},
+        now=env.clock.now())["launched"][0]
+    sha = push_candidate(seed, att, {"notes.py": "x=1\n"})
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att, candidate_sha=sha,
+        idempotency_key=f"s-{att}", now=env.clock.now())
+    wd = str(env.tmp_path / "wd")
+
+    out = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=wd, attempt_id=att,
+        now=env.clock.now())
+    assert out["problems"] == ["check-failed:cbadinterp@1"]
+    row = env.conn.execute(
+        "SELECT exit_status FROM check_results WHERE result_id=?",
+        (out["check_results"][0],)).fetchone()
+    assert row["exit_status"] is None
+    ev = _last_check_ran(env)
+    assert ev["exit_status"] is None
+    assert ev["error"] == "payload-exec-failed"
+
+    with pytest.raises(Conflict, match="journey failed"):
+        milestone.accept(
+            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
+            milestone_revision="M1", journey_check="cbadinterp@1",
+            now=env.clock.now())
+    ev = _last_check_ran(env)
+    assert ev["exit_status"] is None
+    assert ev["error"] == "payload-exec-failed"
+
+
+@pytest.mark.integration
+def test_real_payload_exit_127_passes_both_objective_gates(
+        env, sandbox_ok):
+    """A genuine payload exit 127 is still an observed exit 127: it
+    satisfies expected_exit=127 at the submission gate, and the milestone
+    gate proceeds past the journey check to its next prerequisite."""
+    canon, base, seed = make_repo(env.tmp_path / "r-real-127-gates")
+    _define(env, ["python3", "-c", "import sys; sys.exit(127)"],
+            check_id="creal127")
+    _expect_exit(env.conn, "creal127", 127)
+    make_account(env, "acc-a", grants=[("p1", "worker", "fake")])
+    make_task(env, "t1", selector=exact("acc-a"), base_sha=base,
+              allowed_paths=["notes.py"], checks=["creal127@1"],
+              criteria=["AC-1"])
+    att = scheduler.dispatch_pass(
+        env.conn, "p1", {"fake": env.runner},
+        now=env.clock.now())["launched"][0]
+    sha = push_candidate(seed, att, {"notes.py": "x=1\n"})
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att, candidate_sha=sha,
+        idempotency_key=f"s-{att}", now=env.clock.now())
+    wd = str(env.tmp_path / "wd")
+
+    out = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=wd, attempt_id=att,
+        now=env.clock.now())
+    assert out["problems"] == []
+    row = env.conn.execute(
+        "SELECT exit_status FROM check_results WHERE result_id=?",
+        (out["check_results"][0],)).fetchone()
+    assert row["exit_status"] == 127
+    assert "error" not in _last_check_ran(env)
+
+    with pytest.raises(Conflict, match="no PASS milestone verdict"):
+        milestone.accept(
+            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
+            milestone_revision="M1", journey_check="creal127@1",
+            now=env.clock.now())
+    ev = _last_check_ran(env)
+    assert ev["exit_status"] == 127
+    assert "error" not in ev
+
+
+@pytest.mark.integration
 def test_non_executable_argv0_is_infrastructure_error(env, sandbox_ok,
                                                       tmp_path):
     """command -v may echo back an explicit path even when it lacks the
@@ -401,6 +494,35 @@ def test_unknown_sandbox_mode_rejected(env, monkeypatch):
     assert _run(env, canon, sha)["exit_status"] == 0
 
 
+@pytest.mark.integration
+def test_killed_sandbox_cannot_leave_payload_pipe_open(env, sandbox_ok,
+                                                       tmp_path):
+    """Timeout cleanup kills the whole forked payload tree: after the
+    outer bwrap is SIGKILLed, no surviving child keeps the captured
+    stdout/stderr pipes open (which would hang result collection)."""
+    wt = tmp_path / "wt"
+    home = tmp_path / "home"
+    wt.mkdir()
+    home.mkdir()
+    cmd, wt_r = verifier._sandbox_cmd(
+        BWRAP, ["/bin/sh", "-c", "sleep 3 & wait"], str(wt), str(home))
+    proc = subprocess.Popen(cmd, cwd=wt_r, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        ready, _, _ = select.select([proc.stderr], [], [], 2)
+        assert ready and verifier._CHECK_ALIVE in proc.stderr.readline()
+        proc.kill()                      # what subprocess timeout does
+        try:
+            proc.communicate(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.communicate(timeout=5)  # finite sleep cleans the leak
+            pytest.fail("payload descendants survived outside the sandbox")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+
 # -- argv construction -------------------------------------------------
 
 @pytest.mark.unit
@@ -432,7 +554,8 @@ def test_sandbox_cmd_shape_and_mount_order(tmp_path):
     binds = {cmd[i + 1] for i in bind_is}
     assert binds == {os.path.realpath(str(wt)),
                      os.path.realpath(str(home))}
-    for flag in ("--unshare-net", "--die-with-parent", "--new-session"):
+    for flag in ("--unshare-net", "--unshare-pid",
+                 "--die-with-parent", "--new-session"):
         assert flag in cmd
     # the payload argv is preserved verbatim after the -- separator,
     # behind the alive-marker wrapper

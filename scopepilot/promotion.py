@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import uuid
 
@@ -148,9 +149,163 @@ def reconcile_promotions(conn, *, canon, now=None):
 
 
 BACKUP_MANIFEST_NAME = "backup-manifest.json"
+BACKUP_IDENTITY_KIND = "backup.source_identity"
 _BACKUP_FORMAT = "scopepilot-backup"
 _BACKUP_VERSION = 1
 _BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _object_without_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _valid_source_identity(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _identity_from_payload(payload):
+    if not isinstance(payload, str):
+        return None
+    try:
+        data = json.loads(
+            payload, object_pairs_hook=_object_without_duplicates)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or set(data) != {"identity"}:
+        return None
+    identity = data["identity"]
+    return identity if _valid_source_identity(identity) else None
+
+
+def _read_backup_identity_conn(conn):
+    """Read the one persistent source-identity event without writing.
+
+    The identity is data, not a digest of mutable state: once backup code has
+    allocated it, ordinary database changes leave it untouched, while the
+    SQLite backup/restore payload carries it with the rest of coordinator
+    state. Zero, malformed or duplicate identity rows are ambiguous and fail
+    closed."""
+    try:
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='events'").fetchone() is None:
+            return None, "identity-schema-missing"
+        rows = conn.execute(
+            "SELECT payload FROM events WHERE kind=? ORDER BY event_id",
+            (BACKUP_IDENTITY_KIND,)).fetchall()
+    except sqlite3.Error:
+        return None, "identity-unreadable"
+    if not rows:
+        return None, "identity-absent"
+    if len(rows) != 1:
+        return None, "identity-ambiguous"
+    identity = _identity_from_payload(rows[0][0])
+    if identity is None:
+        return None, "identity-invalid"
+    return identity, None
+
+
+def _ensure_backup_source_identity(conn):
+    """Return the source's persistent identity, allocating it on first backup.
+
+    Backup creation is allowed to write this one audit record; validation
+    never is. The transaction re-reads under SQLite's writer serialization so
+    concurrent first backups cannot allocate two identities."""
+    identity, err = _read_backup_identity_conn(conn)
+    if err is None:
+        return identity
+    if err != "identity-absent":
+        raise ScopePilotError("backup-source-" + err)
+    with tx(conn):
+        identity, err = _read_backup_identity_conn(conn)
+        if err is None:
+            return identity
+        if err != "identity-absent":
+            raise ScopePilotError("backup-source-" + err)
+        identity = str(uuid.uuid4())
+        payload = json.dumps({"identity": identity}, sort_keys=True,
+                             separators=(",", ":"))
+        record_event(conn, BACKUP_IDENTITY_KIND, "backup",
+                     payload=payload, now=time.time())
+    return identity
+
+
+def _connect_read_only(db_path):
+    uri = ("file:" + urllib.parse.quote(os.path.abspath(db_path))
+           + "?mode=ro&immutable=1")
+    return sqlite3.connect(uri, uri=True)
+
+
+def _db_sidecar_present(db_path):
+    return any(os.path.lexists(db_path + suffix)
+               for suffix in ("-wal", "-shm", "-journal"))
+
+
+def _read_backup_identity_path(db_path):
+    """Read identity from a quiescent DB file with no writes, or fail closed."""
+    if not os.path.isfile(db_path):
+        return None, "db-missing"
+    if _db_sidecar_present(db_path):
+        return None, "db-sidecar-present"
+    try:
+        before = os.lstat(db_path)
+    except OSError:
+        return None, "db-unreadable"
+    conn = None
+    try:
+        conn = _connect_read_only(db_path)
+        identity, err = _read_backup_identity_conn(conn)
+    except (OSError, sqlite3.Error):
+        identity, err = None, "db-unreadable"
+    finally:
+        if conn is not None:
+            conn.close()
+    try:
+        after = os.lstat(db_path)
+    except OSError:
+        return None, "db-unreadable"
+    if _db_sidecar_present(db_path):
+        return None, "db-sidecar-present"
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns):
+        return None, "db-changed-during-read"
+    return identity, err
+
+
+def _conn_main_path(conn):
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        path = row["file"]
+    except (TypeError, KeyError, IndexError):
+        try:
+            path = row[2]
+        except (TypeError, IndexError):
+            return None
+    return os.path.abspath(path) if path else ""
+
+
+def _read_source_identity(data_dir, conn=None):
+    db_path = os.path.abspath(os.path.join(data_dir, DB_NAME))
+    if conn is None:
+        return _read_backup_identity_path(db_path)
+    if _conn_main_path(conn) != db_path:
+        return None, "db-connection-mismatch"
+    return _read_backup_identity_conn(conn)
 
 
 def _remove_path(path):
@@ -239,13 +394,15 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
-def _write_backup_manifest(dest_dir):
+def _write_backup_manifest(dest_dir, source_identity):
+    if not _valid_source_identity(source_identity):
+        raise ScopePilotError("backup-source-identity-invalid")
     entries = {}
     for rel, path in sorted(_backup_payload_files(dest_dir).items()):
         st = _regular_file(path)
         entries[rel] = {"sha256": _sha256_file(path), "size": st.st_size}
     manifest = {"format": _BACKUP_FORMAT, "version": _BACKUP_VERSION,
-                "files": entries}
+                "source_identity": source_identity, "files": entries}
     raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
            + "\n")
     tmp = os.path.join(dest_dir, "." + BACKUP_MANIFEST_NAME + ".tmp")
@@ -277,6 +434,7 @@ def backup(data_dir, dest_dir):
     try:
         conn = connect(data_dir)
         try:
+            source_identity = _ensure_backup_source_identity(conn)
             out = sqlite3.connect(db_tmp)
             try:
                 conn.backup(out)
@@ -301,19 +459,10 @@ def backup(data_dir, dest_dir):
         _remove_if_exists(dst)
         if have_repos:
             os.replace(repos_tmp, dst)
-        _write_backup_manifest(dest_dir)
+        _write_backup_manifest(dest_dir, source_identity)
     finally:
         for path in (db_tmp, repos_tmp, manifest_tmp):
             _remove_if_exists(path)
-
-
-def _object_without_duplicates(pairs):
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError("duplicate key")
-        obj[key] = value
-    return obj
 
 
 def _valid_manifest_rel(path):
@@ -334,21 +483,30 @@ def _valid_sha256(value):
     return True
 
 
-def _quick_check_read_only(db_path):
-    uri = ("file:" + urllib.parse.quote(os.path.abspath(db_path))
-           + "?mode=ro&immutable=1")
-    conn = sqlite3.connect(uri, uri=True)
+def _quick_check_and_identity_read_only(db_path):
+    conn = _connect_read_only(db_path)
     try:
         rows = conn.execute("PRAGMA quick_check").fetchall()
+        quick_ok = len(rows) == 1 and rows[0][0] == "ok"
+        identity, identity_error = _read_backup_identity_conn(conn)
     finally:
         conn.close()
-    return len(rows) == 1 and rows[0][0] == "ok"
+    return quick_ok, identity, identity_error
 
 
-def validate_backup(dest_dir):
+def _quick_check_read_only(db_path):
+    quick_ok, _identity, _error = _quick_check_and_identity_read_only(db_path)
+    return quick_ok
+
+
+def validate_backup(dest_dir, source_data_dir=None, *, source_conn=None):
     """-> (ok, reason, completed_mtime). A backup is evidence only when its
     completion manifest is present, strictly shaped, exactly matches every
     payload file's bytes, and the payload DB passes read-only quick_check.
+    The manifest's persistent source identity must also be the identity stored
+    in the backed-up DB. When ``source_data_dir`` is given, that current source
+    is read without writes (through ``source_conn`` when supplied, otherwise a
+    sidecar-free immutable file open) and absence or mismatch fails closed.
     Every ambiguity is invalid — never treated as a partial success."""
     manifest_path = os.path.join(dest_dir, BACKUP_MANIFEST_NAME)
     try:
@@ -374,9 +532,11 @@ def validate_backup(dest_dir):
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
         return False, "manifest-invalid-json", None
     if (not isinstance(manifest, dict)
-            or set(manifest) != {"format", "version", "files"}
+            or set(manifest) != {"format", "version", "source_identity",
+                                 "files"}
             or manifest["format"] != _BACKUP_FORMAT
             or manifest["version"] != _BACKUP_VERSION
+            or not _valid_source_identity(manifest["source_identity"])
             or not isinstance(manifest["files"], dict)):
         return False, "manifest-invalid-shape", None
     expected = manifest["files"]
@@ -417,20 +577,33 @@ def validate_backup(dest_dir):
         except (OSError, ScopePilotError):
             return False, f"backup-payload-unreadable {rel}", None
     db_path = actual[DB_NAME]
-    for suffix in ("-wal", "-shm", "-journal"):
-        if os.path.lexists(db_path + suffix):
-            return False, "backup-db-sidecar-present", None
+    if _db_sidecar_present(db_path):
+        return False, "backup-db-sidecar-present", None
     try:
         before = os.lstat(db_path)
-        quick_ok = _quick_check_read_only(db_path)
+        quick_ok, backup_identity, identity_error = \
+            _quick_check_and_identity_read_only(db_path)
         after = os.lstat(db_path)
     except (OSError, sqlite3.Error):
         return False, "quick_check-error", None
+    if _db_sidecar_present(db_path):
+        return False, "backup-db-sidecar-present", None
     if (before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_ino, after.st_size, after.st_mtime_ns):
         return False, "backup-db-changed-during-check", None
     if not quick_ok:
         return False, "quick_check-failed", None
+    if identity_error:
+        return False, "backup-" + identity_error, None
+    if backup_identity != manifest["source_identity"]:
+        return False, "backup-identity-mismatch", None
+    if source_data_dir is not None:
+        current_identity, source_error = _read_source_identity(
+            source_data_dir, source_conn)
+        if source_error:
+            return False, "source-" + source_error, None
+        if current_identity != manifest["source_identity"]:
+            return False, "source-identity-mismatch", None
     return True, "ok", mst.st_mtime
 
 

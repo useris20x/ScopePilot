@@ -1,17 +1,21 @@
-"""M18/D-200 F1: backup completion manifests and validation.
+"""M18/D-200 F1/F4: backup completion manifests, validation and source binding.
 
 A backup is evidence only when promotion.backup's completion manifest —
-written after every payload file — exactly matches the DB + repos bytes and
-read-only PRAGMA quick_check accepts the backed-up database.
+written after every payload file — exactly matches the DB + repos bytes,
+read-only PRAGMA quick_check accepts the backed-up database, and the
+persistent source identity carried by the database matches the current
+source when one is supplied.
 """
 
 import hashlib
 import json
 import os
+import threading
+import time
 
 import pytest
 
-from scopepilot import promotion
+from scopepilot import promotion, readiness
 from scopepilot.clock import FakeClock
 from scopepilot.db import DB_NAME, connect, migrate
 
@@ -56,6 +60,13 @@ def test_backup_writes_valid_manifest_matching_every_payload_file(tmp_path):
     manifest = _manifest(dest)
     assert manifest["format"] == "scopepilot-backup"
     assert manifest["version"] == 1
+    conn = connect(str(src))
+    try:
+        source_identity, err = promotion._read_backup_identity_conn(conn)
+    finally:
+        conn.close()
+    assert err is None
+    assert manifest["source_identity"] == source_identity
     expected = {
         DB_NAME,
         "repos/canon.git/config",
@@ -91,14 +102,33 @@ def test_validate_backup_invalid_db_with_matching_manifest_fails(tmp_path):
     src = _source_data_dir(tmp_path / "src")
     dest = tmp_path / "backup"
     promotion.backup(str(src), str(dest))
+    source_identity = _manifest(dest)["source_identity"]
     (dest / DB_NAME).write_bytes(b"not a sqlite database")
-    promotion._write_backup_manifest(str(dest))
+    promotion._write_backup_manifest(str(dest), source_identity)
 
     ok, reason, _completed = promotion.validate_backup(str(dest))
     assert not ok
     assert reason.startswith("quick_check")
     assert not os.path.exists(dest / (DB_NAME + "-wal"))
     assert not os.path.exists(dest / (DB_NAME + "-shm"))
+
+
+@pytest.mark.unit
+def test_validate_backup_manifest_identity_must_match_backup_db(tmp_path):
+    """The manifest cannot borrow another source's identity: it must be the
+    persistent identity carried inside the digest-verified backed-up DB."""
+    src = _source_data_dir(tmp_path / "src")
+    dest = tmp_path / "backup"
+    promotion.backup(str(src), str(dest))
+    manifest = _manifest(dest)
+    manifest["source_identity"] = "123e4567-e89b-42d3-a456-426614174000"
+    with open(dest / promotion.BACKUP_MANIFEST_NAME, "w") as f:
+        json.dump(manifest, f)
+
+    ok, reason, _completed = promotion.validate_backup(str(dest))
+
+    assert not ok
+    assert reason == "backup-identity-mismatch"
 
 
 @pytest.mark.unit
@@ -155,7 +185,7 @@ def test_failed_completion_on_reused_destination_invalidates_backup(
     promotion.backup(str(src1), str(dest))
     assert promotion.validate_backup(str(dest))[0]
 
-    def fail_manifest(_dest):
+    def fail_manifest(_dest, _source_identity):
         raise RuntimeError("simulated completion crash")
 
     monkeypatch.setattr(promotion, "_write_backup_manifest", fail_manifest)
@@ -211,6 +241,8 @@ def test_reused_destination_does_not_retain_removed_repos(tmp_path):
 @pytest.mark.parametrize("transform,reason", [
     (lambda m: m.update(format="other"), "manifest-invalid-shape"),
     (lambda m: m.update(version=2), "manifest-invalid-shape"),
+    (lambda m: m.update(source_identity="not-a-uuid"),
+     "manifest-invalid-shape"),
     (lambda m: m["files"].pop(DB_NAME), "manifest-missing-db-entry"),
     (lambda m: m["files"][DB_NAME].update(size=-1),
      "manifest-invalid-file-entry"),
@@ -230,3 +262,114 @@ def test_validate_backup_malformed_manifest_fails_closed(
     ok, got, _completed = promotion.validate_backup(str(dest))
     assert not ok
     assert got == reason
+
+
+@pytest.mark.integration
+def test_backup_recent_rejects_unrelated_backup_source(tmp_path):
+    """D-200/F4: a complete, valid backup of another data dir is not evidence
+    for this one — both databases have persistent identities and they differ."""
+    current = _source_data_dir(tmp_path / "current")
+    unrelated = _source_data_dir(tmp_path / "unrelated")
+    # Allocate the current source identity with its own legitimate backup,
+    # kept outside its backups root so only the unrelated backup is a candidate.
+    promotion.backup(str(current), str(tmp_path / "current-outside"))
+    promotion.backup(str(unrelated),
+                     str(current / "backups" / "unrelated-snapshot"))
+
+    result = readiness._prod_backup_recent(str(current), time.time())
+
+    assert result["status"] == "fail"
+    assert "source-identity-mismatch" in result["reason"]
+
+
+@pytest.mark.integration
+def test_backup_recent_fails_closed_when_source_identity_absent(tmp_path):
+    """D-200/F4: an identity-less current source cannot be bound to any
+    backup, even a structurally valid one, so readiness fails closed."""
+    current = _source_data_dir(tmp_path / "current")
+    unrelated = _source_data_dir(tmp_path / "unrelated")
+    promotion.backup(str(unrelated),
+                     str(current / "backups" / "unbound-snapshot"))
+
+    result = readiness._prod_backup_recent(str(current), time.time())
+
+    assert result["status"] == "fail"
+    assert "source-identity-absent" in result["reason"]
+
+
+@pytest.mark.integration
+def test_backup_recent_accepts_matching_source_after_database_change(tmp_path):
+    """D-200/F4: the identity is persistent data, not a mutable-content hash:
+    ordinary database writes after a legitimate backup do not invalidate it."""
+    current = _source_data_dir(tmp_path / "current")
+    promotion.backup(str(current), str(current / "backups" / "snapshot"))
+    conn = connect(str(current))
+    try:
+        conn.execute(
+            "INSERT INTO events (project_id, attempt_id, kind, actor,"
+            " payload, created_at) VALUES (NULL, NULL, 'test.ordinary-change',"
+            " 'test', '{}', '1')")
+    finally:
+        conn.close()
+
+    result = readiness._prod_backup_recent(str(current), time.time())
+
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.integration
+def test_concurrent_first_backups_allocate_single_source_identity(tmp_path):
+    """Concurrent first backups cannot fork the persistent identity: SQLite's
+    writer serialization makes the losing allocation re-read the winner."""
+    src = _source_data_dir(tmp_path / "src")
+    errors = []
+
+    def one_backup(index):
+        try:
+            promotion.backup(str(src), str(tmp_path / f"backup-{index}"))
+        except Exception as e:  # collected so the assertion reports all failures
+            errors.append(e)
+
+    threads = [threading.Thread(target=one_backup, args=(i,))
+               for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    identities = {_manifest(tmp_path / f"backup-{i}")["source_identity"]
+                  for i in range(4)}
+    assert len(identities) == 1
+    conn = connect(str(src))
+    try:
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind=?",
+            (promotion.BACKUP_IDENTITY_KIND,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert rows == 1
+
+
+@pytest.mark.integration
+def test_backup_identity_survives_restore_lineage(tmp_path):
+    """Restoring the DB preserves the same logical coordinator-state lineage,
+    so the restored source validates against its backup without any writes."""
+    current = _source_data_dir(tmp_path / "current")
+    dest = tmp_path / "backup"
+    restored = tmp_path / "restored"
+    promotion.backup(str(current), str(dest))
+    promotion.restore(str(dest), str(restored))
+    restored_db = restored / DB_NAME
+    before = (sorted(os.listdir(restored)), os.lstat(restored_db).st_ino,
+              os.lstat(restored_db).st_size,
+              os.lstat(restored_db).st_mtime_ns, _sha256(restored_db))
+
+    ok, reason, _completed = promotion.validate_backup(
+        str(dest), source_data_dir=str(restored))
+
+    after = (sorted(os.listdir(restored)), os.lstat(restored_db).st_ino,
+             os.lstat(restored_db).st_size,
+             os.lstat(restored_db).st_mtime_ns, _sha256(restored_db))
+    assert (ok, reason) == (True, "ok")
+    assert after == before

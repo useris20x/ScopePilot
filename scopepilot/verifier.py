@@ -1,8 +1,10 @@
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 
@@ -17,23 +19,46 @@ from .gitops import git
 SANDBOX_ENV_VAR = "SCOPEPILOT_VERIFIER_SANDBOX"
 SANDBOX_MODES = ("bwrap", "off")
 
-# The sh preamble inside the sandbox prints this marker before exec'ing
-# the approved argv. Its presence in the captured log proves the check
-# payload actually started: a bwrap setup failure exits non-zero
-# without ever running it, and that must record as an error — never a
-# pass, even for a check whose expected exit is non-zero. Infrastructure
-# failures (missing/failed bwrap, payload never started, timeout) record
-# exit_status NULL: no exit code was observed, and NULL can never equal
-# a configured expected_exit, so they fail closed at every gate instead
-# of masquerading as a real exit like 127 or 124.
+# The sh preamble inside the sandbox resolves and verifies argv[0]
+# before handing it to a Python exec supervisor. The supervisor prints
+# this marker only after the payload's exec(2) has succeeded, using
+# subprocess.Popen's close-on-exec error pipe to distinguish an exec
+# failure (for example a script whose interpreter is missing) from a
+# payload that really exits 127. Its presence in the captured log
+# proves the check payload actually started: a bwrap setup or exec
+# failure exits non-zero without ever
+# running it, and that must record as an error — never a pass, even for
+# a check whose expected exit is non-zero. Infrastructure failures
+# (missing/failed bwrap, payload never started, exec failure, timeout)
+# record exit_status NULL: no exit code was observed, and NULL can never
+# equal a configured expected_exit, so they fail closed at every gate
+# instead of masquerading as a real exit like 127 or 124.
 _CHECK_ALIVE = "__scopepilot_verifier_check_alive__"
+_CHECK_EXEC_FAILED = "[scopepilot] check executable failed to exec:"
+_PYTHON = os.path.realpath(sys.executable or "/usr/bin/python3")
+_EXEC_SUPERVISOR = f"""
+import os, signal, subprocess, sys
+exe = sys.argv[1]
+try:
+    proc = subprocess.Popen([exe] + sys.argv[2:])
+except OSError as exc:
+    print({_CHECK_EXEC_FAILED!r}, exc, file=sys.stderr, flush=True)
+    sys.exit(126)
+print({_CHECK_ALIVE!r}, file=sys.stderr, flush=True)
+rc = proc.wait()
+if rc < 0:
+    signal.signal(-rc, signal.SIG_DFL)
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+"""
 _CHECK_WRAPPER = (
     "exe=$(command -v -- \"$1\" 2>/dev/null) || exe=; "
     "case $exe in */*) ;; *) exe= ;; esac; "
     "if [ -z \"$exe\" ] || [ ! -x \"$exe\" ]; then "
     "printf '[scopepilot] check executable unresolved or not executable: "
-    "%s\\n' \"$1\" >&2; exit 127; fi; shift; "
-    "printf '%s\\n' '" + _CHECK_ALIVE + "' >&2; exec \"$exe\" \"$@\"")
+    "%s\\n' \"$1\" >&2; exit 127; fi; shift; exec "
+    + shlex.quote(_PYTHON) + " -c " + shlex.quote(_EXEC_SUPERVISOR)
+    + " \"$exe\" \"$@\"")
 
 
 def define_check(conn, *, project_id, check_id, version=1, argv,
@@ -198,21 +223,23 @@ def _masked_ro_binds(argv, rw_paths):
 
 def _sandbox_cmd(bwrap, argv, wt, home):
     """bwrap argv for one verifier check: host / bound read-only, fresh
-    /tmp, /dev and /proc, no network, and --die-with-parent so a killed
-    or timed-out bwrap takes the check payload down with it. The only
-    writable binds are the check worktree and its private HOME, emitted
-    after --tmpfs /tmp so binds located under /tmp still land (mount
+    /tmp, /dev and /proc, no network, and a private pid namespace.
+    --die-with-parent plus the namespace reaper makes a killed or
+    timed-out bwrap take the whole check process tree down with it. The
+    only writable binds are the check worktree and its private HOME,
+    emitted after --tmpfs /tmp so binds located under /tmp still land (mount
     ordering). Returns (cmd, worktree_realpath)."""
     wt_r = os.path.realpath(wt)
     home_r = os.path.realpath(home)
     rw = sorted({wt_r, home_r}, key=lambda p: p.count(os.sep))
     cmd = [bwrap, "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for path in _masked_ro_binds(argv, rw):
+    for path in _masked_ro_binds([_PYTHON, *argv], rw):
         cmd += ["--ro-bind", path, path]
     for d in rw:
         cmd += ["--bind", d, d]
-    cmd += ["--unshare-net", "--die-with-parent", "--new-session",
+    cmd += ["--unshare-net", "--unshare-pid",
+            "--die-with-parent", "--new-session",
             "--", "/bin/sh", "-c", _CHECK_WRAPPER,
             "scopepilot-check", *argv]
     return cmd, wt_r
@@ -223,9 +250,10 @@ def _run_bwrap(argv, wt, home, env, timeout_s):
 
     Returns (exit_status, log, error). exit_status is the payload's
     observed exit code, or None when the check produced none — bwrap
-    missing or failing to start, the payload never running, or a
-    timeout kill. None is stored as SQL NULL, which can never equal a
-    configured expected_exit (gates compare with !=), so infrastructure
+    missing or failing to start, executable resolution or exec(2)
+    failing, the payload never running, or a timeout kill. None is
+    stored as SQL NULL, which can never equal a configured
+    expected_exit (gates compare with !=), so infrastructure
     failures fail closed at every gate rather than passing as a real
     exit like 127 or 124. `error` is a short machine-readable kind
     recorded on the check.ran event."""
@@ -246,6 +274,8 @@ def _run_bwrap(argv, wt, home, env, timeout_s):
             "sandbox-exec-failed"
     log = proc.stdout + proc.stderr
     if _CHECK_ALIVE not in log:
+        if _CHECK_EXEC_FAILED in log:
+            return None, log, "payload-exec-failed"
         return None, (log.rstrip() + "\n[scopepilot] check payload never "
                       "started inside the verifier sandbox"), \
             "payload-not-started"
