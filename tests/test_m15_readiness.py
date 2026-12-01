@@ -8,11 +8,13 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 
 import pytest
 
 import helpers
-from scopepilot import accounts, ao_adapter, cli, readiness, scheduler
+from scopepilot import (accounts, ao_adapter, cli, promotion, readiness,
+                        scheduler)
 from scopepilot.clock import FakeClock
 from scopepilot.db import DB_NAME, connect, migrate
 from scopepilot.errors import ScopePilotError
@@ -24,18 +26,23 @@ def _check(results, name):
     return next(c for c in results if c["name"] == name)
 
 
-def _fresh_backup(data_dir, now=None):
-    """A `scopepilot backup`-shaped dir (<data_dir>/backups/<name>/
-    scopepilot.db) — promotion.backup's ``<dest>/scopepilot.db`` output
-    under the data dir's own backups root. mtime is pinned 1h before
-    ``now`` (real time when omitted) so the gate's injected clock sees
-    a deterministic age."""
+def _fresh_backup(data_dir, now=None, name="snap-20261201T0000"):
+    """A real promotion.backup output under <data_dir>/backups/<name>,
+    with its completion-manifest mtime pinned 1h before ``now`` (real
+    time when omitted) so the gate sees a deterministic age. The backup
+    source is a temporary migrated data dir, never ``data_dir`` itself,
+    so constructing the fixture cannot repair or checkpoint the data dir
+    under test."""
     import time
-    bdir = os.path.join(data_dir, "backups", "snap-20261201T0000")
-    os.makedirs(bdir, exist_ok=True)
-    path = os.path.join(bdir, DB_NAME)
-    with open(path, "wb") as f:
-        f.write(b"backup")
+    bdir = os.path.join(data_dir, "backups", name)
+    with tempfile.TemporaryDirectory() as src:
+        conn = connect(src)
+        try:
+            migrate(conn, FakeClock())
+        finally:
+            conn.close()
+        promotion.backup(src, bdir)
+    path = os.path.join(bdir, promotion.BACKUP_MANIFEST_NAME)
     t = (now if now is not None else time.time()) - 3600
     os.utime(path, (t, t))
     return path
@@ -220,6 +227,41 @@ def test_backup_recent_future_mtime_fails(tmp_path):
 
 
 @pytest.mark.unit
+def test_backup_recent_missing_manifest_fails(tmp_path):
+    """D-200/F1: a fresh scopepilot.db without the completion manifest
+    is only backup-shaped debris, never evidence of a completed backup."""
+    data = tmp_path / "state" / "prod"
+    data.mkdir(parents=True)
+    now = 1_800_000_000.0
+    manifest = _fresh_backup(str(data), now)
+    os.unlink(manifest)
+    r = readiness._prod_backup_recent(str(data), now)
+    assert r["status"] == "fail"
+    assert "no valid completed backup" in r["reason"]
+    assert "manifest-missing" in r["reason"]
+
+
+@pytest.mark.unit
+def test_backup_recent_fresh_invalid_db_fails_quick_check(tmp_path):
+    """D-200/F1: even a fresh manifest whose digest exactly matches the
+    invalid DB cannot count — the backed-up DB itself must pass the
+    read-only PRAGMA quick_check."""
+    data = tmp_path / "state" / "prod"
+    data.mkdir(parents=True)
+    now = 1_800_000_000.0
+    manifest = _fresh_backup(str(data), now)
+    bdir = os.path.dirname(manifest)
+    with open(os.path.join(bdir, DB_NAME), "wb") as f:
+        f.write(b"not a sqlite database")
+    promotion._write_backup_manifest(bdir)   # digest matches the bad DB
+    os.utime(manifest, (now - 60, now - 60))
+    r = readiness._prod_backup_recent(str(data), now)
+    assert r["status"] == "fail"
+    assert "no valid completed backup" in r["reason"]
+    assert "quick_check" in r["reason"]
+
+
+@pytest.mark.unit
 def test_backup_recent_only_data_dir_backups_count(tmp_path):
     """Unrelated backups cannot pass the check: a fresh scopepilot.db
     under <parent>/backups, or a differently-named file under
@@ -253,13 +295,9 @@ def test_backup_recent_newest_wins(tmp_path):
     data = tmp_path / "state" / "prod"
     data.mkdir(parents=True)
     now = 1_800_000_000.0
-    root = os.path.join(str(data), "backups")
-    stale = _fresh_backup(str(data))
+    stale = _fresh_backup(str(data), now, name="zzz-stale")
     os.utime(stale, (now - 300000, now - 300000))
-    fresh_dir = os.path.join(root, "aaa-fresh-name")
-    os.makedirs(fresh_dir)
-    fresh = os.path.join(fresh_dir, DB_NAME)
-    _make_db(fresh)
+    fresh = _fresh_backup(str(data), now, name="aaa-fresh-name")
     os.utime(fresh, (now - 100, now - 100))
     r = readiness._prod_backup_recent(str(data), now)
     assert r["status"] == "pass", r
@@ -856,9 +894,10 @@ def test_cli_production_each_failure(env, monkeypatch, capsys,
         # age the only backup past 24h
         bdir = os.path.join(env.data_dir, "backups")
         for dirpath, _d, files in os.walk(bdir):
-            if DB_NAME in files:
-                os.utime(os.path.join(dirpath, DB_NAME),
-                         (1_000_000_000, 1_000_000_000))
+            if promotion.BACKUP_MANIFEST_NAME in files:
+                os.utime(os.path.join(
+                    dirpath, promotion.BACKUP_MANIFEST_NAME),
+                    (1_000_000_000, 1_000_000_000))
     elif break_it == "dbmode":
         os.chmod(os.path.join(env.data_dir, DB_NAME), 0o644)
     elif break_it == "dirmode":
@@ -1001,6 +1040,44 @@ def test_open_ro_missing_db(tmp_path):
     conn, err = readiness._open_ro(str(data))
     assert conn is None
     assert err == "db-missing"
+
+
+@pytest.mark.unit
+def test_production_gate_wal_created_between_check_and_read_fails(
+        tmp_path, monkeypatch):
+    """D-200/F3 deterministic race hook: the pre-open snapshot sees no
+    sidecars, then the sqlite connect hook creates scopepilot.db-wal before
+    the immutable read. The post-read snapshot must reject every DB-derived
+    result with 'coordinator active, rerun' instead of trusting the read."""
+    data = _checkpointed_data_dir(tmp_path)
+    root = str(data)
+    monkeypatch.setattr(readiness, "_tcp_probe",
+                        lambda prefix, port, timeout_s=15:
+                        42 if "--unshare-net" in prefix else 0)
+    monkeypatch.setattr(readiness.shutil, "which",
+                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+    _ao_seam(monkeypatch, listed=())
+    real_connect = readiness.sqlite3.connect
+    created = []
+
+    def connect_creating_wal(*args, **kwargs):
+        if not created:
+            created.append(True)
+            with open(os.path.join(root, DB_NAME + "-wal"), "wb") as f:
+                f.write(b"raced wal")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", connect_creating_wal)
+    results = readiness.run_production_gate(
+        root, project_id="p1", now=1_800_000_000.0)
+
+    assert created
+    assert os.path.exists(os.path.join(root, DB_NAME + "-wal"))
+    for name in ("worker_slots", "accounts", "project_mode"):
+        r = _check(results, name)
+        assert r["status"] == "fail"
+        assert r["reason"] == ("db-changed-during-read: coordinator active, "
+                               "rerun")
 
 
 @pytest.mark.integration

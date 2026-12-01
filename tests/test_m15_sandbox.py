@@ -268,6 +268,77 @@ def test_infra_error_cannot_match_expected_exit_127(env, monkeypatch):
 
 
 @pytest.mark.integration
+def test_missing_executable_expected_exit_127_fails_both_gates(
+        env, sandbox_ok):
+    """D-200/F2: a missing check executable never reaches the payload,
+    so even expected_exit=127 cannot pass it at either objective gate:
+    both runs bind exit_status NULL plus an infrastructure-error event."""
+    canon, base, seed = make_repo(env.tmp_path / "r-missing-exe")
+    _define(env, ["definitely-missing-scopepilot-check"],
+            check_id="cmissing")
+    _expect_exit(env.conn, "cmissing", 127)
+    make_account(env, "acc-a", grants=[("p1", "worker", "fake")])
+    make_task(env, "t1", selector=exact("acc-a"), base_sha=base,
+              allowed_paths=["notes.py"], checks=["cmissing@1"],
+              criteria=["AC-1"])
+    att = scheduler.dispatch_pass(
+        env.conn, "p1", {"fake": env.runner},
+        now=env.clock.now())["launched"][0]
+    sha = push_candidate(seed, att, {"notes.py": "x=1\n"})
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att, candidate_sha=sha,
+        idempotency_key=f"s-{att}", now=env.clock.now())
+    wd = str(env.tmp_path / "wd")
+
+    out = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=wd, attempt_id=att,
+        now=env.clock.now())
+    assert out["problems"] == ["check-failed:cmissing@1"]
+    row = env.conn.execute(
+        "SELECT exit_status FROM check_results WHERE result_id=?",
+        (out["check_results"][0],)).fetchone()
+    assert row["exit_status"] is None
+    ev = _last_check_ran(env)
+    assert ev["exit_status"] is None
+    assert ev["error"] == "payload-not-started"
+
+    with pytest.raises(Conflict, match="journey failed"):
+        milestone.accept(
+            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
+            milestone_revision="M1", journey_check="cmissing@1",
+            now=env.clock.now())
+    ev = _last_check_ran(env)
+    assert ev["exit_status"] is None
+    assert ev["error"] == "payload-not-started"
+
+
+@pytest.mark.integration
+def test_non_executable_argv0_is_infrastructure_error(env, sandbox_ok,
+                                                      tmp_path):
+    """command -v may echo back an explicit path even when it lacks the
+    executable bit; the stub verifies -x before the alive marker."""
+    canon, sha = _repo(env, "r-not-x")
+    script = tmp_path / "not-executable"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o644)
+    _define(env, [str(script)], check_id="cnotx")
+    _expect_exit(env.conn, "cnotx", 127)
+    r = _run(env, canon, sha, check_id="cnotx")
+    assert r["exit_status"] is None
+    assert _last_check_ran(env)["error"] == "payload-not-started"
+
+
+@pytest.mark.integration
+def test_shell_builtin_argv0_is_not_an_executable(env, sandbox_ok):
+    """A shell builtin is not a verifiable executable file: fail closed."""
+    canon, sha = _repo(env, "r-builtin")
+    _define(env, ["cd", "must-not-run"], check_id="cbuiltin")
+    r = _run(env, canon, sha, check_id="cbuiltin")
+    assert r["exit_status"] is None
+    assert _last_check_ran(env)["error"] == "payload-not-started"
+
+
+@pytest.mark.integration
 def test_real_payload_exit_127_still_distinguishable(env, sandbox_ok):
     """A payload that really exits 127 records int 127 — distinct from
     the NULL infrastructure error — and satisfies expected_exit=127."""

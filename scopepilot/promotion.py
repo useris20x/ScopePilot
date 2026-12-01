@@ -1,13 +1,17 @@
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
+import stat
 import subprocess
 import tempfile
+import urllib.parse
 import uuid
 
 from . import gitops
-from .db import record_event, tx
-from .errors import Conflict, NotFound
+from .db import DB_NAME, record_event, tx
+from .errors import Conflict, NotFound, ScopePilotError
 
 ZERO = "0" * 40
 
@@ -143,16 +147,291 @@ def reconcile_promotions(conn, *, canon, now=None):
     return report
 
 
+BACKUP_MANIFEST_NAME = "backup-manifest.json"
+_BACKUP_FORMAT = "scopepilot-backup"
+_BACKUP_VERSION = 1
+_BACKUP_MANIFEST_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _remove_path(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def _remove_if_exists(path):
+    if os.path.lexists(path):
+        _remove_path(path)
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _walk_error(error):
+    raise error
+
+
+def _regular_file(path):
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise ScopePilotError("backup-payload-unreadable") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise ScopePilotError("backup-payload-not-regular")
+    return st
+
+
+def _backup_payload_files(dest_dir):
+    """Regular files making up the restore payload, keyed by slash-separated
+    path relative to the backup root. Only the DB and the repos tree are
+    payload; the completion manifest and backup staging files are not."""
+    files = {}
+    db_path = os.path.join(dest_dir, DB_NAME)
+    if not os.path.lexists(db_path):
+        raise ScopePilotError("backup-db-missing")
+    _regular_file(db_path)
+    files[DB_NAME] = db_path
+    repos = os.path.join(dest_dir, "repos")
+    if os.path.lexists(repos):
+        try:
+            rst = os.lstat(repos)
+        except OSError as e:
+            raise ScopePilotError("backup-repos-unreadable") from e
+        if not stat.S_ISDIR(rst.st_mode):
+            raise ScopePilotError("backup-repos-not-directory")
+        for dirpath, dirnames, filenames in os.walk(
+                repos, onerror=_walk_error):
+            kept = []
+            for name in sorted(dirnames):
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(path)
+                except OSError as e:
+                    raise ScopePilotError("backup-payload-unreadable") from e
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ScopePilotError("backup-payload-not-regular")
+                kept.append(name)
+            dirnames[:] = kept
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                _regular_file(path)
+                rel = os.path.relpath(path, dest_dir).replace(os.sep, "/")
+                files[rel] = path
+    return files
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_backup_manifest(dest_dir):
+    entries = {}
+    for rel, path in sorted(_backup_payload_files(dest_dir).items()):
+        st = _regular_file(path)
+        entries[rel] = {"sha256": _sha256_file(path), "size": st.st_size}
+    manifest = {"format": _BACKUP_FORMAT, "version": _BACKUP_VERSION,
+                "files": entries}
+    raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+           + "\n")
+    tmp = os.path.join(dest_dir, "." + BACKUP_MANIFEST_NAME + ".tmp")
+    final = os.path.join(dest_dir, BACKUP_MANIFEST_NAME)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, final)
+    _fsync_dir(dest_dir)
+
+
 def backup(data_dir, dest_dir):
-    from .db import backup_db, connect
+    """Copy DB + repos and write a digest manifest only after every payload
+    file is in place. Staging happens before the old completion manifest is
+    invalidated, so a failed copy leaves an existing valid backup intact;
+    once payload mutation starts, a crash or failure leaves no manifest and
+    the reused destination cannot pass as a completed backup."""
+    from .db import connect
     os.makedirs(dest_dir, exist_ok=True)
-    backup_db(connect(data_dir), os.path.join(dest_dir, "scopepilot.db"))
-    src = os.path.join(data_dir, "repos")
-    if os.path.isdir(src):
+    db_tmp = os.path.join(dest_dir, "." + DB_NAME + ".tmp")
+    repos_tmp = os.path.join(dest_dir, ".repos.tmp")
+    manifest_tmp = os.path.join(
+        dest_dir, "." + BACKUP_MANIFEST_NAME + ".tmp")
+    for path in (db_tmp, repos_tmp, manifest_tmp):
+        _remove_if_exists(path)
+
+    try:
+        conn = connect(data_dir)
+        try:
+            out = sqlite3.connect(db_tmp)
+            try:
+                conn.backup(out)
+            finally:
+                out.close()
+        finally:
+            conn.close()
+        src = os.path.join(data_dir, "repos")
+        have_repos = os.path.isdir(src)
+        if have_repos:
+            shutil.copytree(src, repos_tmp)
+    except Exception:
+        for path in (db_tmp, repos_tmp, manifest_tmp):
+            _remove_if_exists(path)
+        raise
+
+    manifest = os.path.join(dest_dir, BACKUP_MANIFEST_NAME)
+    _remove_if_exists(manifest)      # invalidate before payload mutation
+    try:
+        os.replace(db_tmp, os.path.join(dest_dir, DB_NAME))
         dst = os.path.join(dest_dir, "repos")
-        if os.path.exists(dst):
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        _remove_if_exists(dst)
+        if have_repos:
+            os.replace(repos_tmp, dst)
+        _write_backup_manifest(dest_dir)
+    finally:
+        for path in (db_tmp, repos_tmp, manifest_tmp):
+            _remove_if_exists(path)
+
+
+def _object_without_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _valid_manifest_rel(path):
+    if not isinstance(path, str) or not path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _valid_sha256(value):
+    if not isinstance(value, str) or len(value) != 64 \
+            or value != value.lower():
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return True
+
+
+def _quick_check_read_only(db_path):
+    uri = ("file:" + urllib.parse.quote(os.path.abspath(db_path))
+           + "?mode=ro&immutable=1")
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        rows = conn.execute("PRAGMA quick_check").fetchall()
+    finally:
+        conn.close()
+    return len(rows) == 1 and rows[0][0] == "ok"
+
+
+def validate_backup(dest_dir):
+    """-> (ok, reason, completed_mtime). A backup is evidence only when its
+    completion manifest is present, strictly shaped, exactly matches every
+    payload file's bytes, and the payload DB passes read-only quick_check.
+    Every ambiguity is invalid — never treated as a partial success."""
+    manifest_path = os.path.join(dest_dir, BACKUP_MANIFEST_NAME)
+    try:
+        mst = os.lstat(manifest_path)
+    except FileNotFoundError:
+        return False, "manifest-missing", None
+    except OSError:
+        return False, "manifest-unreadable", None
+    if not stat.S_ISREG(mst.st_mode):
+        return False, "manifest-not-regular", None
+    if mst.st_size > _BACKUP_MANIFEST_MAX_BYTES:
+        return False, "manifest-too-large", None
+    try:
+        with open(manifest_path, "rb") as f:
+            raw = f.read(_BACKUP_MANIFEST_MAX_BYTES + 1)
+    except OSError:
+        return False, "manifest-unreadable", None
+    if len(raw) > _BACKUP_MANIFEST_MAX_BYTES:
+        return False, "manifest-too-large", None
+    try:
+        manifest = json.loads(
+            raw, object_pairs_hook=_object_without_duplicates)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return False, "manifest-invalid-json", None
+    if (not isinstance(manifest, dict)
+            or set(manifest) != {"format", "version", "files"}
+            or manifest["format"] != _BACKUP_FORMAT
+            or manifest["version"] != _BACKUP_VERSION
+            or not isinstance(manifest["files"], dict)):
+        return False, "manifest-invalid-shape", None
+    expected = manifest["files"]
+    if DB_NAME not in expected:
+        return False, "manifest-missing-db-entry", None
+    for rel, entry in expected.items():
+        if not _valid_manifest_rel(rel) or rel == BACKUP_MANIFEST_NAME:
+            return False, "manifest-invalid-path", None
+        if (not isinstance(entry, dict) or set(entry) != {"sha256", "size"}
+                or not _valid_sha256(entry["sha256"])
+                or not isinstance(entry["size"], int)
+                or isinstance(entry["size"], bool)
+                or entry["size"] < 0):
+            return False, "manifest-invalid-file-entry", None
+    try:
+        actual = _backup_payload_files(dest_dir)
+    except (OSError, ScopePilotError) as e:
+        reason = str(e) if isinstance(e, ScopePilotError) \
+            else "backup-payload-unreadable"
+        return False, reason, None
+    missing = sorted(set(expected) - set(actual))
+    unexpected = sorted(set(actual) - set(expected))
+    if missing or unexpected:
+        detail = []
+        if missing:
+            detail.append("missing=" + ",".join(missing[:3]))
+        if unexpected:
+            detail.append("unexpected=" + ",".join(unexpected[:3]))
+        return False, "manifest-payload-mismatch " + " ".join(detail), None
+    for rel, path in sorted(actual.items()):
+        entry = expected[rel]
+        try:
+            st = _regular_file(path)
+            if st.st_size != entry["size"]:
+                return False, f"manifest-size-mismatch {rel}", None
+            if _sha256_file(path) != entry["sha256"]:
+                return False, f"manifest-digest-mismatch {rel}", None
+        except (OSError, ScopePilotError):
+            return False, f"backup-payload-unreadable {rel}", None
+    db_path = actual[DB_NAME]
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(db_path + suffix):
+            return False, "backup-db-sidecar-present", None
+    try:
+        before = os.lstat(db_path)
+        quick_ok = _quick_check_read_only(db_path)
+        after = os.lstat(db_path)
+    except (OSError, sqlite3.Error):
+        return False, "quick_check-error", None
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns):
+        return False, "backup-db-changed-during-check", None
+    if not quick_ok:
+        return False, "quick_check-failed", None
+    return True, "ok", mst.st_mtime
 
 
 def restore(backup_dir, data_dir):

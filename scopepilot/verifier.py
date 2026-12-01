@@ -28,7 +28,12 @@ SANDBOX_MODES = ("bwrap", "off")
 # of masquerading as a real exit like 127 or 124.
 _CHECK_ALIVE = "__scopepilot_verifier_check_alive__"
 _CHECK_WRAPPER = (
-    "printf '%s\\n' '" + _CHECK_ALIVE + "' >&2; exec \"$@\"")
+    "exe=$(command -v -- \"$1\" 2>/dev/null) || exe=; "
+    "case $exe in */*) ;; *) exe= ;; esac; "
+    "if [ -z \"$exe\" ] || [ ! -x \"$exe\" ]; then "
+    "printf '[scopepilot] check executable unresolved or not executable: "
+    "%s\\n' \"$1\" >&2; exit 127; fi; shift; "
+    "printf '%s\\n' '" + _CHECK_ALIVE + "' >&2; exec \"$exe\" \"$@\"")
 
 
 def define_check(conn, *, project_id, check_id, version=1, argv,

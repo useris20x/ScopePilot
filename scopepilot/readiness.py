@@ -929,44 +929,65 @@ def _prod_data_dir_private(data_dir):
 
 
 def _prod_backup_recent(data_dir, now):
-    """backup_recent: the newest ``scopepilot.db`` under the data dir's
-    own backups root — ``<data_dir>/backups/`` — must be younger than
-    24 h. That is the layout ``scopepilot backup --dest
-    <data_dir>/backups/<name>`` produces (promotion.backup writes
-    ``<dest>/scopepilot.db`` plus a ``repos/`` copy); backups anywhere
-    else — including a sibling ``<parent>/backups`` — do not count.
-    A future-dated mtime fails closed: it means the clock or the file
-    is wrong, never that a backup is fresh."""
+    """backup_recent: the newest VALID completed backup under the data
+    dir's own backups root — ``<data_dir>/backups/`` — must be younger
+    than 24 h. A backup counts only when promotion.validate_backup proves
+    the completion manifest (written last by promotion.backup) exactly
+    matches the payload file digests and the backed-up DB passes a
+    read-only quick_check; incomplete or reused-destination debris is not
+    evidence. The completion manifest's mtime is the backup completion
+    time. A future-dated manifest fails closed."""
+    from . import promotion
     name = "backup_recent"
     root = os.path.join(data_dir, "backups")
-    newest, newest_path = None, None
+    candidates = []
     if os.path.isdir(root):
         for dirpath, _dirs, files in os.walk(root):
-            if DB_NAME not in files:
-                continue
-            path = os.path.join(dirpath, DB_NAME)
-            try:
-                mtime = os.stat(path).st_mtime
-            except OSError:
-                continue
-            if newest is None or mtime > newest:
-                newest, newest_path = mtime, path
-    if newest is None:
+            if DB_NAME in files:
+                candidates.append(dirpath)
+    if not candidates:
         return _prod_check(name, "fail",
                            f"no {DB_NAME} backup under {root}")
+    ordered = []
+    for backup_dir in sorted(set(candidates)):
+        manifest = os.path.join(
+            backup_dir, promotion.BACKUP_MANIFEST_NAME)
+        try:
+            completed_hint = os.lstat(manifest).st_mtime
+        except OSError:
+            completed_hint = None
+        ordered.append((completed_hint is not None, completed_hint or 0.0,
+                        backup_dir))
+    ordered.sort(reverse=True)
+    newest, invalid = None, []
+    for _has_manifest, _hint, backup_dir in ordered:
+        ok, reason, completed = promotion.validate_backup(backup_dir)
+        if ok:
+            newest = (completed, backup_dir)
+            break
+        invalid.append((backup_dir, reason))
+    if newest is None:
+        detail = ""
+        if invalid:
+            bad_path, bad_reason = invalid[0]
+            detail = f" newest-invalid={bad_path} ({bad_reason})"
+        return _prod_check(
+            name, "fail", f"no valid completed backup under {root}{detail}")
+    newest, newest_dir = newest
+    newest_path = os.path.join(newest_dir, promotion.BACKUP_MANIFEST_NAME)
     if newest > now:
         return _prod_check(
             name, "fail",
-            f"newest backup mtime is in the future "
+            f"newest backup completion is in the future "
             f"(now-newest={int(newest - now)}s) path={newest_path}")
     age = now - newest
     if age <= _PROD_BACKUP_MAX_AGE_S:
         return _prod_check(name, "pass",
-                           f"newest backup age={int(age)}s "
+                           f"newest valid backup age={int(age)}s "
                            f"path={newest_path}")
     return _prod_check(
         name, "fail",
-        f"newest backup age={int(age)}s exceeds "
+        f"newest valid backup age={int(age)}s exceeds "
         f"{_PROD_BACKUP_MAX_AGE_S}s path={newest_path}")
 
 
@@ -1145,9 +1166,34 @@ def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
     return results
 
 
-def _open_ro(data_dir):
+def _db_stability_snapshot(data_dir):
+    """-> ``(snapshot, error)``. The snapshot records both the absence of
+    SQLite sidecars and the DB identity/content metadata (inode, size and
+    mtime_ns) that must remain unchanged across every immutable read."""
+    path = os.path.abspath(os.path.join(data_dir, DB_NAME))
+    if not os.path.isfile(path):
+        return None, "db-missing"
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(path + suffix):
+            return None, (
+                "db-sidecars-present: stop the coordinator first so "
+                "SQLite checkpoints the WAL and removes the "
+                "scopepilot.db-wal/-shm files before a read-only open")
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        return None, "db-unreadable: " + _sanitize(
+            str(e), redact=(data_dir,))[:160]
+    return {"sidecars_absent": ("-wal", "-shm", "-journal"),
+            "st_ino": st.st_ino, "st_size": st.st_size,
+            "st_mtime_ns": st.st_mtime_ns}, None
+
+
+def _open_ro(data_dir, stability=None):
     """-> ``(conn, error)``: a strictly read-only connection on
-    ``<data_dir>/scopepilot.db``, or ``(None, reason)``.
+    ``<data_dir>/scopepilot.db``, or ``(None, reason)``. When ``stability``
+    is a dict, its ``before`` entry records the pre-open sidecar/inode/
+    size/mtime_ns snapshot for the caller's post-read comparison.
 
     The gate's read-only contract covers the DATA DIR, including SQLite
     sidecars, so the db is opened through a ``mode=ro&immutable=1`` URI:
@@ -1165,16 +1211,14 @@ def _open_ro(data_dir):
     and removes them) rather than risk reporting a stale image as
     healthy."""
     path = os.path.abspath(os.path.join(data_dir, DB_NAME))
-    if not os.path.isfile(path):
-        return None, "db-missing"
-    for suffix in ("-wal", "-shm", "-journal"):
-        if os.path.lexists(path + suffix):
-            return None, (
-                "db-sidecars-present: stop the coordinator first so "
-                "SQLite checkpoints the WAL and removes the "
-                "scopepilot.db-wal/-shm files before a read-only open")
+    before, error = _db_stability_snapshot(data_dir)
+    if error:
+        return None, error
+    if stability is not None:
+        stability["before"] = before
     uri = ("file:" + urllib.parse.quote(path)
            + "?mode=ro&immutable=1")
+    conn = None
     try:
         conn = sqlite3.connect(uri, uri=True)
         conn.row_factory = sqlite3.Row
@@ -1182,6 +1226,8 @@ def _open_ro(data_dir):
         # corrupt db fails here, not inside a check.
         conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
     except (OSError, sqlite3.Error) as e:
+        if conn is not None:
+            conn.close()
         return None, "db-unreadable: " + _sanitize(
             str(e), redact=(data_dir,))[:160]
     return conn, None
@@ -1193,13 +1239,29 @@ def run_production_gate(data_dir, *, project_id=None, now=None):
     copies, no sidecar writes, nothing created anywhere — and returns
     the named check list; db-backed checks report the open's failure
     reason (missing db, live WAL sidecars, unreadable file) instead of
-    being repaired."""
+    being repaired. After all reads it repeats the sidecar/inode/size/
+    mtime_ns snapshot; any difference means a coordinator became active
+    during the immutable read, so DB-derived results fail closed and the
+    operator must rerun the gate."""
     now = time.time() if now is None else now
-    conn, db_error = _open_ro(data_dir)
+    stability = {}
+    conn, db_error = _open_ro(data_dir, stability)
     try:
-        return run_production_readiness(
+        results = run_production_readiness(
             conn, data_dir, project_id=project_id, now=now,
             db_error=db_error)
+        if conn is not None:
+            after, stability_error = _db_stability_snapshot(data_dir)
+            if stability_error or after != stability.get("before"):
+                reason = ("db-changed-during-read: coordinator active, "
+                          "rerun")
+                for result in results:
+                    db_backed = result["name"] in ("worker_slots", "accounts") \
+                        or (result["name"] == "project_mode" and project_id)
+                    if db_backed:
+                        result["status"] = "fail"
+                        result["reason"] = reason
+        return results
     finally:
         if conn is not None:
             conn.close()
