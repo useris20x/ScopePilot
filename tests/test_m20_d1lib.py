@@ -69,9 +69,9 @@ def test_ac_d1_output_log_stats_totals_bytes_and_newest_mtime(tmp_path):
     stats = _output_log_stats(str(a), str(b))
     assert stats == {"log_bytes": 12, "last_output_at": 200}
     assert _output_log_stats(str(a), str(tmp_path / "missing")) == {
-        "log_bytes": 5, "last_output_at": 100}
+        "log_bytes": None, "last_output_at": 100}
     assert _output_log_stats(str(tmp_path / "missing"), str(tmp_path / "missing2")) == {
-        "log_bytes": 0, "last_output_at": None}
+        "log_bytes": None, "last_output_at": None}
 
 
 def test_ac_d1_revoke_terminal_attempt_records_end(env):

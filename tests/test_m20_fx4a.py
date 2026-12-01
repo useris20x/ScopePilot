@@ -140,16 +140,26 @@ def test_ac_d1_f6_unit_classify_failure_unavailable_vs_known_empty():
         assert res.error_class == "unknown", kwargs
         assert res.counts_against_budget
 
-    # Signal + known-empty log is killed (non-budget).
-    for empty_log in ("", "   \n"):
-        sig_neg = classify_failure(bad_output, empty_log, exit_code=-15)
-        assert sig_neg.error_class == "killed"
-        assert not sig_neg.counts_against_budget
+    # Signal + strictly empty log ("") is killed (non-budget).
+    sig_neg = classify_failure(bad_output, "", exit_code=-15)
+    assert sig_neg.error_class == "killed"
+    assert not sig_neg.counts_against_budget
 
-        sig_named = classify_failure(
-            bad_output, empty_log, exit_code=None, exit_signal="SIGTERM")
-        assert sig_named.error_class == "killed"
-        assert not sig_named.counts_against_budget
+    sig_named = classify_failure(
+        bad_output, "", exit_code=None, exit_signal="SIGTERM")
+    assert sig_named.error_class == "killed"
+    assert not sig_named.counts_against_budget
+
+    # Signal + whitespace-only nonempty log is unknown (never killed).
+    for ws_log in (" \n", "   \n"):
+        ws_neg = classify_failure(bad_output, ws_log, exit_code=-15)
+        assert ws_neg.error_class == "unknown"
+        assert ws_neg.counts_against_budget
+
+        ws_named = classify_failure(
+            bad_output, ws_log, exit_code=None, exit_signal="SIGTERM")
+        assert ws_named.error_class == "unknown"
+        assert ws_named.counts_against_budget
 
     # Known-empty log without signal stays unknown.
     no_sig_empty = classify_failure(bad_output, "", exit_code=1)

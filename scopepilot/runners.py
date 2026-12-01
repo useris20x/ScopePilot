@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,19 +23,42 @@ OUTCOMES = ("completed", "needs_decision", "retryable_failure",
 
 
 def _output_log_stats(log_path, err_path):
-    """Total bytes and newest mtime of sanitized runner output files."""
+    """Total bytes and newest mtime of sanitized runner output files.
+
+    Returns log_bytes=None if either expected file is missing, unset,
+    not a regular file, or unstatable so partial sums are never treated
+    as complete; existing zero-byte files sum to a known 0.
+    """
     total = 0
     newest = None
+    unavailable = False
     for path in (log_path, err_path):
         if not path:
+            unavailable = True
             continue
         try:
             st = os.stat(path)
         except OSError:
+            unavailable = True
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unavailable = True
             continue
         total += st.st_size
         newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
-    return {"log_bytes": total, "last_output_at": newest}
+    return {
+        "log_bytes": None if unavailable else total,
+        "last_output_at": newest,
+    }
+
+
+def _stats_unknown_reasons(stats):
+    reasons = {}
+    if stats.get("log_bytes") is None:
+        reasons["log_bytes"] = "log_unavailable"
+    if stats.get("last_output_at") is None:
+        reasons["last_output_at"] = "log_unavailable"
+    return reasons
 
 
 _OUTPUT_TAIL_BYTES = 64 * 1024
@@ -1231,10 +1255,14 @@ class AcpxRunner:
         if self._alive(handle, h):
             stats = _output_log_stats(log_path, err_path)
             tails = _output_log_tails(log_path, err_path)
-            return {"outcome": "unknown", "handle": handle,
-                    "status": "running", "pid": h.get("pid"),
-                    "exit_code": None, "exit_signal": None,
-                    **stats, **tails}
+            out = {"outcome": "unknown", "handle": handle,
+                   "status": "running", "pid": h.get("pid"),
+                   "exit_code": None, "exit_signal": None,
+                   **stats, **tails}
+            reasons = _stats_unknown_reasons(stats)
+            if reasons:
+                out["unknown_reasons"] = reasons
+            return out
         proc = self._procs.get(handle)
         rc = proc.poll() if proc is not None else None
         # the supervisor durably recorded the child's exit code — a
@@ -1252,6 +1280,7 @@ class AcpxRunner:
         # ever reached these files; classify on the recovered evidence
         stats = _output_log_stats(log_path, err_path)
         tails = _output_log_tails(log_path, err_path)
+        reasons = _stats_unknown_reasons(stats)
         exit_signal = None
         if isinstance(rc, int) and not isinstance(rc, bool) and rc < 0:
             try:
@@ -1262,18 +1291,24 @@ class AcpxRunner:
             exit_code = (
                 rc if isinstance(rc, int) and not isinstance(rc, bool)
                 and rc >= 0 else None)
-            return {"outcome": "permanent_failure", "handle": handle,
-                    "status": "cancelled", "pid": h.get("pid"),
-                    "exit_code": exit_code, "exit_signal": exit_signal,
-                    **stats, **tails}
+            out = {"outcome": "permanent_failure", "handle": handle,
+                   "status": "cancelled", "pid": h.get("pid"),
+                   "exit_code": exit_code, "exit_signal": exit_signal,
+                   **stats, **tails}
+            if reasons:
+                out["unknown_reasons"] = reasons
+            return out
         events, malformed = self._read_events(log_path)
         outcome, detail = _classify_events(
             events, malformed, exit_code=rc if rc is not None else -1)
-        return {"outcome": outcome, "handle": handle, "status": "exited",
-                "pid": h.get("pid"), "exit_code": rc,
-                "exit_signal": exit_signal,
-                "events": len(events), "malformed_events": malformed,
-                "detail": detail, **stats, **tails}
+        out = {"outcome": outcome, "handle": handle, "status": "exited",
+               "pid": h.get("pid"), "exit_code": rc,
+               "exit_signal": exit_signal,
+               "events": len(events), "malformed_events": malformed,
+               "detail": detail, **stats, **tails}
+        if reasons:
+            out["unknown_reasons"] = reasons
+        return out
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.

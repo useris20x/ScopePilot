@@ -115,6 +115,88 @@ def _selector_for_attempt(conn, task, attempt_id):
     return json.loads(task["account_selector"])
 
 
+_ATTEMPT_DIAGNOSTIC_FIELDS = (
+    "exit_code", "exit_signal", "last_output_at", "log_bytes",
+)
+_TERMINAL_ATTEMPT_STATES = (
+    "stopped", "failed", "abandoned", "submitted", "completed",
+)
+
+
+def _normalize_exit(exit_code, exit_signal):
+    """Normalize negative process return codes into (exit_code, exit_signal)."""
+    if isinstance(exit_code, bool):
+        exit_code = None
+    if isinstance(exit_code, int) and exit_code < 0:
+        if exit_signal is None:
+            try:
+                exit_signal = signal.Signals(-exit_code).name
+            except ValueError:
+                exit_signal = f"SIG{-exit_code}"
+        exit_code = None
+    return exit_code, exit_signal
+
+
+def _diagnostic_null_reasons(
+        fields, reasons, *, wall_reason=None,
+        last_output_default="runner supplied no last-output timestamp",
+        log_bytes_default="runner supplied no log byte count"):
+    """Build null_reasons for any None diagnostic fields without guessing."""
+    out = dict(reasons or {})
+    exit_code = fields.get("exit_code")
+    exit_signal = fields.get("exit_signal")
+    if exit_code is None and exit_signal is None:
+        reason = "runner supplied neither exit code nor signal"
+        out.setdefault("exit_code", reason)
+        out.setdefault("exit_signal", reason)
+    elif exit_code is None:
+        out.setdefault("exit_code", "process ended by signal")
+    elif exit_signal is None:
+        out.setdefault("exit_signal", "process ended with an exit code")
+    if "wall_seconds" in fields and fields["wall_seconds"] is None:
+        out.setdefault(
+            "wall_seconds",
+            wall_reason
+            or "terminal timestamp or attempt creation time is unavailable")
+    if fields.get("last_output_at") is None:
+        out.setdefault("last_output_at", last_output_default)
+    if fields.get("log_bytes") is None:
+        out.setdefault("log_bytes", log_bytes_default)
+    return {k: out[k] for k, v in fields.items() if v is None and k in out}
+
+
+def _collect_runner_diagnostics(handle, runner):
+    """Gather runner diagnostics and status without inventing exit/signal while running."""
+    values = {}
+    reasons = {}
+    errors = []
+    observed_status = None
+    for operation in ("inspect", "collect"):
+        method = getattr(runner, operation, None)
+        if not callable(method):
+            continue
+        try:
+            evidence = method(handle)
+        except Exception as exc:
+            errors.append(f"runner {operation} failed ({type(exc).__name__})")
+            continue
+        if isinstance(evidence, dict):
+            if evidence.get("status") is not None:
+                observed_status = evidence.get("status")
+            for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                if evidence.get(key) is not None:
+                    values[key] = evidence[key]
+            ev_reasons = evidence.get("unknown_reasons")
+            if isinstance(ev_reasons, dict):
+                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                    if ev_reasons.get(key):
+                        reasons[key] = ev_reasons[key]
+    if observed_status == "running":
+        values.pop("exit_code", None)
+        values.pop("exit_signal", None)
+    return values, reasons, errors, observed_status
+
+
 def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
     """Persist terminal diagnostics and explain any unavailable evidence."""
     att = _attempt(conn, attempt_id)
@@ -125,15 +207,8 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
     except (TypeError, ValueError):
         wall = None
     d = diagnostics or {}
-    exit_code = d.get("exit_code")
-    exit_signal = d.get("exit_signal")
-    if isinstance(exit_code, int) and exit_code < 0:
-        if exit_signal is None:
-            try:
-                exit_signal = signal.Signals(-exit_code).name
-            except ValueError:
-                exit_signal = f"SIG{-exit_code}"
-        exit_code = None
+    exit_code, exit_signal = _normalize_exit(
+        d.get("exit_code"), d.get("exit_signal"))
     fields = {
         "exit_code": exit_code,
         "exit_signal": exit_signal,
@@ -141,87 +216,73 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
         "last_output_at": d.get("last_output_at"),
         "log_bytes": d.get("log_bytes"),
     }
-    reasons = dict(d.get("unknown_reasons") or {})
-    if exit_code is None and exit_signal is None:
-        reason = "runner supplied neither exit code nor signal"
-        reasons.setdefault("exit_code", reason)
-        reasons.setdefault("exit_signal", reason)
-    elif exit_code is None:
-        reasons.setdefault("exit_code", "process ended by signal")
-    elif exit_signal is None:
-        reasons.setdefault("exit_signal", "process ended with an exit code")
-    if wall is None:
-        reasons.setdefault(
-            "wall_seconds",
-            "terminal timestamp or attempt creation time is unavailable")
-    if fields["last_output_at"] is None:
-        reasons.setdefault("last_output_at",
-                           "runner supplied no last-output timestamp")
-    if fields["log_bytes"] is None:
-        reasons.setdefault("log_bytes", "runner supplied no log byte count")
+    is_acpx = (_task_field(att, "runner") == "acpx"
+               or _task_field(att, "backend") == "acpx")
+    null_reasons = _diagnostic_null_reasons(
+        fields, d.get("unknown_reasons"),
+        last_output_default=("log_unavailable" if is_acpx
+                             else "runner supplied no last-output timestamp"),
+        log_bytes_default=("log_unavailable" if is_acpx
+                           else "runner supplied no log byte count"))
     first_end = att["ended_at"] is None
+    exit_known = att["exit_code"] is not None or att["exit_signal"] is not None
     conn.execute(
         "UPDATE attempts SET ended_at=COALESCE(ended_at, ?),"
-        " exit_code=COALESCE(exit_code, ?),"
-        " exit_signal=COALESCE(exit_signal, ?),"
+        " exit_code=CASE WHEN exit_code IS NULL AND exit_signal IS NULL"
+        "   THEN ? ELSE exit_code END,"
+        " exit_signal=CASE WHEN exit_code IS NULL AND exit_signal IS NULL"
+        "   THEN ? ELSE exit_signal END,"
         " wall_seconds=COALESCE(wall_seconds, ?),"
         " last_output_at=COALESCE(last_output_at, ?),"
         " log_bytes=COALESCE(log_bytes, ?)"
         " WHERE attempt_id=?",
-        (now, exit_code, exit_signal, wall, fields["last_output_at"],
-         fields["log_bytes"], attempt_id))
+        (now, None if exit_known else exit_code,
+         None if exit_known else exit_signal, wall,
+         fields["last_output_at"], fields["log_bytes"], attempt_id))
     if first_end:
         record_event(
             conn, "attempt.ended", "coordinator",
             project_id=att["project_id"], attempt_id=attempt_id,
             payload=json.dumps({
                 "diagnostics": fields,
-                "null_reasons": {key: reasons[key] for key, value
-                                 in fields.items()
-                                 if value is None and key in reasons},
+                "null_reasons": null_reasons,
             }), now=now)
 
 
-_ATTEMPT_DIAGNOSTIC_FIELDS = (
-    "exit_code", "exit_signal", "last_output_at", "log_bytes",
-)
-
-
 def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
-                             unavailable_reason=None):
+                             unavailable_reason=None,
+                             running_reason="running_at_terminal_record"):
     """Merge caller- or runner-provided terminal evidence without guessing."""
     result = dict(diagnostics or {})
     reasons = dict(result.get("unknown_reasons") or {})
     handle = att["external_handle"]
+    observed_status = None
     runner_evidence = {}
+    runner_reasons = {}
     if runner is not None and handle is not None:
-        for operation in ("inspect", "collect"):
-            method = getattr(runner, operation, None)
-            if not callable(method):
-                continue
-            try:
-                evidence = method(handle)
-            except Exception as exc:
-                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
-                    reasons.setdefault(
-                        key, f"runner {operation} failed ({type(exc).__name__})")
-                continue
-            if isinstance(evidence, dict):
-                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
-                    if evidence.get(key) is not None:
-                        runner_evidence[key] = evidence[key]
+        runner_evidence, runner_reasons, errors, observed_status = \
+            _collect_runner_diagnostics(handle, runner)
+        for err in errors:
+            for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                reasons.setdefault(key, err)
     for key, value in runner_evidence.items():
         if result.get(key) is None:
             result[key] = value
+    for key, rsn in runner_reasons.items():
+        if result.get(key) is None:
+            reasons.setdefault(key, rsn)
     reason = unavailable_reason
     if runner is not None and handle is None:
         reason = "attempt has no external handle"
+    elif (_task_field(att, "backend") != "ao"
+          and running_reason and observed_status == "running"):
+        reason = running_reason
     if reason:
         code = result.get("exit_code")
         sig = result.get("exit_signal")
-        has_code = (isinstance(code, int) and code >= 0) or (
-            code is not None and not isinstance(code, int))
-        has_signal = sig is not None or (isinstance(code, int) and code < 0)
+        is_int = isinstance(code, int) and not isinstance(code, bool)
+        has_code = (is_int and code >= 0) or (code is not None and not is_int)
+        has_signal = sig is not None or (is_int and code < 0)
         for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
             if result.get(key) is not None:
                 continue
@@ -232,6 +293,134 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
             reasons.setdefault(key, reason)
     result["unknown_reasons"] = reasons
     return result
+
+
+def _backfill_terminal_diagnostics(conn, runners, *, now=None,
+                                   project_id=None):
+    """Fill NULL terminal diagnostic fields for ended non-AO attempts from
+    runner evidence; never overwrite non-NULL values or invent exit/signal."""
+    q = (
+        "SELECT attempt_id, project_id, runner, backend, external_handle"
+        " FROM attempts"
+        " WHERE state IN ('stopped','failed','abandoned','submitted',"
+        "'completed')"
+        " AND external_handle IS NOT NULL"
+        " AND backend != 'ao'"
+        " AND (ended_at IS NOT NULL OR EXISTS ("
+        "   SELECT 1 FROM events e WHERE e.attempt_id=attempts.attempt_id"
+        "   AND e.kind='attempt.ended'))"
+        " AND ((exit_code IS NULL AND exit_signal IS NULL)"
+        "   OR last_output_at IS NULL OR log_bytes IS NULL)"
+    )
+    args = ()
+    if project_id:
+        q += " AND project_id=?"
+        args = (project_id,)
+    backfilled = []
+    for row in conn.execute(
+            q + " ORDER BY created_at, attempt_id", args).fetchall():
+        runner = (runners or {}).get(row["runner"] or row["backend"])
+        if runner is None:
+            continue
+        values, runner_reasons, errors, observed_status = \
+            _collect_runner_diagnostics(row["external_handle"], runner)
+        if observed_status == "running":
+            continue
+        exit_code, exit_signal = _normalize_exit(
+            values.get("exit_code"), values.get("exit_signal"))
+        last_output_at = values.get("last_output_at")
+        log_bytes = values.get("log_bytes")
+        with tx(conn):
+            att = _attempt(conn, row["attempt_id"])
+            if att["state"] not in _TERMINAL_ATTEMPT_STATES:
+                continue
+            exit_known = (att["exit_code"] is not None
+                          or att["exit_signal"] is not None)
+            fill_code = (exit_code if (not exit_known
+                                       and exit_code is not None) else None)
+            fill_sig = (exit_signal if (not exit_known
+                                        and exit_signal is not None) else None)
+            fill_last = (last_output_at if (att["last_output_at"] is None
+                                            and last_output_at is not None)
+                         else None)
+            fill_bytes = (log_bytes if (att["log_bytes"] is None
+                                        and log_bytes is not None) else None)
+            conn.execute(
+                "UPDATE attempts SET"
+                " exit_code=CASE WHEN exit_code IS NULL"
+                "   AND exit_signal IS NULL THEN ? ELSE exit_code END,"
+                " exit_signal=CASE WHEN exit_code IS NULL"
+                "   AND exit_signal IS NULL THEN ? ELSE exit_signal END,"
+                " last_output_at=COALESCE(last_output_at, ?),"
+                " log_bytes=COALESCE(log_bytes, ?)"
+                " WHERE attempt_id=?",
+                (fill_code, fill_sig, fill_last, fill_bytes,
+                 att["attempt_id"]))
+            after = _attempt(conn, att["attempt_id"])
+            filled = {
+                k: after[k] for k in _ATTEMPT_DIAGNOSTIC_FIELDS
+                if att[k] is None and after[k] is not None
+            }
+            prev_ev = conn.execute(
+                "SELECT payload FROM events WHERE attempt_id=? AND kind IN"
+                " ('attempt.ended','attempt.diagnostics_backfilled',"
+                " 'attempt.diagnostics_updated')"
+                " ORDER BY event_id DESC LIMIT 1",
+                (att["attempt_id"],)).fetchone()
+            had_running_reason = False
+            if prev_ev is not None:
+                try:
+                    prev_reasons = (json.loads(prev_ev["payload"])
+                                    .get("null_reasons") or {})
+                    had_running_reason = (
+                        "running_at_terminal_record"
+                        in prev_reasons.values())
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            if not filled and not had_running_reason:
+                continue
+            final_fields = {k: after[k] for k in _ATTEMPT_DIAGNOSTIC_FIELDS}
+            err_reason = errors[0] if errors else None
+            is_acpx = (_task_field(att, "runner") == "acpx"
+                       or _task_field(att, "backend") == "acpx")
+            base_reasons = {}
+            for k in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                if after[k] is None:
+                    if k in runner_reasons:
+                        base_reasons[k] = runner_reasons[k]
+                    elif err_reason:
+                        base_reasons[k] = err_reason
+            if after["exit_code"] is None and after["exit_signal"] is None:
+                fallback_exit = (
+                    runner_reasons.get("exit_code")
+                    or runner_reasons.get("exit_signal")
+                    or err_reason
+                    or "runner did not provide terminal diagnostics")
+                base_reasons.setdefault("exit_code", fallback_exit)
+                base_reasons.setdefault("exit_signal", fallback_exit)
+            null_reasons = _diagnostic_null_reasons(
+                final_fields, base_reasons,
+                last_output_default=(
+                    "log_unavailable" if is_acpx
+                    else "runner did not provide terminal diagnostics"),
+                log_bytes_default=(
+                    "log_unavailable" if is_acpx
+                    else "runner did not provide terminal diagnostics"))
+            kind = ("attempt.diagnostics_backfilled"
+                    if filled else "attempt.diagnostics_updated")
+            record_event(
+                conn, kind, "coordinator",
+                project_id=att["project_id"],
+                attempt_id=att["attempt_id"],
+                payload=json.dumps({
+                    "filled": filled,
+                    "diagnostics": final_fields,
+                    "null_reasons": null_reasons,
+                }),
+                now=now)
+            if filled:
+                backfilled.append(att["attempt_id"])
+    return backfilled
 
 
 def _contract_fields(conn, task, *, attempt_id, account_id, fence,
@@ -2225,7 +2414,8 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
             unavailable_reason=(
                 "runner adapter was not supplied to submission"
                 if runner is None else
-                "runner did not provide terminal diagnostics"))
+                "runner did not provide terminal diagnostics"),
+            running_reason=None)
         record_attempt_end(conn, attempt_id, now=now,
                            diagnostics=end_diagnostics)
         release_slots(conn, attempt_id)
@@ -2316,7 +2506,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     "defaults_applied" lists the applied deadline-default decision
     ids. Returns a small report."""
     report = {"reattached": [], "released": [], "quarantined": [],
-              "mirror_errors": [], "defaults_applied": []}
+              "mirror_errors": [], "defaults_applied": [],
+              "backfilled": []}
     q = ("SELECT attempt_id, runner FROM attempts WHERE (state IN"
          " ('reserved','quarantined')"
          " OR (state='running' AND external_handle IS NULL)"
@@ -2587,6 +2778,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                              attempt_id=att["attempt_id"],
                              payload=json.dumps({"probe": probe}),
                              now=now)
+    report["backfilled"] = _backfill_terminal_diagnostics(
+        conn, runners, now=now, project_id=project_id)
     # D-46/M5M-F12: enforce overdue deadlines before returning — each
     # row above committed its own tx(conn) (db.tx does not nest), so
     # this runs OUTSIDE them on the reconciled final state. A

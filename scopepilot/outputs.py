@@ -299,11 +299,13 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
             exit_signal = signal.Signals(-exit_code).name
         except ValueError:
             exit_signal = f"SIG{-exit_code}"
-    if not str(log_text).strip():
+    if str(log_text) == "":
         if exit_signal:
             return Failure("killed", False,
                            f"terminated by {exit_signal} with an empty log")
         return Failure("unknown", True, "empty backend log")
+    if not str(log_text).strip():
+        return Failure("unknown", True, "whitespace-only backend log")
     if type(exit_code) is not int:
         return Failure("unknown", True,
                        "missing or non-integer exit status")

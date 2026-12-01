@@ -439,8 +439,8 @@ def test_ac_d1_f3_r2_running_acpx_exposes_logs_without_inventing_exit(
         assert ev["diagnostics"]["log_bytes"] > _OUTPUT_TAIL_BYTES
         assert ev["diagnostics"]["last_output_at"] is not None
         assert ev["null_reasons"] == {
-            "exit_code": "runner did not provide terminal diagnostics",
-            "exit_signal": "runner did not provide terminal diagnostics",
+            "exit_code": "running_at_terminal_record",
+            "exit_signal": "running_at_terminal_record",
         }
     finally:
         runner.cancel(handle)
