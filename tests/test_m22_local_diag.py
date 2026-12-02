@@ -325,6 +325,81 @@ sys.exit(3)
 
 @pytest.mark.integration
 @_REQUIRES_SCOPE
+def test_ac_d2_d4_integration_diagnostic_storage_failure_stays_auxiliary(
+        tmp_path):
+    """AC-D4 fail-closed integration: diagnostic storage is auxiliary
+    evidence, never part of the authoritative launch boundary. If its parent
+    cannot even be a directory, the real scoped payload still launches and
+    exits; the missing structured evidence reads back as unavailable/unknown
+    instead of blocking launch or inventing provider state."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "local-diagnostics").write_text("not a directory\n")
+    workdir = tmp_path / "work-att-diag-blocked"
+    workdir.mkdir()
+    provider = workdir / "fake_provider.py"
+    provider.write_text('''\
+import sys
+with open("ran", "w") as f:
+    f.write("yes")
+print("provider ran", file=sys.stderr)
+sys.exit(0)
+''')
+    runner = LocalRunner(str(data_dir / "local-runner.json"))
+    handle = runner.start(_packet(
+        tmp_path, "att-diag-blocked", f"{_WORKER_PYTHON} fake_provider.py"))
+    try:
+        assert _wait_terminal(runner, handle, timeout=15) == "exited"
+    finally:
+        _cleanup_attempt(runner, handle)
+
+    assert (workdir / "ran").read_text() == "yes"
+    diag = runner.read_provider_diagnostic("att-diag-blocked")
+    assert diag["available"] is False
+    assert diag["error"] in {"missing", "unreadable"}
+    assert diag["provider_exit_code"] is None
+    assert diag["quota_classifier"]["outcome"] == "unknown"
+    assert diag["auth_classification"] == "unknown"
+    assert diag["startup_classification"] == "unknown"
+
+
+@pytest.mark.integration
+@_REQUIRES_SCOPE
+def test_ac_d2_integration_preexisting_diagnostic_directory_is_made_private(
+        tmp_path):
+    """AC-D2 permissions: even when the auxiliary diagnostic directory
+    already exists loosely, the trusted supervisor enforces 0700 before
+    persisting the bounded diagnostic and keeps the diagnostic file 0600."""
+    data_dir = tmp_path / "data"
+    diag_dir = data_dir / "local-diagnostics"
+    diag_dir.mkdir(parents=True)
+    os.chmod(diag_dir, 0o777)
+    workdir = tmp_path / "work-att-diag-perms"
+    workdir.mkdir()
+    provider = workdir / "fake_provider.py"
+    provider.write_text('''\
+import sys
+print("authentication failed", file=sys.stderr)
+sys.exit(3)
+''')
+    runner = LocalRunner(str(data_dir / "local-runner.json"))
+    handle = runner.start(_packet(
+        tmp_path, "att-diag-perms", f"{_WORKER_PYTHON} fake_provider.py"))
+    try:
+        assert _wait_terminal(runner, handle, timeout=15) == "exited"
+    finally:
+        _cleanup_attempt(runner, handle)
+
+    diag_path = runner.provider_diagnostic_path("att-diag-perms")
+    diag = runner.read_provider_diagnostic("att-diag-perms")
+    assert diag["available"] is True
+    assert diag["provider_exit_code"] == 3
+    assert stat.S_IMODE(os.stat(diag_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(diag_path).st_mode) == 0o600
+
+
+@pytest.mark.integration
+@_REQUIRES_SCOPE
 def test_ac_d3_d4_integration_scope_cancel_preserves_fail_closed_unknown(
         tmp_path):
     """AC-D3/AC-D4: cancelling a real live scope still terminates the worker

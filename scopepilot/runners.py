@@ -987,11 +987,16 @@ def write_diag(state=None, startup=None, exit_code=None, exit_observed=None):
     tmp = diag_path + ".tmp"
     try:
         diag_dir = os.path.dirname(diag_path)
-        os.makedirs(diag_dir, exist_ok=True)
         try:
+            os.makedirs(diag_dir, mode=0o700, exist_ok=True)
             os.chmod(diag_dir, 0o700)
         except OSError:
-            pass
+            # Diagnostics are auxiliary evidence: never let their storage
+            # interfere with the worker launch, but do not write possibly
+            # sensitive operational evidence into a directory whose private
+            # permissions cannot be enforced. A missing file reads back as
+            # unavailable/unknown, which is the fail-closed result.
+            return
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             try:
@@ -2251,13 +2256,13 @@ class LocalRunner:
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
                 if key in os.environ:
                     systemd_env[key] = os.environ[key]
+            # The diagnostic path is auxiliary capture evidence, not an
+            # AC-S3/D-228 launch record. It is deliberately not created or
+            # fsynced here: its availability must never move or become part
+            # of the authoritative pre-spawn durability boundary. The
+            # supervisor creates it best-effort and a failure reads back as
+            # unavailable/unknown.
             diag_path = self.provider_diagnostic_path(attempt_id)
-            diag_dir = os.path.dirname(diag_path)
-            _makedirs_durable(diag_dir)
-            try:
-                os.chmod(diag_dir, 0o700)
-            except OSError:
-                pass
             log_fd = self._open_log(attempt_id)
             proof_dir = os.path.join(self.data_dir, "local-exit")
             # Crash loss of this post-exit evidence is fail-closed ambiguity;
