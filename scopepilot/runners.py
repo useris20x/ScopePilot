@@ -780,6 +780,62 @@ _LOCAL_DIAG_STARTUPS = frozenset({
 _LOCAL_DIAG_OUTCOMES = frozenset({"available", "quota", "auth", "unknown"})
 _LOCAL_DIAG_AUTH = frozenset({"auth", "no-auth-evidence", "unknown"})
 
+# Capture-time classifier regexes for bounded provider stderr diagnostics.
+# Kept separate from _CLASS_SUBS so broadening classifier recognition never
+# weakens stderr/event redaction or treats auth errors as rate limits (AC-F3).
+_LOCAL_CAPTURE_QUOTA_PATTERNS = tuple(dict.fromkeys((
+    *quota._QUOTA_PATTERNS,
+    r"rate[-_ \t]*limit",
+    r"\b429\b",
+    r"(?<![0-9A-Fa-f])429(?=$|[^0-9A-Za-z])",
+    r"(?:_|http|err|error|code|status)429(?=$|[^0-9A-Za-z])",
+    r"(?:^|[^0-9A-Za-z])429(?:_|err|error|rate|limit|too)",
+    r"quota[-_ \t]*exceeded",
+    r"quota\s+exceeded",
+    r"exceeded[-_ \t]+quota",
+    r"quota[^\n]{0,80}(?:exceeded|exhausted|limit|reached|blocked)",
+    r"too[-_ \t]+many[-_ \t]+requests",
+    r"too\s+many\s+requests",
+)))
+_LOCAL_CAPTURE_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LOCAL_CAPTURE_QUOTA_RES = tuple(
+    re.compile(p, re.I) for p in _LOCAL_CAPTURE_QUOTA_PATTERNS
+)
+_LOCAL_CAPTURE_AUTH_RES = tuple(
+    re.compile(p, re.I) for p in quota._AUTH_PATTERNS
+)
+
+
+def _classify_local_capture_stderr(
+    text: str, *, exit_code: int | None = None, exit_observed: bool = True
+) -> dict:
+    """Classify bounded provider stderr under the capture-time rules.
+
+    Mirrors `_LOCAL_SUPERVISOR_SCRIPT` quota/auth precedence without
+    reading logs or exposing unredacted stderr."""
+    scan = _LOCAL_CAPTURE_ANSI_RE.sub("", text) if "\x1b" in text else text
+    seen_quota = any(p.search(scan) for p in _LOCAL_CAPTURE_QUOTA_RES)
+    seen_auth = any(p.search(scan) for p in _LOCAL_CAPTURE_AUTH_RES)
+    if seen_quota:
+        outcome = "quota"
+    elif seen_auth:
+        outcome = "auth"
+    elif exit_observed and exit_code == 0:
+        outcome = "available"
+    else:
+        outcome = "unknown"
+    if seen_auth:
+        auth_class = "auth"
+    elif text or exit_observed:
+        auth_class = "no-auth-evidence"
+    else:
+        auth_class = "unknown"
+    return {
+        "outcome": outcome,
+        "rate_limited": outcome == "quota",
+        "auth_classification": auth_class,
+    }
+
 
 def _local_diag_unavailable(attempt_id, path, error):
     return {
@@ -854,6 +910,8 @@ def _normalize_local_provider_diag(diag, *, attempt_id, path):
     input_source = qc.get("input_source") if isinstance(qc, dict) else None
     if input_source not in ("capture-time bounded provider stderr", "unavailable"):
         input_source = "unavailable"
+    if input_source != "capture-time bounded provider stderr":
+        outcome = "unknown"
     out["quota_classifier"] = {
         "classifier": "capture-time bounded provider stderr",
         "outcome": outcome,
@@ -1057,6 +1115,7 @@ FINAL_DRAIN_ROUNDS = 16
 
 quota_res = [re.compile(p, re.I) for p in quota_patterns]
 auth_res = [re.compile(p, re.I) for p in auth_patterns]
+ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 class_seen = {"quota": False, "auth": False}
 classifier_tail = b""
 CLASSIFIER_OVERLAP_BYTES = 256
@@ -1074,6 +1133,8 @@ def sanitize_err_line(line):
     return ((" ".join(matched) + " " if matched else "") + "<redacted>")[:LINE_BYTES]
 
 def observe_classification(line):
+    if "\x1b" in line:
+        line = ansi_re.sub("", line)
     if not class_seen["quota"] and any(p.search(line) for p in quota_res):
         class_seen["quota"] = True
     if not class_seen["auth"] and any(p.search(line) for p in auth_res):
@@ -2953,7 +3014,7 @@ class LocalRunner:
             str(proof_r), str(launch_r), cancel_path,
             attempt_id, diag_path,
             json.dumps(list(_CLASS_SUBS)),
-            json.dumps(list(quota._QUOTA_PATTERNS)),
+            json.dumps(list(_LOCAL_CAPTURE_QUOTA_PATTERNS)),
             json.dumps(list(quota._AUTH_PATTERNS)),
             attempt_dir] + argv
         cmd = [
