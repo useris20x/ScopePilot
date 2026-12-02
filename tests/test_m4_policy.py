@@ -59,17 +59,29 @@ def _load(tmp_path, text=BASE):
 
 
 def test_ac1_loads_packaged_default():
-    """AC-1: path=None loads scopepilot/templates/policy.toml."""
+    """AC-1: path=None loads scopepilot/templates/policy.toml with AC-C5 catalog pools."""
     assert DEFAULT_POLICY_PATH.name == "policy.toml"
     assert DEFAULT_POLICY_PATH.parent.name == "templates"
     p = load_policy()
     assert isinstance(p, Policy)
     assert p.spend_limit_usd == 0
-    assert set(p.roles) >= {"pm", "architect", "worker", "critic"}
-    assert p.roles["worker"] == {"mode": "pool", "name": "workers"}
-    assert p.tiers == {"A": "critics-a", "B": "critics", "C": None}
+    assert set(p.roles) >= {"pm", "architect", "worker", "critic", "lead"}
+    assert p.roles["worker"] == {"mode": "pool", "name": "pool:worker"}
+    assert p.roles["critic"] == {"mode": "pool", "name": "pool:critic"}
+    assert p.roles["lead"] == {
+        "mode": "pool",
+        "name": "pool:lead",
+        "fallback": [
+            {"mode": "pool", "name": "pool:go"},
+            {"mode": "pool", "name": "pool:devin"},
+        ],
+    }
+    assert p.roles["pm"] == p.roles["lead"]
+    assert p.tiers == {"A": "pool:critic", "B": "pool:critic", "C": None}
     assert p.caps["agents"]["devin"] == 2
     assert p.caps["pools"]["workers"] == 4
+    assert p.caps["pools"]["pool:worker"] == 4
+    assert p.caps["pools"]["pool:critic"] == 2
     assert p.deadlines == {"milestone": 8, "task": 3, "critic": 2}
     assert p.models["swe-2-high"]["paid"] is False
     assert p.models["swe-2-high"].paid is False

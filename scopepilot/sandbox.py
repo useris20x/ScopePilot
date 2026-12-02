@@ -2,7 +2,7 @@
 the acpx launch and its send_answer/cancel follow-ups — runs inside a
 rootless bubblewrap namespace.
 
-Usage contract (AcpxRunner.start/send_answer/cancel):
+Usage contract (AcpxRunner.start/send_answer/cancel, LocalRunner.start):
 
     argv = sandbox_argv(worktree, inbox, env) + child_argv
     subprocess.Popen(argv, stdin=..., stdout=log_fd, stderr=err_fd)
@@ -11,9 +11,13 @@ Usage contract (AcpxRunner.start/send_answer/cancel):
 Inside the sandbox:
 
 - uid 1500 in private user/pid/ipc/uts/cgroup namespaces; the network
-  is shared with the host (D-12) and there is deliberately no
-  --die-with-parent — a sandboxed attempt must outlive a coordinator
-  crash so probe/collect can still recover its evidence files.
+  is shared with the host (D-12) and ``die_with_parent=False`` (default)
+  deliberately omits ``--die-with-parent`` so a sandboxed attempt can
+  outlive a coordinator crash and still yield evidence to probe/collect.
+  ``die_with_parent=True`` is ONLY valid when ``bwrap`` is spawned by a
+  detached host-side supervisor that itself survives coordinator crashes:
+  on supervisor exit/cancel, ``--die-with-parent`` terminates the inner
+  PID-namespace init so the kernel reaps the entire sandbox tree.
 - The rootfs starts EMPTY (not masked piecemeal), so the canonical
   repo, the ScopePilot data dir, other accounts' worktrees/inboxes,
   user home dirs and agent sockets are unreachable at ANY path,
@@ -22,7 +26,11 @@ Inside the sandbox:
   * `worktree` — bound read-write at its real absolute path, so the
     clone's absolute push URL keeps working;
   * `inbox` — the attempt's bare push repo, bound read-write.
-    These are the ONLY read-write mounts (D-12);
+    These are the only read-write mounts for acpx workers (D-12).
+    Catalog local workers may add their catalog-declared account config
+    leaves through the explicit ``extra_rw_paths``/``catalog_account``
+    boundary documented on sandbox_argv; nothing caller-controlled can
+    widen that fixed trusted declaration at runtime;
   * executable roots — a FIXED ScopePilot-owned set, bound read-only:
     the system mounts plus leaf dirs of the pinned worker toolchain
     (_PINNED_TOOLS) resolved through the COORDINATOR's own PATH — each
@@ -35,15 +43,15 @@ Inside the sandbox:
     account's worktree/inbox, an attacker-chosen ancestor, a symlink
     target or a fake "install prefix") is simply dead — it cannot
     expose a host path at any spelling;
-  * `env["HOME"]` — NOT a mount. It must be a proper subdirectory of
-    `inbox` (e.g. `<inbox>/home`, recommended: the bare repo ignores
-    the extra directory) and rides the inbox's read-write bind; the
-    module creates it if missing so it persists on the host across
-    the start/send_answer/cancel invocations of one attempt. A HOME
-    anywhere else — the inbox root itself, anywhere under the
-    worktree (a `git add -A` could sweep credentials into a candidate
-    commit), or the old `<data>/profiles/...` layout — is refused
-    outright;
+  * `env["HOME"]` — NOT itself a host mount. For acpx it must be a
+    proper subdirectory of `inbox` (e.g. `<inbox>/home`, recommended:
+    the bare repo ignores the extra directory) and rides the inbox's
+    read-write bind; the module creates it if missing so it persists
+    on the host across the start/send_answer/cancel invocations of one
+    attempt. For a catalog account it may instead be the catalog account
+    HOME: outside declared rw leaves that HOME is only an ephemeral
+    namespace directory, so host credential files remain unreachable.
+    A HOME at the inbox root or inside the worktree is still refused;
   * /tmp private tmpfs; fresh /proc and a minimal /dev.
 
 Consequences callers must design for:
@@ -98,6 +106,14 @@ TRUSTED_ENV = frozenset({
     "ACPX_FAKE_CAPTURE", "ACPX_FAKE_SLEEP", "ACPX_FAKE_DELAY",
 })
 
+# Catalog accounts may need a provider-owned config path in addition to
+# HOME. This is still a fixed ScopePilot-owned extension, not a caller
+# allowlist: values are scrubbed below and unknown catalog env names are
+# refused before launch.
+CATALOG_ACCOUNT_ENV = frozenset({
+    "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+})
+
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 # Env values ride in the bwrap argv, hence in host /proc cmdline —
@@ -150,68 +166,160 @@ def _covered(path, bound):
     return any(path == b or path.startswith(b + os.sep) for b in bound)
 
 
-def _exec_roots():
-    """The fixed executable roots bound read-only into every sandbox:
-    the system mounts plus leaf dirs of the pinned toolchain — each
-    resolved tool's own bin dir and, for nvm-style installs, the
-    <prefix>/lib subtree. A whole install prefix is NEVER bound: a
-    generic */bin like ~/.local/bin must not expose <prefix>/share
-    credential stores. Returns (roots, bin_dirs) where bin_dirs are
-    the resolved directories holding the tools, for the default
-    PATH."""
+def _is_broad_exec_root(path, real_home):
+    """True when binding `path` read-only would expose `/` or host $HOME."""
+    return path == os.sep or _covered(real_home, [path])
+
+
+def _exec_mounts(extra_tools=()):
+    """The executable mounts bound read-only into a sandbox: the system
+    mounts plus leaf dirs (or single-file binds when a launcher lives
+    directly under $HOME, its ancestors, or `/`) of the pinned
+    toolchain and any catalog launcher executable — each resolved
+    through the COORDINATOR's own PATH. A whole install prefix or $HOME
+    is NEVER bound: a generic */bin like ~/.local/bin must not expose
+    <prefix>/share credential stores, and a binary in $HOME must not
+    expose unrelated home content.
+    Returns (roots, file_binds, symlinks, bin_dirs)."""
     roots = set()
+    file_binds = set()
+    symlinks = set()
     bins = []
     real_home = os.path.realpath(os.path.expanduser("~"))
     for p in _SYSTEM_MOUNTS:
         real = os.path.realpath(p)
         if os.path.isdir(real):
             roots.add(real)
-    for tool in _PINNED_TOOLS:
+    extra_set = tuple(extra_tools or ())
+    for tool in (*_PINNED_TOOLS, *extra_set):
         exe = shutil.which(tool)
         if exe is None:
+            if tool in extra_set:
+                raise RuntimeError(
+                    f"sandbox: catalog launcher executable not found: "
+                    f"{tool!r}")
             continue
         d = os.path.realpath(os.path.dirname(exe))
         real_exe = os.path.realpath(exe)
-        if d != os.sep:
+        target = os.path.dirname(real_exe)
+        broad_d = _is_broad_exec_root(d, real_home)
+        broad_target = _is_broad_exec_root(target, real_home)
+        if not broad_d:
             roots.add(d)
-        prefix = os.path.dirname(d)
+            if d not in bins:
+                bins.append(d)
+        leaf = target if broad_d else d
+        prefix = os.path.dirname(leaf)
         lib = os.path.join(prefix, "lib")
         lib_real = os.path.realpath(lib)
-        # nvm-style install: the entrypoint symlinks into <prefix>/lib,
-        # and node's runtime tree lives there too. Bind the lib subtree
-        # ONLY — never the whole prefix, or a generic */bin like
-        # ~/.local/bin would expose <prefix>/share credential stores.
-        if (os.path.basename(d) == "bin" and os.path.isdir(lib)
+        # nvm-style / virtualenv / conda install: the entrypoint symlinks
+        # into <prefix>/lib, or node/python stdlib runtime trees live
+        # there. Bind the lib subtree ONLY — never the whole prefix, or a
+        # generic */bin like ~/.local/bin would expose <prefix>/share
+        # credential stores — and never bind ~/lib directly.
+        if (not _is_broad_exec_root(leaf, real_home)
+                and os.path.basename(leaf) == "bin"
+                and os.path.isdir(lib)
+                and os.path.realpath(prefix) != real_home
+                and not _is_broad_exec_root(lib_real, real_home)
                 and (real_exe.startswith(lib_real + os.sep)
-                     or tool == "node")):
+                     or tool == "node"
+                     or os.path.basename(real_exe).startswith(
+                         ("node", "python")))):
             roots.add(lib_real)
+        if broad_target:
+            # Executable itself resolves directly under $HOME, its ancestor,
+            # or `/`: bind only that file, never its parent directory.
+            if not _covered(real_exe, roots):
+                file_binds.add(real_exe)
+            if target != os.sep and target not in bins:
+                bins.append(target)
         else:
-            # a symlinked entrypoint resolving outside its PATH dir:
-            # bind only the target's own directory so the link still
-            # resolves inside — never a broad ancestor like $HOME or /,
-            # which would expose everything under it.
-            target = os.path.dirname(real_exe)
-            if (target not in (os.sep, real_home)
+            if not _covered(target, roots):
+                roots.add(target)
+            if target not in bins:
+                bins.append(target)
+        if broad_d and not broad_target and d != os.sep and os.path.islink(exe):
+            link_path = os.path.join(d, os.path.basename(exe))
+            if link_path != real_exe:
+                symlinks.add((real_exe, link_path))
+                if d not in bins:
+                    bins.append(d)
+    # A catalog entrypoint can be a wrapper in the same bin leaf that
+    # invokes another executable symlink there (devin-kk -> devin).
+    # Close over those executable symlink targets, but only target leaf
+    # executable dirs — never $HOME, an install prefix or a share root.
+    for d in list(bins):
+        if _is_broad_exec_root(d, real_home):
+            continue
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            link = os.path.join(d, name)
+            if not os.path.islink(link):
+                continue
+            real = os.path.realpath(link)
+            if not (os.path.isfile(real) and os.access(real, os.X_OK)):
+                continue
+            target = os.path.dirname(real)
+            if (os.path.basename(target) in ("bin", "libexec")
+                    and not _is_broad_exec_root(target, real_home)
                     and not _covered(target, roots)):
                 roots.add(target)
-        if d not in bins:
-            bins.append(d)
+    return roots, file_binds, symlinks, bins
+
+
+def _exec_roots(extra_tools=()):
+    """Backwards-compatible (roots, bin_dirs) view of _exec_mounts()."""
+    roots, _file_binds, _symlinks, bins = _exec_mounts(extra_tools)
     return roots, bins
 
 
-def sandbox_argv(worktree, inbox, env_allowlist) -> list:
+def _overlap(a, b):
+    return (a == b or a.startswith(b + os.sep)
+            or b.startswith(a + os.sep))
+
+
+def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
+                 extra_tools=(), catalog_account=False,
+                 die_with_parent=False) -> list:
     """bwrap argv prefix for one attempt's worker. See module docstring
-    for the contract; append the child argv to the returned list."""
+    for the contract; append the child argv to the returned list.
+
+    ``catalog_account`` admits only the fixed CATALOG_ACCOUNT_ENV names
+    and catalog-declared ``extra_rw_paths``. Those paths are trusted
+    operator declarations: they are the one controlled exception to the
+    worktree+inbox-only rw boundary, so a provider account can reach its
+    own config home without copying credential files. They must be
+    disjoint from the attempt paths, must not be $HOME or one of its
+    ancestors, and must never overlap the system executable mounts.
+    ``die_with_parent`` may be enabled ONLY when ``bwrap`` runs under a
+    detached host-side supervisor (never directly under the coordinator)
+    so worker cancellation terminates the inner namespace tree without
+    killing the worker on a coordinator crash."""
     bwrap = shutil.which(BWRAP)
     if not bwrap:
+        # Discovery tests and minimal coordinator environments often put
+        # only provider fakes on PATH. bwrap itself is a fixed system
+        # tool, so fall back to the standard system spellings rather
+        # than letting a provider-controlled PATH shadow that decision.
+        for candidate in ("/usr/bin/bwrap", "/bin/bwrap"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                bwrap = candidate
+                break
+    if not bwrap:
         raise RuntimeError(
-            "sandbox: bwrap not found on PATH; rootless bubblewrap "
-            "is required to launch workers (D-12)")
+            "sandbox: bwrap not found; rootless bubblewrap is required "
+            "to launch workers (D-12)")
     if not isinstance(env_allowlist, dict):
         raise RuntimeError(
             "sandbox: env_allowlist must be a dict name -> value")
+    trusted = TRUSTED_ENV | (CATALOG_ACCOUNT_ENV if catalog_account
+                             else frozenset())
     bad = [str(k) for k in env_allowlist
-           if not _ENV_NAME.match(str(k)) or str(k) not in TRUSTED_ENV]
+           if not _ENV_NAME.match(str(k)) or str(k) not in trusted]
     if bad:
         raise RuntimeError(
             f"sandbox: env names outside TRUSTED_ENV refused: "
@@ -229,13 +337,12 @@ def sandbox_argv(worktree, inbox, env_allowlist) -> list:
         raise RuntimeError(
             "sandbox: env must carry the account's private HOME")
 
-    roots, tool_bins = _exec_roots()
+    roots, ro_files, tool_symlinks, tool_bins = _exec_mounts(extra_tools)
     system_real = {os.path.realpath(p) for p in _SYSTEM_MOUNTS
                    if os.path.isdir(p) or os.path.islink(p)}
 
-    # worktree and inbox are the only read-write mounts; parents
-    # before children, a dest already inside a bound rw tree needs no
-    # second mount.
+    # worktree and inbox are the base read-write mounts; catalog rw
+    # paths are added only under the controlled exception above.
     wt = _abspath_dir(worktree, "worktree")
     ib = _abspath_dir(inbox, "inbox")
     rw = []
@@ -246,30 +353,78 @@ def sandbox_argv(worktree, inbox, env_allowlist) -> list:
                 f"executable mount")
         if not _covered(d, rw):
             rw.append(d)
+
+    host_home = os.path.realpath(os.path.expanduser("~"))
+    if extra_rw_paths and not catalog_account:
+        raise RuntimeError(
+            "sandbox: extra_rw_paths is only permitted for catalog_account=True")
+    account_rw = []
+    for raw in extra_rw_paths or ():
+        if not isinstance(raw, str):
+            raise RuntimeError(
+                f"sandbox: catalog rw path must be a string, got {raw!r}")
+        expanded = os.path.expanduser(raw)
+        if not os.path.isabs(expanded):
+            raise RuntimeError(
+                f"sandbox: catalog rw path must be absolute, got {raw!r}")
+        d = os.path.realpath(expanded)
+        if d in account_rw:
+            continue
+        if d == os.sep or _covered(host_home, [d]):
+            raise RuntimeError(
+                f"sandbox: catalog rw path {raw!r} is too broad: mounting "
+                "$HOME or its ancestor read-write would expose unrelated "
+                "accounts and credentials")
+        if any(_overlap(d, sysroot) for sysroot in system_real):
+            raise RuntimeError(
+                f"sandbox: catalog rw path {raw!r} overlaps a read-only "
+                "system executable mount")
+        if any(_overlap(d, base) for base in (wt, ib)):
+            raise RuntimeError(
+                f"sandbox: catalog rw path {raw!r} overlaps the attempt "
+                "worktree or inbox")
+        if any(_overlap(d, other) for other in account_rw):
+            raise RuntimeError(
+                f"sandbox: catalog rw paths overlap: {raw!r}")
+        account_rw.append(d)
+    for d in account_rw:
+        os.makedirs(d, exist_ok=True)
+        if not os.path.isdir(d):
+            raise RuntimeError(
+                f"sandbox: catalog rw path is not a directory: {d!r}")
+    rw.extend(account_rw)
     rw.sort(key=lambda p: p.count(os.sep))
 
-    # HOME is not a mount: it must be a PROPER subdirectory of the
-    # bound inbox (e.g. <inbox>/home) — the bare repo ignores the
-    # extra directory, the profile persists on the host across the
-    # attempt's launches, and a worker's `git add -A` in the worktree
-    # can never sweep HOME credentials into a candidate commit. The
-    # old <data>/profiles/... layout and any worktree/inbox-root or
-    # external HOME are refused outright.
+    # HOME inside the inbox keeps the original acpx boundary. Catalog
+    # accounts may instead name their declared account HOME: that path is
+    # not itself mounted unless the catalog declared it rw, so the rest of
+    # the host home remains unreachable and writes outside declared rw
+    # leaves land only in the namespace's ephemeral rootfs.
     home_raw = env_allowlist["HOME"]
     if not isinstance(home_raw, str) or not os.path.isabs(home_raw):
         raise RuntimeError(
             f"sandbox: env HOME must be an absolute path, got "
             f"{home_raw!r}")
     home = os.path.realpath(home_raw)
-    if not home.startswith(ib + os.sep):
-        raise RuntimeError(
-            f"sandbox: env HOME {home_raw!r} (-> {home!r}) must be a "
-            f"proper subdirectory of the bound inbox (e.g. "
-            f"<inbox>/home): an external HOME is unreachable inside "
-            f"the sandbox, and a HOME at the inbox root or inside the "
-            f"worktree can be swept into candidate commits "
-            f"(credential leak into git history)")
-    os.makedirs(home, exist_ok=True)
+    inbox_home = home.startswith(ib + os.sep)
+    if inbox_home:
+        os.makedirs(home, exist_ok=True)
+    else:
+        if not catalog_account:
+            raise RuntimeError(
+                f"sandbox: env HOME {home_raw!r} (-> {home!r}) must be a "
+                f"proper subdirectory of the bound inbox (e.g. "
+                f"<inbox>/home): an external HOME is unreachable inside "
+                f"the sandbox, and a HOME at the inbox root or inside the "
+                f"worktree can be swept into candidate commits "
+                f"(credential leak into git history)")
+        if _covered(home, [wt]) or home == ib:
+            raise RuntimeError(
+                f"sandbox: catalog HOME {home_raw!r} must not be the "
+                "inbox root or inside the worktree")
+        if not os.path.isdir(home):
+            raise RuntimeError(
+                f"sandbox: catalog HOME {home_raw!r} is not a directory")
 
     env = {str(k): str(v) for k, v in env_allowlist.items()}
     if "PATH" not in env:
@@ -281,16 +436,31 @@ def sandbox_argv(worktree, inbox, env_allowlist) -> list:
             "--gid", SANDBOX_GID,
             "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--unshare-cgroup-try", "--new-session"]
+    if die_with_parent:
+        argv.append("--die-with-parent")
     for path in _SYSTEM_MOUNTS:
         if os.path.islink(path):
             argv += ["--symlink", os.readlink(path), path]
         elif os.path.isdir(path):
             argv += ["--ro-bind", path, path]
     argv += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for d in sorted(roots - system_real):
-        argv += ["--ro-bind", d, d]
+    if catalog_account and not inbox_home:
+        argv += ["--dir", home]
     for d in rw:
         argv += ["--bind", d, d]
+    # Executable leaves are mounted after rw parents so a catalog rw
+    # ancestor (for example a provider data/install tree) cannot make
+    # the resolved executable leaf itself writable.
+    for d in sorted(roots - system_real):
+        argv += ["--ro-bind", d, d]
+    for f in sorted(ro_files):
+        if not _covered(f, roots):
+            argv += ["--ro-bind", f, f]
+    for target, link_path in sorted(tool_symlinks):
+        if (not _covered(link_path, roots)
+                and link_path not in ro_files
+                and not any(_overlap(link_path, r) for r in rw)):
+            argv += ["--symlink", target, link_path]
     argv += ["--clearenv"]
     for k in sorted(env):
         argv += ["--setenv", k, env[k]]

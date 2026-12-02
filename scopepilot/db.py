@@ -556,11 +556,31 @@ ALTER TABLE ao_spawn_lock ADD COLUMN flock_dev INTEGER;
 ALTER TABLE ao_spawn_lock ADD COLUMN flock_ino INTEGER;
 """
 
+SCHEMA_V16 = """
+ALTER TABLE tasks ADD COLUMN threats TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE submissions ADD COLUMN report_json TEXT;
+ALTER TABLE attempts ADD COLUMN ended_at REAL;
+ALTER TABLE attempts ADD COLUMN exit_code INTEGER;
+ALTER TABLE attempts ADD COLUMN exit_signal TEXT;
+ALTER TABLE attempts ADD COLUMN wall_seconds REAL;
+ALTER TABLE attempts ADD COLUMN last_output_at REAL;
+ALTER TABLE attempts ADD COLUMN log_bytes INTEGER;
+ALTER TABLE attempts ADD COLUMN account_selector TEXT;
+CREATE TABLE lessons (
+    lesson_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    paths TEXT NOT NULL DEFAULT '[]',
+    tags TEXT NOT NULL DEFAULT '[]',
+    source TEXT,
+    created_at REAL NOT NULL
+);
+"""
+
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4,
               5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7, 8: SCHEMA_V8,
               9: SCHEMA_V9, 10: SCHEMA_V10, 11: SCHEMA_V11,
               12: SCHEMA_V12, 13: SCHEMA_V13, 14: SCHEMA_V14,
-              15: SCHEMA_V15}
+              15: SCHEMA_V15, 16: SCHEMA_V16}
 
 
 def backup_db(conn: sqlite3.Connection, dest_path: str) -> None:

@@ -62,7 +62,7 @@ def test_ac_l2_unit_migration_adds_sandbox_path_columns(tmp_path):
     idempotent and preserves the recorded 1..15 migration lineage."""
     conn = connect(str(tmp_path / "data"))
     clock = FakeClock()
-    assert migrate(conn, clock) == list(range(1, 16))
+    assert migrate(conn, clock) == list(range(1, 17))
     conn.execute("ALTER TABLE accounts DROP COLUMN sandbox_ro_paths")
     conn.execute("ALTER TABLE accounts DROP COLUMN sandbox_rw_paths")
     conn.execute(
@@ -121,3 +121,25 @@ def test_ac_l2_integration_cli_enroll_repeatable_sandbox_paths(env, capsys):
         "/opt/ro-one", "/opt/ro-two"]
     assert json.loads(shown["sandbox_rw_paths"]) == [
         "/home/operator/.cache/rw"]
+
+
+@pytest.mark.integration
+def test_m23_d253_upgrade_version_15_applies_16_once(tmp_path, monkeypatch):
+    from scopepilot import db
+
+    conn = connect(str(tmp_path / "data"))
+    clock = FakeClock()
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "MIGRATIONS", {k: v for k, v in db.MIGRATIONS.items() if k <= 15})
+        assert migrate(conn, clock) == list(range(1, 16))
+    conn.execute(
+        "INSERT INTO accounts (account_id, provider, harness, alias,"
+        " authorized_owner, created_at) VALUES ('old', 'prov', 'har', 'alias', 'owner', '0')")
+    assert migrate(conn, clock) == [16]
+    assert migrate(conn, clock) == []
+    assert [r[0] for r in conn.execute(
+        "SELECT version FROM schema_migrations ORDER BY version")] == list(range(1, 17))
+    assert conn.execute("SELECT provider FROM accounts WHERE account_id='old'").fetchone()[0] == 'prov'
+    assert 'threats' in {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
+    assert conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='lessons'").fetchone()[0] == 1
+    conn.close()

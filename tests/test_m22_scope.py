@@ -31,6 +31,8 @@ import time
 
 import pytest
 
+from helpers import isolated_local_packet
+
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.db import tx
@@ -234,14 +236,14 @@ def test_ac_c1_unit_launch_records_scope_and_cgroup_before_exec(
 
     monkeypatch.setattr(LocalRunner, "_authorize_launch", staticmethod(spy_authorize))
 
-    handle = runner.start({
+    handle = runner.start(isolated_local_packet(tmp_path, {
         "attempt_id": attempt_id,
         "task_id": "t1",
         "task_revision": 1,
         "cwd": str(workdir),
         "inbox": str(inbox),
         "launcher": str(launcher),
-    })
+    }))
     try:
         assert gate_snapshot["payload_exists_before_gate"] is False
         pre = gate_snapshot["handle_row"]
@@ -298,7 +300,7 @@ def test_ac_c1_unit_scope_creation_failures_and_reuse_refusal(
         },
     )
     with pytest.raises(_ScopeNotCreatedError):
-        runner.start({"attempt_id": "att-notcreated", "launcher": "/bin/true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-notcreated", "launcher": "/bin/true"}))
     assert not runner._intents.exists("att-notcreated")
     assert runner.probe("att-notcreated") == "never"
 
@@ -308,7 +310,7 @@ def test_ac_c1_unit_scope_creation_failures_and_reuse_refusal(
         lambda unit: {"ok": False, "error": "Failed to connect to bus"},
     )
     with pytest.raises(_AmbiguousScopeError):
-        runner.start({"attempt_id": "att-dbuserr", "launcher": "/bin/true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-dbuserr", "launcher": "/bin/true"}))
     assert runner._intents.exists("att-dbuserr")
     assert runner.probe("att-dbuserr") == "unknown"
 
@@ -322,7 +324,7 @@ def test_ac_c1_unit_scope_creation_failures_and_reuse_refusal(
         },
     )
     with pytest.raises(_AmbiguousScopeError, match="already loaded or active"):
-        runner.start({"attempt_id": "att-collide", "launcher": "/bin/true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-collide", "launcher": "/bin/true"}))
     assert runner._intents.exists("att-collide")
     assert runner.probe("att-collide") == "unknown"
 
@@ -337,7 +339,7 @@ def test_ac_c1_unit_scope_creation_failures_and_reuse_refusal(
     }
     runner._save(state)
     with pytest.raises(RuntimeError, match="scope reuse refused"):
-        runner.start({"attempt_id": "att-proven", "launcher": "/bin/true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-proven", "launcher": "/bin/true"}))
 
 
 @pytest.mark.integration
@@ -383,11 +385,11 @@ def test_ac_c1_integration_crash_between_record_and_exec_recovered(
         # Simulate abrupt crash during launch(): handle persisted in 'starting',
         # launch_authorized=False, attempt remains 'reserved'.
         with pytest.raises(RuntimeError, match="simulated coordinator crash"):
-            runner.start({
+            runner.start(isolated_local_packet(tmp_path, {
                 "attempt_id": aid_a, "task_id": "t-c1-a", "task_revision": 1,
                 "cwd": str(tmp_path),
                 "launcher": str(launcher),
-            })
+            }))
         row_a = runner._load()["handles"][f"local-{aid_a}"]
         assert row_a["status"] == "starting"
         assert row_a["launch_authorized"] is False
@@ -413,7 +415,7 @@ def test_ac_c1_integration_crash_between_record_and_exec_recovered(
         assert not os.path.exists(row_a["cgroup_path"])
         # No re-creation after proof.
         with pytest.raises(RuntimeError, match="scope reuse refused"):
-            restarted.start({"attempt_id": aid_a, "launcher": str(launcher)})
+            restarted.start(isolated_local_packet(tmp_path, {"attempt_id": aid_a, "launcher": str(launcher)}))
     finally:
         _cleanup_scope(unit_a)
 
@@ -440,10 +442,10 @@ def test_ac_c1_integration_crash_between_record_and_exec_recovered(
     monkeypatch.setattr(runner_b, "_save", crash_on_handle_save)
     try:
         with pytest.raises(RuntimeError, match="handles.json commit"):
-            runner_b.start({
+            runner_b.start(isolated_local_packet(tmp_path, {
                 "attempt_id": aid_b, "task_id": "t-c1-b", "task_revision": 1,
                 "cwd": str(tmp_path), "launcher": str(launcher),
-            })
+            }))
         intent_rec = runner_b._intents.read(aid_b)
         assert intent_rec is not None
         assert intent_rec["scope_unit"] == unit_b
@@ -1214,6 +1216,9 @@ def test_ac_c1_integration_real_sigkill_before_exec_reconciles(
     runner_path = os.path.join(env.data_dir, "local-runner.json")
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(runners.__file__)))
 
+    child_packet = isolated_local_packet(tmp_path, {
+        "attempt_id": aid, "task_id": "t-c1-sk", "task_revision": 1,
+        "cwd": str(tmp_path), "launcher": str(launcher)})
     child_code = f"""
 import os, signal, sys
 sys.path.insert(0, {repo_root!r})
@@ -1222,13 +1227,7 @@ from scopepilot.runners import LocalRunner
 def sigkill_before_exec(launch_w, cancel_path):
     os.kill(os.getpid(), signal.SIGKILL)
 LocalRunner._authorize_launch = staticmethod(sigkill_before_exec)
-LocalRunner({runner_path!r}).start({{
-    "attempt_id": {aid!r},
-    "task_id": "t-c1-sk",
-    "task_revision": 1,
-    "cwd": {str(tmp_path)!r},
-    "launcher": {str(launcher)!r},
-}})
+LocalRunner({runner_path!r}).start({child_packet!r})
 """
     try:
         proc = subprocess.Popen([sys.executable, "-c", child_code])
@@ -1260,7 +1259,7 @@ LocalRunner({runner_path!r}).start({{
         assert _systemd_show_unit(unit)["LoadState"] == "not-found"
         assert not os.path.exists(row["cgroup_path"])
         with pytest.raises(RuntimeError, match="scope reuse refused"):
-            restarted.start({"attempt_id": aid, "launcher": str(launcher)})
+            restarted.start(isolated_local_packet(tmp_path, {"attempt_id": aid, "launcher": str(launcher)}))
     finally:
         _cleanup_scope(unit)
 

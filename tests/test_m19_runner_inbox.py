@@ -258,10 +258,13 @@ def test_ac_s1_integration_local_direct_runner_preexisting_checkout(
     git_log = _install_git_shim(tmp_path, monkeypatch)
 
     runner = LocalRunner(str(root / "local-runner.json"))
-    recorder = os.path.join(checkout, "record-packet-file.sh")
+    import shlex
+    tool_dir = tmp_path / "direct-tools"
+    tool_dir.mkdir()
+    recorder = str(tool_dir / "record-packet-file.sh")
     with open(recorder, "w") as f:
         f.write("#!/bin/sh\n"
-                "here=$(dirname \"$0\")\n"
+                f"here={shlex.quote(checkout)}\n"
                 "printf '%s' \"$1\" > \"$here/packet-file-path\"\n"
                 "printf ok > \"$here/direct-ok\"\n")
     os.chmod(recorder, stat.S_IRWXU)
@@ -270,7 +273,10 @@ def test_ac_s1_integration_local_direct_runner_preexisting_checkout(
               "base_sha": "0" * 40, "allowed_paths": [],
               "cwd": checkout,
               "launcher": recorder + " {packet_file}"}
-    assert "inbox" not in packet and "push_inbox" not in packet
+    # D-254: a direct launch must bind the already-created attempt inbox.
+    from helpers import isolated_local_packet
+    packet["inbox"] = inbox
+    packet = isolated_local_packet(tmp_path, packet)
     handle = runner.start(packet)
     try:
         info = _wait_status(runner, handle)

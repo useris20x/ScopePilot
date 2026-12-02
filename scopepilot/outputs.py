@@ -35,14 +35,15 @@ Callers verify task binding through `Result.expect(**fields)` so
 subject binding stays checkable.
 
 `classify_failure(result, log_text)` decides whether a failed attempt
-consumes its budget. It always returns one of quota, auth, model,
-timeout, infra or incorrect_result — evidenced provider-side causes
-return counts_against_budget=False; an unusable, misbound or
-unexplained artifact is "incorrect_result" and counts.
+consumes its budget. It returns one of quota, auth, model, timeout,
+infra, killed, unknown or incorrect_result — evidenced provider-side
+causes return counts_against_budget=False; an unusable, misbound,
+unexplained or unconfirmed failure counts against the budget.
 """
 
 import json
 import re
+import signal
 from dataclasses import dataclass, replace
 
 from . import schemas
@@ -233,10 +234,11 @@ def _object_extent(text, i, single=True):
 class Failure:
     """How a failed attempt is charged.
 
-    error_class is quota|auth|model|timeout|infra|incorrect_result —
-    never "other". Provider-side classes are transient for the task
-    (counts_against_budget=False); an unexplained failure is charged as
-    incorrect_result so it cannot retry forever.
+    error_class is quota|auth|model|timeout|infra|killed|unknown|
+    incorrect_result — never "other". Provider-side classes are
+    transient for the task (counts_against_budget=False); an unexplained
+    or unconfirmed failure counts against the budget so it cannot retry
+    forever.
     """
     error_class: str
     counts_against_budget: bool
@@ -275,12 +277,13 @@ _LOG_SIGNATURES = (
 )
 
 
-def classify_failure(result, log_text):
+def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     """Classify a failed attempt and decide whether it consumes budget.
 
     `result` is the parse_output Result (or None when no output was
     captured); `log_text` is the backend/adapter log, not the role
-    output itself. A valid-but-misbound artifact is always
+    output itself (`None` means unavailable evidence; `""` means a
+    known-empty log). A valid-but-misbound artifact is always
     incorrect_result — log noise cannot excuse it. Otherwise an
     evidenced provider-side cause wins over output shape and does not
     count against the budget; an unusable artifact or an unexplained
@@ -289,10 +292,28 @@ def classify_failure(result, log_text):
     if result is not None and result.error == BINDING_MISMATCH:
         return Failure("incorrect_result", True,
                        "output binds a different subject")
+    if log_text is None:
+        return Failure("unknown", True, "unavailable backend log")
+    if not exit_signal and type(exit_code) is int and exit_code < 0:
+        try:
+            exit_signal = signal.Signals(-exit_code).name
+        except ValueError:
+            exit_signal = f"SIG{-exit_code}"
+    if str(log_text) == "":
+        if exit_signal:
+            return Failure("killed", False,
+                           f"terminated by {exit_signal} with an empty log")
+        return Failure("unknown", True, "empty backend log")
+    if not str(log_text).strip():
+        return Failure("unknown", True, "whitespace-only backend log")
+    if type(exit_code) is not int:
+        return Failure("unknown", True,
+                       "missing or non-integer exit status")
     hit = _log_class(log_text)
     if hit:
         cls, pat = hit
-        return Failure(cls, False, f"backend log matches /{pat}/")
+        if cls != "quota" or exit_code != 0:
+            return Failure(cls, False, f"backend log matches /{pat}/")
     if result is not None and result.error is not None:
         return Failure("incorrect_result", True,
                        f"unusable role output ({result.error})")

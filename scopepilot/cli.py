@@ -7,9 +7,8 @@ import shutil
 import sys
 
 from . import accounts, ao_adapter, ao_agent, contracts, cutover, decisions
-from . import gates, gitops, handoff, milestone, planner, policy, project_create
-from . import promotion, readiness, scheduler, shadow_compare, teamrun_import
-from . import verifier
+from . import gates, gitops, handoff, lessons, milestone, planner, policy, project_create
+from . import promotion, readiness, scheduler, shadow_compare, teamrun_import, verifier
 from .clock import Clock
 from .db import connect, migrate
 from .errors import ScopePilotError
@@ -95,6 +94,9 @@ def main(argv=None):
     for name in ("drain", "revoke", "show", "enable", "disable"):
         c = ssub.add_parser(name)
         c.add_argument("--id", required=True)
+        if name == "enable":
+            c.add_argument("--owner-evidence",
+                           help="required when enabling a catalog-disabled account")
     c = ssub.add_parser("limits")
     c.add_argument("--id", required=True)
     c.add_argument("--5h", dest="h5", type=int)
@@ -103,12 +105,15 @@ def main(argv=None):
     c.add_argument("--id")
     c = ssub.add_parser("discover")
     c.add_argument("--enroll", action="store_true")
-    c.add_argument("--project", help="grant project:worker:local when enrolling")
+    c.add_argument("--project",
+                   help="grant catalog roles on local backend when enrolling")
     c = ssub.add_parser("health")
     c.add_argument("--id", required=True)
     c.add_argument("--state", required=True, choices=["ok", "cooldown", "expired"])
     c.add_argument("--cooldown-until", type=float)
-    ssub.add_parser("list")
+    c = ssub.add_parser("list")
+    c.add_argument("--catalog", action="store_true",
+                   help="show every catalog entry with its current state")
 
     sp = sub.add_parser("task")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -130,6 +135,17 @@ def main(argv=None):
     c.add_argument("--checks", default="[]")
     c.add_argument("--dependencies", default="[]")
     c.add_argument("--criteria", default="[]")
+    c.add_argument("--tier", choices=["A", "B", "C"])
+    c.add_argument("--threats", help="comma-separated tier-A threat IDs")
+
+    sp = sub.add_parser("lesson")
+    ssub = sp.add_subparsers(dest="sub", required=True)
+    c = ssub.add_parser("add")
+    c.add_argument("text")
+    c.add_argument("--paths", action="append", default=[])
+    c.add_argument("--tags", action="append", default=[])
+    c.add_argument("--source")
+    ssub.add_parser("list")
 
     sp = sub.add_parser("plan")
     ssub = sp.add_subparsers(dest="sub", required=True)
@@ -211,6 +227,9 @@ def main(argv=None):
     c.add_argument("--candidate", required=True)
     c.add_argument("--idempotency-key", required=True)
     c.add_argument("--report-digest", default="")
+    c.add_argument("--report-json", help="worker report JSON object")
+    c = ssub.add_parser("show")
+    c.add_argument("id")
     c = ssub.add_parser("stop")
     c.add_argument("--id", required=True)
     c = ssub.add_parser("handoff")
@@ -472,11 +491,16 @@ def _dispatch(args, conn, clock):
                     (args.id,)):
                 ao_agent.ensure_no_live_session(
                     conn, r["attempt_id"], now=now)
-            accounts.revoke(conn, args.id, now=now)
+            accounts.revoke(conn, args.id, now=now, runners=_all_runners(args))
             return {"account_id": args.id, "lifecycle": "revoked"}
         if args.sub == "enable":
-            accounts.set_enabled(conn, args.id, True, now=now)
-            return {"account_id": args.id, "enabled": True}
+            accounts.set_enabled(conn, args.id, True, now=now,
+                                 owner_evidence=args.owner_evidence,
+                                 data_dir=args.data_dir)
+            out = {"account_id": args.id, "enabled": True}
+            if args.owner_evidence:
+                out["owner_evidence"] = args.owner_evidence.strip()
+            return out
         if args.sub == "disable":
             accounts.set_enabled(conn, args.id, False, now=now)
             return {"account_id": args.id, "enabled": False}
@@ -500,6 +524,8 @@ def _dispatch(args, conn, clock):
                 raise ScopePilotError(f"account {args.id} not found")
             return dict(row)
         if args.sub == "list":
+            if args.catalog:
+                return _list_catalog(args, conn)
             return [dict(r) for r in conn.execute(
                 "SELECT account_id, alias, provider, harness, lifecycle,"
                 " assurance, health, capacity, teamrun_agent FROM accounts")]
@@ -517,8 +543,17 @@ def _dispatch(args, conn, clock):
             allowed_paths=json.loads(args.allowed_paths),
             mandatory_checks=json.loads(args.checks),
             dependencies=json.loads(args.dependencies),
-            criterion_ids=json.loads(args.criteria), now=now)
+            criterion_ids=json.loads(args.criteria), risk=args.tier,
+            threats=args.threats, now=now)
         return {"task_id": args.id, "status": "proposed"}
+
+    if args.cmd == "lesson":
+        if args.sub == "add":
+            return {"lesson_id": lessons.add_lesson(
+                conn, args.text, paths=args.paths, tags=args.tags,
+                source=args.source, now=now)}
+        if args.sub == "list":
+            return lessons.list_lessons(conn)
 
     if args.cmd == "plan" and args.sub == "approve":
         return {"eligible": contracts.approve_plan(
@@ -621,17 +656,30 @@ def _dispatch(args, conn, clock):
         return out
 
     if args.cmd == "attempt" and args.sub == "submit":
+        report = json.loads(args.report_json) if args.report_json else None
+        if report is not None and not isinstance(report, dict):
+            raise ScopePilotError("--report-json must be a JSON object")
         sid = scheduler.submit_candidate(
             conn, attempt_id=args.id, candidate_sha=args.candidate,
             idempotency_key=args.idempotency_key,
-            report_digest=args.report_digest, now=now)
+            report_digest=args.report_digest, report=report, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))
         return {"submission_id": sid}
+
+    if args.cmd == "attempt" and args.sub == "show":
+        row = conn.execute(
+            "SELECT * FROM attempts WHERE attempt_id=?", (args.id,)).fetchone()
+        if row is None:
+            raise ScopePilotError(f"attempt {args.id}: not found")
+        return dict(row)
 
     if args.cmd == "attempt" and args.sub == "stop":
         # D-44: a recorded AO session is killed + confirmed via
         # ao session ls before slots release; other attempts keep
-        # scheduler.stop_attempt semantics.
-        ao_agent.stop_session(conn, args.id, now=now)
+        # scheduler.stop_attempt semantics while supplying runner evidence.
+        ao_agent.stop_session(
+            conn, args.id, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))
         return {"attempt_id": args.id, "state": "stopped"}
 
     if args.cmd == "attempt" and args.sub == "handoff":
@@ -642,7 +690,8 @@ def _dispatch(args, conn, clock):
         ao_agent.ensure_session_dead(conn, args.id, now=now)
         return {"successor": handoff.handoff(
             conn, attempt_id=args.id, to_backend=args.backend,
-            reason=args.reason, checkpoint_sha=args.checkpoint, now=now)}
+            reason=args.reason, checkpoint_sha=args.checkpoint, now=now,
+            runner=_attempt_runner(conn, args.id, _all_runners(args)))}
 
     if args.cmd == "attempt" and args.sub == "attach":
         handoff.attach(conn, attempt_id=args.id,
@@ -771,6 +820,15 @@ def _all_runners(args):
             "local": LocalRunner(f"{args.data_dir}/local-runner.json")}
 
 
+def _attempt_runner(conn, attempt_id, runners):
+    row = conn.execute(
+        "SELECT runner, backend FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if row is None:
+        return None
+    return runners.get(row["runner"] or row["backend"])
+
+
 def _ao_detect_all(conn, now, project_id=None):
     """Unaccounted-session detection on every coordinator tick: scan
     each project AO activity touches (ao-backend attempts) for live
@@ -793,46 +851,285 @@ def _ao_detect_all(conn, now, project_id=None):
     return out
 
 
-# agent_id -> (binary, provider, harness, launcher template or None)
-_KNOWN_LOCAL = {
-    "claude": ("claude", "anthropic", "claude-code", 'claude -p "{packet}"'),
-    "devin": ("devin", "cognition", "devin", None),
-    "antigravity": ("antigravity", "google", "antigravity", None),
-    "kiro": ("kiro-cli", "aws", "kiro", None),
-    "codex": ("codex", "openai", "codex-cli", 'codex exec "{packet}"'),
-    "opencode": ("opencode", "opencode", "opencode",
-                 'opencode run "{packet}"'),
-    "windsurf": ("windsurf", "codeium", "windsurf", None),
+_CATALOG_GRANT_ROLE = {
+    "lead": "pm",
+    "worker": "worker",
+    "critic": "critic",
 }
 
 
 def _discover(args, conn, now):
-    import shutil
-    found, enrolled = [], []
-    for name, (binary, provider, harness, launcher) in _KNOWN_LOCAL.items():
-        path = shutil.which(binary)
-        if not path:
+    from . import agent_catalog
+    from .db import record_event, tx
+
+    cat = agent_catalog.load_catalog(data_dir=args.data_dir)
+    found, enrolled, disabled, unusable = [], [], [], []
+    candidates = []
+    signed_out_updates = []
+
+    for agent, acct in cat.iter_accounts():
+        usable, u_reason = agent_catalog.check_account_usability(agent, acct)
+        if not usable:
+            unusable.append({
+                "agent": agent.agent_id,
+                "account_id": acct.account_id,
+                "reason": u_reason,
+                "status": f"unusable({u_reason})",
+            })
             continue
-        found.append({"agent": name, "binary": path})
-        if args.enroll:
-            account_id = f"local-{name}"
-            exists = conn.execute(
-                "SELECT 1 FROM accounts WHERE account_id=?",
-                (account_id,)).fetchone()
-            if exists:
+        existing = conn.execute(
+            "SELECT enabled FROM accounts WHERE account_id=?",
+            (acct.account_id,)).fetchone()
+        meta_existing = (accounts.get_catalog_meta(conn, acct.account_id)
+                         if existing is not None else None)
+        enable_state = accounts.catalog_enable_state(
+            conn, acct.account_id, data_dir=args.data_dir, catalog=cat)
+        current_evidence = enable_state["current_owner_evidence"]
+        stored_evidence = enable_state["stored_owner_evidence"]
+        has_ev = bool(
+            current_evidence
+            or (stored_evidence
+                and not enable_state["operator_hard_disabled"]))
+        eff_enabled = (
+            bool(existing["enabled"])
+            if (existing is not None and (acct.enabled or has_ev))
+            else acct.enabled
+        )
+        pf = None
+        if eff_enabled and agent.model_list_argv:
+            pf = agent_catalog.probe_account_models(agent, acct)
+            if pf and pf.get("status") == "signed-out":
+                unusable.append({
+                    "agent": agent.agent_id,
+                    "account_id": acct.account_id,
+                    "reason": "signed-out",
+                    "status": "unusable(signed-out)",
+                })
+                signed_out_updates.append((agent, acct, pf))
                 continue
-            accounts.enroll(conn, account_id=account_id, provider=provider,
-                            harness=harness, alias=name, owner="operator",
-                            credential_ref=os.path.dirname(path), now=now)
-            if launcher:
-                conn.execute(
-                    "UPDATE accounts SET launcher=? WHERE account_id=?",
-                    (launcher, account_id))
-            if args.project:
-                accounts.grant(conn, account_id, args.project,
-                               "worker", "local")
-            enrolled.append(account_id)
-    return {"found": found, "enrolled": enrolled}
+        found.append({
+            "agent": agent.agent_id,
+            "account_id": acct.account_id,
+            "binary": shutil.which(agent.binary),
+            "home_dir": acct.home_dir,
+            "enabled": eff_enabled,
+        })
+        if not eff_enabled:
+            disabled.append({
+                "agent": agent.agent_id,
+                "account_id": acct.account_id,
+                "reason": (enable_state["disabled_reason"]
+                           or acct.disabled_reason
+                           or (meta_existing or {}).get("disabled_reason")
+                           or "disabled"),
+            })
+        candidates.append((agent, acct, pf, enable_state))
+
+    if signed_out_updates or args.enroll:
+        with tx(conn):
+            for agent, acct, pf in signed_out_updates:
+                exists = conn.execute(
+                    "SELECT 1 FROM accounts WHERE account_id=?",
+                    (acct.account_id,)).fetchone()
+                if exists is not None:
+                    accounts.upsert_catalog_meta(
+                        conn, acct.account_id, agent_id=agent.agent_id,
+                        home_dir=acct.home_dir, env=acct.env,
+                        sandbox_rw_paths=acct.sandbox_rw_paths,
+                        disabled_reason=acct.disabled_reason,
+                        catalog_disabled=acct.catalog_disabled,
+                        owner_evidence=acct.owner_evidence,
+                        allowed_tiers=agent.allowed_tiers, now=now)
+                    accounts.record_model_preflight(
+                        conn, acct.account_id, agent=agent, result=pf, now=now)
+            if args.enroll:
+                for agent, acct, pf, enable_state in candidates:
+                    aid = acct.account_id
+                    row = conn.execute(
+                        "SELECT enabled FROM accounts WHERE account_id=?",
+                        (aid,)).fetchone()
+                    launcher = agent_catalog.render_launcher(agent)
+                    if row is None:
+                        accounts.enroll(
+                            conn,
+                            account_id=aid,
+                            provider=agent.provider,
+                            harness=agent.harness,
+                            alias=aid,
+                            owner="operator",
+                            credential_ref=os.path.expanduser(acct.home_dir),
+                            capacity=acct.capacity,
+                            teamrun_agent=agent.teamrun_agent,
+                            now=now,
+                        )
+                        accounts.verify(
+                            conn, aid, assurance="operator-attested",
+                            verification_type="discover", now=now)
+                        conn.execute(
+                            "UPDATE accounts SET launcher=? WHERE account_id=?",
+                            (launcher, aid))
+                        if not acct.enabled:
+                            conn.execute(
+                                "UPDATE accounts SET enabled=0"
+                                " WHERE account_id=?", (aid,))
+                            record_event(
+                                conn, "account.disabled", "operator",
+                                payload=json.dumps({
+                                    "account_id": aid,
+                                    "reason": acct.disabled_reason}),
+                                now=now)
+                        enrolled.append(aid)
+                    else:
+                        conn.execute(
+                            "UPDATE accounts SET launcher=?, teamrun_agent=?,"
+                            " capacity=? WHERE account_id=?",
+                            (launcher, agent.teamrun_agent, acct.capacity,
+                             aid))
+                        current_evidence = enable_state[
+                            "current_owner_evidence"]
+                        if not acct.enabled and not current_evidence:
+                            meta = accounts.get_catalog_meta(conn, aid)
+                            stored_evidence = (
+                                meta and meta.get("owner_evidence"))
+                            if (enable_state["operator_hard_disabled"]
+                                    or not stored_evidence):
+                                conn.execute(
+                                    "UPDATE accounts SET enabled=0"
+                                    " WHERE account_id=?", (aid,))
+                        elif acct.enabled and current_evidence:
+                            conn.execute(
+                                "UPDATE accounts SET enabled=1"
+                                " WHERE account_id=?", (aid,))
+                    accounts.upsert_catalog_meta(
+                        conn, aid,
+                        agent_id=agent.agent_id,
+                        home_dir=acct.home_dir,
+                        env=acct.env,
+                        sandbox_rw_paths=acct.sandbox_rw_paths,
+                        disabled_reason=enable_state["disabled_reason"],
+                        catalog_disabled=acct.catalog_disabled,
+                        owner_evidence=acct.owner_evidence,
+                        allowed_tiers=agent.allowed_tiers,
+                        now=now,
+                    )
+                    accounts.sync_account_models(
+                        conn, aid, agent.models, now=now, prune=True)
+                    if pf is not None:
+                        accounts.record_model_preflight(
+                            conn, aid, agent=agent, result=pf, now=now)
+                    for role in agent.roles:
+                        accounts.add_to_pool(conn, f"pool:{role}", aid)
+                    accounts.add_to_pool(conn, f"pool:{agent.agent_id}", aid)
+                    if args.project:
+                        for role in (*agent.roles, *agent.fallback_roles):
+                            grant_role = _CATALOG_GRANT_ROLE.get(role)
+                            if grant_role:
+                                accounts.grant(conn, aid, args.project,
+                                               grant_role, "local")
+    return {
+        "found": found,
+        "enrolled": enrolled,
+        "disabled": disabled,
+        "unusable": unusable,
+    }
+
+
+def _list_catalog(args, conn):
+    from . import agent_catalog
+
+    cat = agent_catalog.load_catalog(data_dir=args.data_dir)
+    enrolled_rows = {
+        r["account_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM accounts").fetchall()
+    }
+    pool_map = {}
+    for r in conn.execute(
+            "SELECT account_id, pool_name FROM pools"
+            " ORDER BY account_id, pool_name").fetchall():
+        pool_map.setdefault(r["account_id"], []).append(r["pool_name"])
+
+    out = []
+    for agent, acct in cat.iter_accounts():
+        aid = acct.account_id
+        db_row = enrolled_rows.get(aid)
+        is_enrolled = db_row is not None
+        meta = accounts.get_catalog_meta(conn, aid) if is_enrolled else None
+        acct_models = (accounts.get_account_models(conn, aid)
+                       if is_enrolled else {})
+        usable, u_reason = agent_catalog.check_account_usability(agent, acct)
+        if usable and meta and meta.get("signed_out"):
+            usable = False
+            u_reason = "signed-out"
+
+        db_enabled = bool(db_row["enabled"]) if is_enrolled else acct.enabled
+        enable_state = accounts.catalog_enable_state(
+            conn, aid, data_dir=args.data_dir, catalog=cat)
+        has_evidence = bool(
+            enable_state["current_owner_evidence"]
+            or (enable_state["stored_owner_evidence"]
+                and not enable_state["operator_hard_disabled"]))
+        if is_enrolled:
+            eff_enabled = (db_enabled
+                           if (acct.enabled or has_evidence) else False)
+        else:
+            eff_enabled = acct.enabled
+        acct_pools = pool_map.get(aid, [])
+
+        if not eff_enabled:
+            state = "disabled"
+            reason = (enable_state["disabled_reason"]
+                      or acct.disabled_reason
+                      or (meta or {}).get("disabled_reason")
+                      or "disabled")
+        elif not usable:
+            state = f"unusable({u_reason})"
+            reason = u_reason
+        elif is_enrolled and acct_pools:
+            state = "enrolled-pooled"
+            reason = None
+        elif is_enrolled:
+            state = "enrolled-unpooled"
+            reason = "no-pool"
+        else:
+            state = "usable-not-enrolled"
+            reason = "not-enrolled"
+
+        models_info = {}
+        for mid, mspec in agent.models.items():
+            mrow = acct_models.get(mid)
+            models_info[mid] = {
+                "tier": mspec.tier,
+                "paid": mspec.paid,
+                "status": mrow["status"] if mrow else "catalog",
+            }
+        for mid, mrow in acct_models.items():
+            if mid not in models_info:
+                models_info[mid] = {
+                    "tier": mrow["tier"],
+                    "paid": mrow["paid"],
+                    "status": mrow["status"],
+                }
+
+        out.append({
+            "agent": agent.agent_id,
+            "account_id": aid,
+            "teamrun_agent": agent.teamrun_agent,
+            "binary": agent.binary,
+            "binary_found": bool(shutil.which(agent.binary)),
+            "home_dir": acct.home_dir,
+            "home_exists": os.path.isdir(os.path.expanduser(acct.home_dir)),
+            "roles": list(agent.roles),
+            "fallback_roles": list(agent.fallback_roles),
+            "capacity": acct.capacity,
+            "enrolled": is_enrolled,
+            "enabled": eff_enabled,
+            "pools": acct_pools,
+            "state": state,
+            "reason": reason,
+            "sandbox_rw_paths": list(acct.sandbox_rw_paths),
+            "models": models_info,
+        })
+    return out
 
 
 if __name__ == "__main__":

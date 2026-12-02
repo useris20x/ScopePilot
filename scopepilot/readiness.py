@@ -48,7 +48,7 @@ import uuid
 
 from .db import DB_NAME, record_event, tx
 from .errors import ScopePilotError
-from . import policy
+from . import accounts, agent_catalog, policy
 
 PINNED_ACPX_VERSION = "0.23.0"
 DEFAULT_CANARY_AGENT = "opencode"
@@ -675,11 +675,198 @@ def _record(row, backend, grants, ao_version):
     }
 
 
+def preflight_catalog_models(conn, data_dir, *, search_path=None,
+                             timeout_s=15, now=None):
+    """Run live model-list preflight (AC-C6) for enrolled catalog accounts
+    whose agent defines ``model_list_argv`` (e.g. ``agy models``).
+
+    Updates ``account_models`` and ``account_catalog_meta`` inside a
+    transaction and appends one ``account.model_preflight`` event per
+    probed account. Never leaks raw child output.
+    """
+    cat = agent_catalog.load_catalog(data_dir=data_dir)
+    rows = conn.execute(
+        "SELECT account_id, enabled FROM accounts ORDER BY account_id"
+    ).fetchall()
+    results = {}
+    targets = []
+    for r in rows:
+        found = cat.find_account(r["account_id"])
+        if found is None:
+            continue
+        agent, acct = found
+        if not agent.model_list_argv:
+            continue
+        if not r["enabled"]:
+            continue
+        if not acct.enabled:
+            meta = accounts.get_catalog_meta(conn, acct.account_id)
+            if not (acct.owner_evidence or (meta and meta.get("owner_evidence"))):
+                continue
+        usable, _reason = agent_catalog.check_account_usability(
+            agent, acct, search_path=search_path)
+        if not usable:
+            continue
+        res = agent_catalog.probe_account_models(
+            agent, acct, search_path=search_path, timeout_s=timeout_s)
+        if res is not None:
+            targets.append((acct.account_id, agent, res))
+            results[acct.account_id] = res
+    if targets:
+        with tx(conn):
+            for aid, agent, res in targets:
+                accounts.record_model_preflight(
+                    conn, aid, agent=agent, result=res, now=now)
+    return results
+
+
+def check_agents_pooled(conn, data_dir, *, search_path=None,
+                        catalog=None, db_error=None):
+    """AC-C4 check ``agents.pooled`` (read-only safe): fails naming the
+    agent/account when any usable enabled catalog account is not enrolled
+    or belongs to no pool; disabled accounts pass with their reason shown."""
+    try:
+        cat = catalog or agent_catalog.load_catalog(data_dir=data_dir)
+    except agent_catalog.CatalogError as e:
+        return {
+            "name": "agents.pooled",
+            "status": "fail",
+            "reason": f"catalog-malformed: {_sanitize(str(e), redact=(data_dir,))}",
+            "usable_unpooled": [],
+            "disabled": [],
+            "unusable": [],
+            "pooled": [],
+        }
+    if conn is None:
+        return {
+            "name": "agents.pooled",
+            "status": "fail",
+            "reason": db_error or "db-unavailable",
+            "usable_unpooled": [],
+            "disabled": [],
+            "unusable": [],
+            "pooled": [],
+        }
+
+    enrolled_rows = {
+        r["account_id"]: bool(r["enabled"])
+        for r in conn.execute(
+            "SELECT account_id, enabled FROM accounts").fetchall()
+    }
+    pool_map: dict[str, list[str]] = {}
+    for r in conn.execute(
+            "SELECT account_id, pool_name FROM pools"
+            " ORDER BY account_id, pool_name").fetchall():
+        pool_map.setdefault(r["account_id"], []).append(r["pool_name"])
+
+    meta_map: dict[str, dict] = {}
+    if accounts._table_exists(conn, "account_catalog_meta"):
+        for r in conn.execute(
+                "SELECT account_id, signed_out, disabled_reason, owner_evidence"
+                " FROM account_catalog_meta").fetchall():
+            meta_map[r["account_id"]] = dict(r)
+
+    usable_unpooled = []
+    disabled = []
+    unusable = []
+    pooled = []
+
+    for agent, acct in cat.iter_accounts():
+        aid = acct.account_id
+        meta = meta_map.get(aid) or {}
+        usable, u_reason = agent_catalog.check_account_usability(
+            agent, acct, search_path=search_path)
+        if usable and meta.get("signed_out"):
+            usable = False
+            u_reason = "signed-out"
+
+        is_enrolled = aid in enrolled_rows
+        db_enabled = enrolled_rows.get(aid, acct.enabled)
+        has_evidence = bool(acct.owner_evidence or meta.get("owner_evidence"))
+        if is_enrolled:
+            eff_enabled = (db_enabled
+                           if (acct.enabled or has_evidence) else False)
+        else:
+            eff_enabled = acct.enabled
+
+        if not eff_enabled:
+            why = (acct.disabled_reason or meta.get("disabled_reason")
+                   or "disabled")
+            disabled.append({
+                "agent": agent.agent_id,
+                "account_id": aid,
+                "reason": why,
+                "enrolled": is_enrolled,
+            })
+            continue
+        if not usable:
+            unusable.append({
+                "agent": agent.agent_id,
+                "account_id": aid,
+                "reason": u_reason,
+                "status": f"unusable({u_reason})",
+            })
+            continue
+        if not is_enrolled:
+            usable_unpooled.append({
+                "agent": agent.agent_id,
+                "account_id": aid,
+                "reason": "not-enrolled",
+            })
+            continue
+        ac_pools = pool_map.get(aid, [])
+        if not ac_pools:
+            usable_unpooled.append({
+                "agent": agent.agent_id,
+                "account_id": aid,
+                "reason": "no-pool",
+            })
+            continue
+        pooled.append({
+            "agent": agent.agent_id,
+            "account_id": aid,
+            "pools": ac_pools,
+        })
+
+    disabled_note = (
+        "; disabled: " + ", ".join(
+            f"{d['agent']}/{d['account_id']} ({d['reason']})"
+            for d in disabled)
+        if disabled else ""
+    )
+    if usable_unpooled:
+        missing_txt = ", ".join(
+            f"{u['agent']}/{u['account_id']} ({u['reason']})"
+            for u in usable_unpooled)
+        return {
+            "name": "agents.pooled",
+            "status": "fail",
+            "reason": (f"usable catalog account(s) not enrolled/pooled: "
+                       f"{missing_txt}{disabled_note}"),
+            "usable_unpooled": usable_unpooled,
+            "disabled": disabled,
+            "unusable": unusable,
+            "pooled": pooled,
+        }
+    return {
+        "name": "agents.pooled",
+        "status": "pass",
+        "reason": (f"all {len(pooled)} usable catalog account(s) enrolled "
+                   f"and pooled{disabled_note}"),
+        "usable_unpooled": [],
+        "disabled": disabled,
+        "unusable": unusable,
+        "pooled": pooled,
+    }
+
+
 def run_readiness(conn, data_dir, *, canary=False,
                   acpx_path=None, ao_path=None, timeout_s=15,
                   canary_timeout_s=180,
                   canary_agent=DEFAULT_CANARY_AGENT,
-                  canary_model=DEFAULT_CANARY_MODEL, now=None):
+                  canary_model=DEFAULT_CANARY_MODEL, now=None,
+                  include_agents_pooled=False,
+                  preflight_models=True):
     """Probe every enrolled acpx/local account+backend grant and append
     one ``readiness.probe`` event per record. Returns the records."""
     if canary and canary_agent != DEFAULT_CANARY_AGENT:
@@ -689,6 +876,10 @@ def run_readiness(conn, data_dir, *, canary=False,
         raise ScopePilotError(
             "canary model must be a subscription opencode-go/* model; "
             "paid opencode/* Zen models are not allowed")
+    preflight_results = (
+        preflight_catalog_models(conn, data_dir, timeout_s=timeout_s, now=now)
+        if preflight_models else {}
+    )
     combos = _combos(conn)
     records = []
     if combos:
@@ -748,14 +939,29 @@ def run_readiness(conn, data_dir, *, canary=False,
                     st = _local_status(row["launcher"])
                     rec["diagnostics"]["launcher"] = st
                     rec["backend_ready"] = st["ready"]
+                pf = preflight_results.get(row["account_id"])
+                if pf is not None:
+                    rec["diagnostics"]["model_preflight"] = {
+                        "status": pf.get("status"),
+                        "unavailable": pf.get("unavailable", []),
+                        "unknown": pf.get("unknown", []),
+                        "error": pf.get("error"),
+                    }
+                    if pf.get("status") == "signed-out":
+                        rec["backend_ready"] = False
             except Exception as e:
                 rec["backend_ready"] = False
                 rec["diagnostics"]["probe_error"] = _sanitize(str(e))
             records.append(rec)
+    pooled_check = check_agents_pooled(conn, data_dir)
     with tx(conn):
         for rec in records:
             record_event(conn, "readiness.probe", "coordinator",
                          payload=json.dumps(rec, sort_keys=True), now=now)
+        record_event(conn, "readiness.agents_pooled", "coordinator",
+                     payload=json.dumps(pooled_check, sort_keys=True), now=now)
+    if include_agents_pooled:
+        return records + [pooled_check]
     return records
 
 
@@ -1135,8 +1341,13 @@ def _prod_ao_adapter(data_dir, project_id):
     return _prod_check(name, "fail", f"ao-adapter-{word}")
 
 
+def _prod_agents_pooled(conn, data_dir, db_error=None):
+    res = check_agents_pooled(conn, data_dir, db_error=db_error)
+    return _prod_check(res["name"], res["status"], res["reason"])
+
+
 def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
-                             db_error=None):
+                             db_error=None, include_agents_pooled=False):
     """AC-P1: the ``readiness --production`` gate. Returns the named
     check list in fixed order; each entry is
     {"name", "status", "pass"|"fail"|"skipped"|"info", "reason"}.
@@ -1157,6 +1368,10 @@ def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
          lambda: _prod_project_mode(conn, project_id, db_error)),
         ("ao_adapter", lambda: _prod_ao_adapter(data_dir, project_id)),
     ]
+    if include_agents_pooled:
+        checks.append(
+            ("agents.pooled",
+             lambda: _prod_agents_pooled(conn, data_dir, db_error)))
     results = []
     for name, fn in checks:
         try:
@@ -1236,7 +1451,8 @@ def _open_ro(data_dir, stability=None):
     return conn, None
 
 
-def run_production_gate(data_dir, *, project_id=None, now=None):
+def run_production_gate(data_dir, *, project_id=None, now=None,
+                        include_agents_pooled=False):
     """The ``readiness --production`` CLI entry point. Reads the DB
     through a strictly read-only ``mode=ro&immutable=1`` open — no temp
     copies, no sidecar writes, nothing created anywhere — and returns
@@ -1252,7 +1468,8 @@ def run_production_gate(data_dir, *, project_id=None, now=None):
     try:
         results = run_production_readiness(
             conn, data_dir, project_id=project_id, now=now,
-            db_error=db_error)
+            db_error=db_error,
+            include_agents_pooled=include_agents_pooled)
         if conn is not None:
             after, stability_error = _db_stability_snapshot(data_dir)
             if stability_error or after != stability.get("before"):
@@ -1260,7 +1477,8 @@ def run_production_gate(data_dir, *, project_id=None, now=None):
                           "rerun")
                 for result in results:
                     db_backed = result["name"] in (
-                        "backup_recent", "worker_slots", "accounts") \
+                        "backup_recent", "worker_slots", "accounts",
+                        "agents.pooled") \
                         or (result["name"] == "project_mode" and project_id)
                     if db_backed:
                         result["status"] = "fail"

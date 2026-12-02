@@ -2,12 +2,12 @@
 
 - AC-I1: MIGRATIONS keeps the M6 line at versions 1-9 byte-identical
   and carries the M9 ao_spawn_lock lineage (its v6-v11) renumbered to
-  v10-v15 with unchanged SQL; the smoke test expects 1..15.
+  v10-v15 with unchanged SQL; SCHEMA_V16 is additive and the target is 1..16.
 - AC-I2: `run start` passes policy=policy.load_policy(args.policy)
   into dispatch_pass and the result still carries ao_unaccounted —
   exercised here through the real CLI against the fake `ao`.
-- AC-I4: a fresh database migrates to v15, and a database built by the
-  M6 line's migrate() at v9 upgrades to v15 with its rows intact.
+- AC-I4: a fresh database migrates to v16, and a database built by the
+  M6 line's migrate() at v9 upgrades to v16 with its rows intact.
 - AC-I5: a database recorded under the pre-merge M9 numbering
   (ao_spawn_lock present, max recorded version <= 11, reports table
   absent) makes migrate() fail with a clear error and no write.
@@ -127,10 +127,10 @@ def fake_ao(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
-def test_ac_i1_migrations_keys_1_to_15_combined_lineage():
+def test_ac_i1_migrations_keys_1_to_16_combined_lineage():
     """AC-I1: versions 1-9 are the M6 line; the ao_spawn_lock lineage
     sits at 10-15."""
-    assert sorted(db.MIGRATIONS) == list(range(1, 16))
+    assert sorted(db.MIGRATIONS) == list(range(1, 17))
     # M6-line migrations keep their versions:
     assert "spend_limit_usd" in db.MIGRATIONS[6]
     assert "last_attempt_at" in db.MIGRATIONS[7]
@@ -144,16 +144,17 @@ def test_ac_i1_migrations_keys_1_to_15_combined_lineage():
     assert "created_at" in db.MIGRATIONS[13]
     assert "observed_boot_id" in db.MIGRATIONS[14]
     assert "flock_ino" in db.MIGRATIONS[15]
+    assert "CREATE TABLE lessons" in db.MIGRATIONS[16]
 
 
 @pytest.mark.unit
-def test_ac_i4_fresh_database_migrates_to_v15(tmp_path):
-    """AC-I4 (fresh): an empty data dir migrates 1..15 in one pass and
+def test_ac_i4_fresh_database_migrates_to_v16(tmp_path):
+    """AC-I4 (fresh): an empty data dir migrates 1..16 in one pass and
     both lineages' tables exist."""
     conn = connect(str(tmp_path / "data"))
-    assert migrate(conn, FakeClock()) == list(range(1, 16))
+    assert migrate(conn, FakeClock()) == list(range(1, 17))
     assert migrate(conn, FakeClock()) == []  # idempotent
-    assert _versions(conn) == list(range(1, 16))
+    assert _versions(conn) == list(range(1, 17))
     tables = _tables(conn)
     # M6-line tables:
     for t in ("notifications", "reports", "holds"):
@@ -172,8 +173,8 @@ def test_ac_i4_fresh_database_migrates_to_v15(tmp_path):
 @pytest.mark.unit
 def test_ac_i4_m6_v9_database_upgrades_rows_intact(tmp_path):
     """AC-I4/AC-T1 (upgrade): a database the M6 line's OWN migrate()
-    brought to v9 — _bind_legacy_holds and all — upgrades to v15,
-    appending only the ao lineage, with its rows intact."""
+    brought to v9 — _bind_legacy_holds and all — upgrades to v16,
+    appending the ao lineage and SCHEMA_V16, with its rows intact."""
     conn = connect(str(tmp_path / "data"))
     m6db = _m6_db()
     # the genuine M6 migrate() builds the v9 fixture (AC-T1): versions
@@ -200,8 +201,8 @@ def test_ac_i4_m6_v9_database_upgrades_rows_intact(tmp_path):
         " VALUES ('p1', 't1', 1, 't1:1', 1, 't0')")
     assert _versions(conn) == list(range(1, 10))
 
-    assert migrate(conn, FakeClock()) == [10, 11, 12, 13, 14, 15]
-    assert _versions(conn) == list(range(1, 16))
+    assert migrate(conn, FakeClock()) == [10, 11, 12, 13, 14, 15, 16]
+    assert _versions(conn) == list(range(1, 17))
     assert "ao_spawn_lock" in _tables(conn)
     # rows intact
     assert conn.execute(

@@ -137,6 +137,7 @@ from .scheduler import (DEFAULT_DISPATCH_MODEL, _account_active,
                         _bump_task_fence, _ensure_quarantined_slots,
                         _orphaned_mark_prior, _release_and_finish,
                         _recycle_task_if_unclaimed, packet_digest,
+                        record_attempt_end,
                         release_slots, stop_attempt)
 
 # Harness -> AO subscription provider for `ao spawn --account`
@@ -1600,7 +1601,8 @@ def ensure_no_live_session(conn, attempt_id, *, now=None):
         f"refused; resolve it with `scopepilot ao resolve {attempt_id}`")
 
 
-def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
+def stop_session(conn, attempt_id, *, now=None, final_state="stopped",
+                 runner=None, diagnostics=None):
     """The recorded-session stop contract (D-44): for an AO attempt
     with a recorded session id, ``ao session kill`` must run and
     ``ao session ls`` must confirm the session gone BEFORE the
@@ -1619,7 +1621,8 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
         raise NotFound(f"attempt {attempt_id}")
     if att["backend"] != "ao":
         return stop_attempt(conn, attempt_id, now=now,
-                            final_state=final_state)
+                            final_state=final_state, runner=runner,
+                            diagnostics=diagnostics)
     if att["external_handle"] is None:
         # F7/F15/D-58: any NULL-handle AO attempt routes through the
         # unresolved-spawn contract first — a claimed attempt is
@@ -1630,7 +1633,8 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
         # inside and keep their normal stop semantics.
         ensure_no_live_session(conn, attempt_id, now=now)
         return stop_attempt(conn, attempt_id, now=now,
-                            final_state=final_state)
+                            final_state=final_state, runner=runner,
+                            diagnostics=diagnostics)
     ensure_session_dead(conn, attempt_id, now=now)
     if att["state"] in _TERMINAL_ATTEMPT_STATES:
         return  # already terminal; the leaked session was killed above
@@ -1646,7 +1650,8 @@ def stop_session(conn, attempt_id, *, now=None, final_state="stopped"):
             # holds the fence (mirrors scheduler.stop_attempt)
             _bump_task_fence(
                 conn, att["task_id"], att["task_revision"], now)
-        _release_and_finish(conn, attempt_id, final_state, now)
+        _release_and_finish(conn, attempt_id, final_state, now,
+                            runner=runner, diagnostics=diagnostics)
         _recycle_task_if_unclaimed(
             conn, att["task_id"], att["task_revision"], attempt_id)
         record_event(
@@ -2048,6 +2053,7 @@ def _resolve_none(conn, att, attempt_id, sessions, now):
             # mirrors stop_attempt
             _bump_task_fence(
                 conn, att["task_id"], att["task_revision"], now)
+        record_attempt_end(conn, attempt_id, now=now)
         conn.execute(
             "UPDATE attempts SET state='stopped', updated_at=?"
             " WHERE attempt_id=?", (str(now), attempt_id))

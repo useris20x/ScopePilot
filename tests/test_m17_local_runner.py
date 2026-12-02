@@ -13,7 +13,7 @@ import pytest
 
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.runners import LocalRunner
-from helpers import attempt_row, exact, make_task
+from helpers import attempt_row, exact, make_task, isolated_local_packet
 
 BWRAP = shutil.which("bwrap")
 PYTHON = "/usr/bin/python3"
@@ -77,7 +77,7 @@ def test_ac_l1_unit_cwd_key_present_invalid_refuses_before_spawn(
         cwd = bad
 
     with pytest.raises(RuntimeError, match="cwd"):
-        runner.start(_packet(attempt_id="att-bad-cwd", cwd=cwd))
+        runner.start(isolated_local_packet(tmp_path, _packet(attempt_id="att-bad-cwd", cwd=cwd)))
     assert spawned == []
     assert not runner._intents.exists("att-bad-cwd")
     assert runner.probe("att-bad-cwd") == "never"
@@ -92,9 +92,11 @@ def test_ac_l1_unit_absent_cwd_key_preserves_legacy_launch(tmp_path):
     packet = _packet(attempt_id="att-no-cwd",
                      launcher="/bin/sh -c 'echo no-cwd-ran'")
     packet.pop("cwd", None)
-    handle = runner.start(packet)
-    assert _wait_exited(runner, handle)
-    assert "no-cwd-ran" in (tmp_path / "logs" / "att-no-cwd.log").read_text()
+    # D-254: legacy packets lacking isolation fields fail before spawn.
+    with pytest.raises(RuntimeError, match="missing required sandbox isolation"):
+        runner.start(packet)
+    assert not runner._intents.exists("att-no-cwd")
+    assert runner._load()["handles"] == {}
 
 
 @pytest.mark.unit
@@ -107,8 +109,8 @@ def test_ac_l1_unit_blank_launcher_refuses_before_spawn(tmp_path, monkeypatch):
     runner._save({"handles": {}})
 
     with pytest.raises(RuntimeError, match="no launcher"):
-        runner.start(_packet(attempt_id="att-blank-launcher",
-                             launcher="   "))
+        runner.start(isolated_local_packet(tmp_path, _packet(attempt_id="att-blank-launcher",
+                             launcher="   ")))
     assert spawned == []
     assert not runner._intents.exists("att-blank-launcher")
     assert runner.probe("att-blank-launcher") == "never"
@@ -120,11 +122,13 @@ def test_ac_l1_unit_missing_bwrap_refuses_before_spawn(tmp_path, monkeypatch):
     pre-spawn refusal with the AC-S3 intent discharged."""
     spawned = _no_spawn(monkeypatch)
     _hide_bwrap(monkeypatch)
+    real_isfile = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda p: False if str(p) in ("/usr/bin/bwrap", "/bin/bwrap") else real_isfile(p))
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner._save({"handles": {}})
 
     with pytest.raises(RuntimeError, match="bwrap"):
-        runner.start(_packet(attempt_id="att-no-bwrap"))
+        runner.start(isolated_local_packet(tmp_path, _packet(attempt_id="att-no-bwrap")))
     assert spawned == []
     assert not runner._intents.exists("att-no-bwrap")
     assert runner.probe("att-no-bwrap") == "never"
@@ -140,9 +144,9 @@ def test_ac_l1_unit_sandbox_override_records_attempt_event(
     monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
     runner = LocalRunner(os.path.join(env.data_dir, "local-runner.json"))
 
-    handle = runner.start(_packet(
+    handle = runner.start(isolated_local_packet(env.tmp_path, _packet(
         attempt_id="att-override", project_id="p1",
-        launcher="/bin/sh -c 'echo override-ran'"))
+        launcher="/bin/sh -c 'echo override-ran'")))
     assert _wait_exited(runner, handle)
     rows = env.conn.execute(
         "SELECT kind, actor, project_id, attempt_id, payload FROM events"
@@ -162,9 +166,9 @@ def test_ac_l3_unit_worker_output_log_permissions(tmp_path):
     """AC-L3: stdout and stderr share data_dir/logs/<attempt>.log; the
     log directory is 0700 and the file is created/kept 0600."""
     runner = LocalRunner(str(tmp_path / "local.json"))
-    handle = runner.start(_packet(
+    handle = runner.start(isolated_local_packet(tmp_path, _packet(
         attempt_id="att-log",
-        launcher="/bin/sh -c 'echo stdout-line; echo stderr-line >&2'"))
+        launcher="/bin/sh -c 'echo stdout-line; echo stderr-line >&2'")))
     assert _wait_exited(runner, handle)
 
     logdir = tmp_path / "logs"
@@ -221,11 +225,11 @@ with open({result_name!r}, "w") as f:
     json.dump(result, f, sort_keys=True)
 ''')
     runner = LocalRunner(str(tmp_path / "local.json"))
-    handle = runner.start(_packet(
+    handle = runner.start(isolated_local_packet(tmp_path, _packet(
         attempt_id="att-bwrap-behavior", cwd=str(workdir),
         inbox=str(inbox), sandbox_ro_paths=[str(ro)],
         sandbox_rw_paths=[str(rw)],
-        launcher=f"{PYTHON} probe.py"))
+        launcher=f"{PYTHON} probe.py")))
     assert _wait_exited(runner, handle), "sandboxed probe did not exit"
 
     result_path = workdir / result_name
@@ -292,6 +296,7 @@ def _start_in_short_lived_coordinator(tmp_path, state_path, coordinator,
     (workdir / "worker.py").write_text(_LIFECYCLE_WORKER)
     packet = _packet(attempt_id=attempt_id, cwd=str(workdir),
                      launcher=f"{PYTHON} worker.py")
+    packet = isolated_local_packet(tmp_path, packet)
     packet_path = tmp_path / f"packet-{attempt_id}.json"
     packet_path.write_text(json.dumps(packet))
     handle_path = tmp_path / f"handle-{attempt_id}"

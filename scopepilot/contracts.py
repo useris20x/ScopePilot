@@ -2,6 +2,7 @@ import json
 
 from .db import record_event
 from .errors import Conflict, NotFound
+from .threats import parse_threat_ids
 
 
 def validate_dependencies(conn, project_id, task_id, deps: list[str]):
@@ -37,7 +38,8 @@ def validate_dependencies(conn, project_id, task_id, deps: list[str]):
 def add_task(conn, *, task_id, task_revision, project_id, goal_revision,
              milestone_revision, outcome_id, role, backend, account_selector,
              base_sha=None, allowed_paths=None, mandatory_checks=None,
-             dependencies=None, criterion_ids=None, now=None):
+             dependencies=None, criterion_ids=None, risk=None, threats=None,
+             now=None):
     if not outcome_id:
         raise Conflict(f"{task_id}: no outcome or dependency mapping")
     deps = dependencies or []
@@ -48,17 +50,19 @@ def add_task(conn, *, task_id, task_revision, project_id, goal_revision,
             (project_id,)).fetchone()
         if project is not None:
             base_sha = project["base_sha"]
+    threat_ids = [] if threats is None else parse_threat_ids(threats)
     conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"
         " allowed_paths, mandatory_checks, dependencies, criterion_ids,"
-        " account_selector, status, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'proposed',?)",
+        " account_selector, risk, threats, status, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'proposed',?)",
         (task_id, task_revision, project_id, goal_revision,
          milestone_revision, outcome_id, role, backend, base_sha,
          json.dumps(allowed_paths or []), json.dumps(mandatory_checks or []),
          json.dumps(deps), json.dumps(criterion_ids or []),
-         json.dumps(account_selector), str(now)))
+         json.dumps(account_selector), risk if risk is not None else "normal",
+         json.dumps(threat_ids), str(now)))
     record_event(conn, "task.proposed", "architect",
                  project_id=project_id,
                  payload=json.dumps({"task_id": task_id,
@@ -109,12 +113,14 @@ def revise_task(conn, task_id, *, project_id, now=None, **changes):
     new_rev = old["task_revision"] + 1
     cols = dict(old)
     cols.update({k: v for k, v in changes.items() if k in cols})
+    threats = (parse_threat_ids(changes["threats"])
+               if "threats" in changes else json.loads(old["threats"]))
     conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"
         " allowed_paths, mandatory_checks, dependencies, criterion_ids,"
-        " account_selector, risk, status, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'proposed',?)",
+        " account_selector, risk, threats, status, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'proposed',?)",
         (task_id, new_rev, project_id, cols["goal_revision"],
          cols["milestone_revision"], cols["outcome_id"], cols["role"],
          cols["backend"], changes.get("base_sha", cols["base_sha"]),
@@ -126,7 +132,8 @@ def revise_task(conn, task_id, *, project_id, now=None, **changes):
                                 json.loads(cols["dependencies"]))),
          json.dumps(changes.get("criterion_ids",
                                 json.loads(cols["criterion_ids"]))),
-         cols["account_selector"], cols["risk"], str(now)))
+         cols["account_selector"], cols["risk"], json.dumps(threats),
+         str(now)))
     record_event(conn, "task.revised", "architect", project_id=project_id,
                  payload=json.dumps({"task_id": task_id,
                                      "revision": new_rev}), now=now)

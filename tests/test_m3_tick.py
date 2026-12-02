@@ -38,7 +38,7 @@ def do_tick(env, policy=None, **kw):
                 policy=policy or load_policy(), **kw)
 
 
-def finish(env, att, output, log=None):
+def finish(env, att, output, log=None, exit_code=None):
     """The adapter finished: outcome 'completed' with output (and an
     optional backend log) recorded on the handle — the seam where a real
     backend hands text to the coordinator."""
@@ -47,6 +47,8 @@ def finish(env, att, output, log=None):
     state["handles"][handle].update(status="finished", output=output)
     if log is not None:
         state["handles"][handle]["log"] = log
+    if exit_code is not None:
+        state["handles"][handle]["exit_code"] = exit_code
     env.runner._save(state)
     assert env.runner.collect(handle)["outcome"] == "completed"
 
@@ -201,7 +203,7 @@ def test_ac1_quota_loss_cools_account_and_fails_over_spares_budget(env):
     att = attempt_row(env, r1.dispatched["launched"][0])
     assert att["account_id"] == "acc-a"
 
-    finish(env, att, "", log="HTTP 429 rate limit exceeded")
+    finish(env, att, "", log="HTTP 429 rate limit exceeded", exit_code=1)
     r2 = do_tick(env)
 
     row = env.conn.execute(
@@ -232,7 +234,7 @@ def test_ac1_auth_loss_marks_account_expired(env):
     worker_pool(env)
     make_task(env, "t1", selector=pool("workers"))
     att = attempt_row(env, do_tick(env).dispatched["launched"][0])
-    finish(env, att, "", log="401 unauthorized")
+    finish(env, att, "", log="401 unauthorized", exit_code=1)
     r = do_tick(env)
     health = env.conn.execute(
         "SELECT health FROM accounts WHERE account_id='acc-a'"
@@ -253,7 +255,7 @@ def test_ac1_bad_output_counts_budget_and_exhausts_pool(env):
 
     tried = []
     for _ in range(3):
-        finish(env, att, "no json here", log="attempt exited")
+        finish(env, att, "no json here", log="attempt exited", exit_code=1)
         r = do_tick(env)
         tried.append(att["account_id"])
         att = (attempt_row(env, r.dispatched["launched"][0])

@@ -2163,7 +2163,8 @@ def test_ac_s1_unit_pre_submit_fence_and_same_submitted_attempt_stop(
         r.cancel = _spy_cancel
         return r
 
-    monkeypatch.setattr(scheduler, "LocalRunner", stop_runner_factory)
+    from scopepilot import cli as cli_module
+    monkeypatch.setattr(cli_module, "_attempt_runner", lambda conn, aid, runners: local_runner)
 
     make_account(env, "acct-pre", grants=[("p1", "worker", "local")])
     make_account(env, "acct-post", grants=[("p1", "worker", "local")])
@@ -2393,7 +2394,6 @@ def test_ac_live_unit_w3_early_provider_exit_fails_closed(
     state_holder["runner"] = runner_instance
     monkeypatch.setattr(sys.modules[__name__], "LocalRunner", lambda p: runner_instance)
     monkeypatch.setattr(sp_runners, "LocalRunner", lambda p: runner_instance)
-    monkeypatch.setattr(scheduler, "LocalRunner", lambda p: runner_instance)
     monkeypatch.setattr(sp_cli, "_all_runners",
                         lambda args: {"fake": runner_instance, "local": runner_instance})
 
@@ -2512,13 +2512,14 @@ with open({str(res_path)!r}, "w") as f: json.dump(out, f)
 """)
 
     runner = LocalRunner(str(data / "local-runner.json"))
-    handle = runner.start({
+    from helpers import isolated_local_packet
+    handle = runner.start(isolated_local_packet(tmp_path, {
         "attempt_id": "att-d201", "task_id": "t-d201", "task_revision": 1,
         "project_id": "canary", "base_sha": "0" * 40, "allowed_paths": [],
         "cwd": str(workdir), "inbox": str(inbox),
         "sandbox_ro_paths": ro, "sandbox_rw_paths": rw,
         "launcher": f"{_WORKER_PYTHON} {probe}",
-    })
+    }))
     try:
         assert _wait_for_path(str(res_path), timeout=15)
         deadline = time.monotonic() + 10

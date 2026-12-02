@@ -20,6 +20,8 @@ import time
 
 import pytest
 
+from helpers import isolated_local_packet
+
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.runners import (LocalRunner, _TreeEvidence, _owned_pid,
@@ -751,8 +753,8 @@ def test_m19_f3_unit_rejects_relative_path_entry(tmp_path, monkeypatch):
     runner = LocalRunner(str(tmp_path / "local.json"))
 
     with pytest.raises(RuntimeError, match="relative or empty"):
-        runner.start({"attempt_id": "att-f3-relpath", "task_id": "t",
-                      "task_revision": 1, "launcher": "true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-relpath", "task_id": "t",
+                      "task_revision": 1, "launcher": "true"}))
 
     assert runner._load()["handles"] == {}
 
@@ -765,8 +767,8 @@ def test_m19_f3_unit_rejects_empty_path_entry(tmp_path, monkeypatch):
     runner = LocalRunner(str(tmp_path / "local.json"))
 
     with pytest.raises(RuntimeError, match="relative or empty"):
-        runner.start({"attempt_id": "att-f3-emptypath", "task_id": "t",
-                      "task_revision": 1, "launcher": "true"})
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-emptypath", "task_id": "t",
+                      "task_revision": 1, "launcher": "true"}))
 
     assert runner._load()["handles"] == {}
 
@@ -782,9 +784,9 @@ def test_m19_f3_unit_rejects_worker_writable_path_entry(tmp_path, monkeypatch):
     runner = LocalRunner(str(tmp_path / "local.json"))
 
     with pytest.raises(RuntimeError, match="worker-writable"):
-        runner.start({"attempt_id": "att-f3-writablepath", "task_id": "t",
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-writablepath", "task_id": "t",
                       "task_revision": 1, "cwd": str(workdir),
-                      "launcher": "true"})
+                      "launcher": "true"}))
 
     assert runner._load()["handles"] == {}
 
@@ -812,9 +814,9 @@ def test_m19_f3_integration_relative_path_entry_rejected_before_worker_spawn(
     runner = LocalRunner(str(tmp_path / "local-relpath.json"))
 
     with pytest.raises(RuntimeError, match="relative or empty"):
-        runner.start({"attempt_id": "att-f3-relpath-real", "task_id": "t",
+        runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-relpath-real", "task_id": "t",
                       "task_revision": 1, "cwd": str(workdir),
-                      "launcher": "tool"})
+                      "launcher": "tool"}))
 
     time.sleep(0.05)
     assert not (workdir / "f3-path-result").exists()
@@ -876,8 +878,8 @@ def test_m19_f3_unit_path_resolution_binds_absolute_executable(
     _fake_spawn(monkeypatch, spawned, tmp_path, "att-f3-pathbind")
     runner = LocalRunner(str(tmp_path / "local.json"))
 
-    handle = runner.start({"attempt_id": "att-f3-pathbind", "task_id": "t",
-                           "task_revision": 1, "launcher": "tool"})
+    handle = runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-pathbind", "task_id": "t",
+                           "task_revision": 1, "launcher": "tool"}))
 
     sep = spawned["argv"].index("--")
     assert os.path.basename(spawned["argv"][0]) == "systemd-run"
@@ -906,9 +908,9 @@ def test_m19_f3_unit_relative_executable_resolved_before_worker_cwd(
     _fake_spawn(monkeypatch, spawned, tmp_path, "att-f3-relexe")
     runner = LocalRunner(str(tmp_path / "local.json"))
 
-    handle = runner.start({"attempt_id": "att-f3-relexe", "task_id": "t",
+    handle = runner.start(isolated_local_packet(tmp_path, {"attempt_id": "att-f3-relexe", "task_id": "t",
                            "task_revision": 1, "cwd": str(workdir),
-                           "launcher": "./tool"})
+                           "launcher": "./tool"}))
 
     sep = spawned["argv"].index("--")
     assert os.path.basename(spawned["argv"][0]) == "systemd-run"
@@ -946,10 +948,10 @@ def test_m19_f3_integration_relative_launcher_executes_validated_absolute_file(
     monkeypatch.chdir(launchroot)
     runner = LocalRunner(str(tmp_path / f"local-{sandboxed}.json"))
 
-    runner.start({"attempt_id": f"att-f3-real-{sandboxed}",
+    runner.start(isolated_local_packet(tmp_path, {"attempt_id": f"att-f3-real-{sandboxed}",
                   "task_id": "t", "task_revision": 1,
                   "cwd": str(workdir), "launcher": "./tool",
-                  "sandbox_ro_paths": [str(launchroot)]})
+                  "sandbox_ro_paths": [str(launchroot)]}))
 
     result = workdir / "f3-result"
     _wait_for(str(result))

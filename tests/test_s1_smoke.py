@@ -14,11 +14,11 @@ def test_s1_migrations_twice_and_permissions(tmp_path):
     data_dir = str(tmp_path / "data")
     conn = connect(data_dir)
     clock = FakeClock()
-    assert migrate(conn, clock) == list(range(1, 16))
+    assert migrate(conn, clock) == list(range(1, 17))
     assert migrate(conn, clock) == []          # idempotent second run
     versions = [r[0] for r in conn.execute(
         "SELECT version FROM schema_migrations")]
-    assert versions == list(range(1, 16))
+    assert versions == list(range(1, 17))
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     for expected in ("projects", "accounts", "account_grants", "pools",

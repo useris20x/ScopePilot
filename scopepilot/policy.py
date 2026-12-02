@@ -17,9 +17,10 @@ from __future__ import annotations
 import json
 import math
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import agent_catalog
 from .errors import ScopePilotError
 
 
@@ -90,6 +91,51 @@ def _num(v):
         and math.isfinite(v)
 
 
+def _parse_fallback_entries(role, value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise PolicyError(f"roles.{role}.fallback: must be a list")
+    out = []
+    for i, entry in enumerate(value):
+        path = f"roles.{role}.fallback.{i}"
+        if not isinstance(entry, dict):
+            raise PolicyError(f"{path}: must be a table")
+        model = entry.get("model")
+        if model is not None and (not isinstance(model, str) or not model):
+            raise PolicyError(f"{path}.model: must be a non-empty string")
+        est = entry.get("est_usd")
+        if est is not None and (not _num(est) or est < 0):
+            raise PolicyError(f"{path}.est_usd: must be a non-negative number")
+        extras = {}
+        if model is not None:
+            extras["model"] = model
+        if est is not None:
+            extras["est_usd"] = est
+        mode = entry.get("mode")
+        if mode == "pool":
+            for k in entry:
+                if k not in ("mode", "name", "model", "est_usd"):
+                    raise PolicyError(f"{path}.{k}: unknown key")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise PolicyError(f"{path}.name: pool mode requires a non-empty pool name")
+            out.append({"mode": "pool", "name": name, **extras})
+        elif mode == "exact":
+            for k in entry:
+                if k not in ("mode", "account", "id", "model", "est_usd"):
+                    raise PolicyError(f"{path}.{k}: unknown key")
+            if ("account" in entry) == ("id" in entry):
+                raise PolicyError(f"{path}.account: exact mode requires exactly one of 'account' or 'id'")
+            val = entry.get("account", entry.get("id"))
+            if not isinstance(val, str) or not val:
+                raise PolicyError(f"{path}.account: exact mode requires a non-empty account id")
+            out.append({"mode": "exact", "id": val, "account": val, **extras})
+        else:
+            raise PolicyError(f"{path}.mode: must be 'pool' or 'exact'")
+    return out
+
+
 def _parse_roles(table):
     if not isinstance(table, dict) or not table:
         raise PolicyError("roles: required non-empty table")
@@ -117,7 +163,7 @@ def _parse_roles(table):
             extras["est_usd"] = est
         if mode == "pool":
             for k in entry:
-                if k not in ("mode", "name", "model", "est_usd"):
+                if k not in ("mode", "name", "model", "est_usd", "fallback"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             name = entry.get("name")
             if not isinstance(name, str) or not name:
@@ -128,7 +174,7 @@ def _parse_roles(table):
         elif mode == "exact":
             for k in entry:
                 if k not in ("mode", "account", "id", "model",
-                             "est_usd"):
+                             "est_usd", "fallback"):
                     raise PolicyError(f"roles.{role}.{k}: unknown key")
             if ("account" in entry) == ("id" in entry):
                 raise PolicyError(
@@ -144,6 +190,9 @@ def _parse_roles(table):
         else:
             raise PolicyError(
                 f"roles.{role}.mode: must be 'pool' or 'exact'")
+        fallback = _parse_fallback_entries(role, entry.get("fallback"))
+        if fallback is not None:
+            roles[role]["fallback"] = fallback
     return roles
 
 
@@ -256,10 +305,72 @@ def _parse_projects(table):
     return projects
 
 
-def load_policy(path=None):
+_CATALOG_ROLE_ROUTES = {
+    "worker": {"mode": "pool", "name": "pool:worker"},
+    "critic": {"mode": "pool", "name": "pool:critic"},
+    "lead": {
+        "mode": "pool",
+        "name": "pool:lead",
+        "fallback": [
+            {"mode": "pool", "name": "pool:go"},
+            {"mode": "pool", "name": "pool:devin"},
+        ],
+    },
+    "pm": {
+        "mode": "pool",
+        "name": "pool:lead",
+        "fallback": [
+            {"mode": "pool", "name": "pool:go"},
+            {"mode": "pool", "name": "pool:devin"},
+        ],
+    },
+}
+
+_CATALOG_TIERS = {"A": "pool:critic", "B": "pool:critic", "C": None}
+
+
+def _merge_catalog_models(models: dict[str, ModelPolicy],
+                          catalog: agent_catalog.AgentCatalog
+                          ) -> dict[str, ModelPolicy]:
+    merged = dict(models)
+    for mid, paid in catalog.model_policies().items():
+        if mid not in merged or (paid and not merged[mid].paid):
+            merged[mid] = ModelPolicy(paid=paid)
+    return merged
+
+
+def _apply_catalog_pools(pol: Policy,
+                         catalog: agent_catalog.AgentCatalog) -> Policy:
+    roles = {k: dict(v) for k, v in pol.roles.items()}
+    for role, route_cfg in _CATALOG_ROLE_ROUTES.items():
+        copied = dict(route_cfg)
+        if "fallback" in copied:
+            copied["fallback"] = [dict(x) for x in copied["fallback"]]
+        roles[role] = copied
+    tiers = dict(_CATALOG_TIERS)
+    caps = {k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in pol.caps.items()}
+    agent_caps = dict(caps.get("agents") or {})
+    for agent_id, spec in catalog.agents.items():
+        agent_caps.setdefault(agent_id, spec.capacity)
+    caps["agents"] = agent_caps
+    pool_caps = dict(caps.get("pools") or {})
+    pool_caps.setdefault("pool:worker", 4)
+    pool_caps.setdefault("pool:critic", 2)
+    caps["pools"] = pool_caps
+    models = _merge_catalog_models(pol.models, catalog)
+    return replace(pol, roles=roles, tiers=tiers, caps=caps, models=models)
+
+
+def load_policy(path=None, *, catalog_pools=None, data_dir=None):
     """Load and strictly validate a policy TOML file.
 
-    path=None loads the packaged default scopepilot/templates/policy.toml.
+    path=None loads the packaged default scopepilot/templates/policy.toml,
+    merges catalog model billing flags into ``models``, and enables the
+    AC-C5 catalog role pools (``pool:worker``, ``pool:critic``,
+    ``pool:lead`` with ``pool:go``/``pool:devin`` quota fallback) unless
+    ``catalog_pools=False``. Passing an explicit ``path`` preserves that
+    custom policy's own routes/tiers/models unless ``catalog_pools=True``.
     Raises PolicyError on unreadable files, TOML syntax errors, unknown
     keys and invalid values, naming the dotted key path.
     """
@@ -285,15 +396,29 @@ def load_policy(path=None):
     if missing:
         raise PolicyError(f"{missing[0]}: required table missing")
 
-    return Policy(
+    models = _parse_models(data["models"])
+    pol = Policy(
         roles=_parse_roles(data["roles"]),
         tiers=_parse_tiers(data["tiers"]),
         caps=_parse_caps(data.get("caps", {})),
         deadlines=_parse_deadlines(data.get("deadlines", {})),
         spend_limit_usd=spend,
-        models=_parse_models(data["models"]),
+        models=models,
         projects=_parse_projects(data.get("projects", {})),
     )
+    use_catalog_pools = ((path is None) if catalog_pools is None
+                         else bool(catalog_pools))
+    if path is None or use_catalog_pools:
+        catalog = agent_catalog.load_catalog(data_dir=data_dir)
+        if use_catalog_pools:
+            return _apply_catalog_pools(pol, catalog)
+        return replace(pol, models=_merge_catalog_models(pol.models, catalog))
+    return pol
+
+
+def load_catalog_policy(path=None, *, data_dir=None):
+    """Load policy with AC-C5 catalog pool routing enabled."""
+    return load_policy(path, catalog_pools=True, data_dir=data_dir)
 
 
 _PROJECT_MODES = frozenset({"live", "shadow"})
@@ -318,7 +443,10 @@ def route(policy, role):
     """Return a copy of the account selector configured for role."""
     if role not in policy.roles:
         raise PolicyError(f"roles.{role}: unknown role")
-    return dict(policy.roles[role])
+    routed = dict(policy.roles[role])
+    if "fallback" in routed:
+        routed["fallback"] = [dict(x) for x in routed["fallback"]]
+    return routed
 
 
 def critic_pool(policy, tier):
@@ -424,3 +552,29 @@ def check_spend(policy, model, projected_usd=0.0, spent_usd=0.0, *,
         raise SpendRefused(
             f"paid model {model!r} exhausted spend_limit_usd"
             f" {limit}")
+
+
+def check_model_spend(policy, model, *, agent_id=None, catalog=None,
+                      data_dir=None, projected_usd=0.0, spent_usd=0.0,
+                      project_id=None, default_model=None):
+    """Per-agent spend check honoring catalog ``paid=true`` flags even when
+    another enabled agent shares the same model name (e.g. ``auto`` on
+    copilot vs kiro, or ``mimo-v2.6-pro`` on go vs mimo-code)."""
+    eff_policy = policy
+    if agent_id is not None and (
+            default_model is None or model != default_model):
+        cat = catalog or agent_catalog.load_catalog(data_dir=data_dir)
+        if agent_id in cat.agents:
+            agent_paid = cat.is_model_paid(agent_id, model)
+            if agent_paid is None:
+                raise SpendRefused(
+                    f"models.{agent_id}.{model}: unknown model for agent "
+                    f"{agent_id!r} (fail closed)")
+            cur_entry = policy.models.get(model)
+            if cur_entry is None or (agent_paid and not cur_entry["paid"]):
+                new_models = dict(policy.models)
+                new_models[model] = ModelPolicy(paid=agent_paid)
+                eff_policy = replace(policy, models=new_models)
+    return check_spend(
+        eff_policy, model, projected_usd=projected_usd, spent_usd=spent_usd,
+        project_id=project_id, default_model=default_model)

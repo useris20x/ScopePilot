@@ -394,7 +394,7 @@ def result(**kw):
     ("ECONNRESET while reading session", "infra"),
 ])
 def test_provider_failures_do_not_count(log, cls):
-    f = outputs.classify_failure(result(error="not_json"), log)
+    f = outputs.classify_failure(result(error="not_json"), log, exit_code=1)
     assert f.error_class == cls
     assert f.counts_against_budget is False
     assert f.evidence
@@ -403,13 +403,14 @@ def test_provider_failures_do_not_count(log, cls):
 def test_class_order_decides_when_several_signatures_match():
     # timeout precedes infra in the signature table
     f = outputs.classify_failure(result(error="empty"),
-                                 "timed out; upstream 503")
+                                 "timed out; upstream 503", exit_code=1)
     assert f.error_class == "timeout"
 
 
 def test_unusable_output_is_incorrect_result():
     for err in (outputs.EMPTY, outputs.NOT_JSON, outputs.SCHEMA_INVALID):
-        f = outputs.classify_failure(result(error=err), "attempt ended")
+        f = outputs.classify_failure(result(error=err), "attempt ended",
+                                     exit_code=1)
         assert f.error_class == "incorrect_result"
         assert f.counts_against_budget is True
 
@@ -429,27 +430,29 @@ def test_unexplained_failure_is_incorrect_result_and_counts():
     # no usable artifact is charged as bad work so it cannot retry free
     ok = outputs.parse_output("worker", emit(REPORT))
     for res in (ok, None):
-        f = outputs.classify_failure(res, "process exited")
+        f = outputs.classify_failure(res, "process exited", exit_code=1)
         assert f.error_class == "incorrect_result"
         assert f.counts_against_budget is True
 
 
-def test_empty_log_needs_no_output_to_classify():
+def test_empty_log_without_signal_is_unknown():
     f = outputs.classify_failure(None, "")
-    assert f.error_class == "incorrect_result" and f.counts_against_budget
+    assert f.error_class == "unknown" and f.counts_against_budget
 
 
 def test_error_class_is_always_a_known_class():
     classes = {"quota", "auth", "model", "timeout", "infra",
-               "incorrect_result"}
-    seen = {outputs.classify_failure(res, log).error_class
-            for res, log in [
-                (None, ""), (None, "mystery"),
-                (result(error="empty"), "429"),
-                (result(error="not_json"), "401 auth"),
-                (result(error="not_json"), "timed out"),
-                (result(error="not_json"), "no such model"),
-                (result(error="not_json"), "econnreset"),
-                (result(error="not_json"), "bye"),
-            ]}
+               "incorrect_result", "killed", "unknown"}
+    cases = [
+        (None, "", None),
+        (None, "mystery", 1),
+        (result(error="empty"), "429", 1),
+        (result(error="not_json"), "401 auth", 1),
+        (result(error="not_json"), "timed out", 1),
+        (result(error="not_json"), "no such model", 1),
+        (result(error="not_json"), "econnreset", 1),
+        (result(error="not_json"), "bye", 1),
+    ]
+    seen = {outputs.classify_failure(res, log, exit_code=exit_code).error_class
+            for res, log, exit_code in cases}
     assert seen <= classes and "incorrect_result" in seen

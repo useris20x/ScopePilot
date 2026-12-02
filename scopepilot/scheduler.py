@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sqlite3
+import signal
 import stat
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import accounts, gitops, notify
+from . import accounts, gitops, lessons, notify, threats
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
@@ -19,7 +20,6 @@ from .runners import (FakeRunner, LocalRunner, _SCOPE_PROOFS,
                       _observe_scope_state, _read_proc_table,
                       _write_durable)
 
-_REAL_LOCAL_RUNNER = LocalRunner
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -69,6 +69,8 @@ _INBOX_PRE_RECEIVE = """#!/bin/sh
 canon="__CANON__"
 inbox="__INBOX__"
 if [ -d "$canon" ]; then
+  PATH="${PATH:+$PATH:}/usr/bin:/bin"
+  export PATH
   quarantine=$GIT_OBJECT_DIRECTORY
   cd / || exit 1
   unset GIT_DIR GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY \
@@ -132,6 +134,457 @@ _TASK_SPEC_CANDIDATES = (
 )
 
 
+def _selector_for_attempt(conn, task, attempt_id):
+    """The dispatch selector durable for this attempt, falling back to
+    the task selector for pre-M20 rows."""
+    row = conn.execute(
+        "SELECT account_selector FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    if row is not None and row["account_selector"]:
+        try:
+            return json.loads(row["account_selector"])
+        except (TypeError, json.JSONDecodeError):
+            pass
+    return json.loads(task["account_selector"])
+
+
+_ATTEMPT_DIAGNOSTIC_FIELDS = (
+    "exit_code", "exit_signal", "last_output_at", "log_bytes",
+)
+_TERMINAL_ATTEMPT_STATES = (
+    "stopped", "failed", "abandoned", "submitted", "completed",
+)
+
+
+def _normalize_exit(exit_code, exit_signal):
+    """Normalize negative process return codes into (exit_code, exit_signal)."""
+    if isinstance(exit_code, bool):
+        exit_code = None
+    if isinstance(exit_code, int) and exit_code < 0:
+        if exit_signal is None:
+            try:
+                exit_signal = signal.Signals(-exit_code).name
+            except ValueError:
+                exit_signal = f"SIG{-exit_code}"
+        exit_code = None
+    return exit_code, exit_signal
+
+
+def _diagnostic_null_reasons(
+        fields, reasons, *, wall_reason=None,
+        last_output_default="runner supplied no last-output timestamp",
+        log_bytes_default="runner supplied no log byte count"):
+    """Build null_reasons for any None diagnostic fields without guessing."""
+    out = dict(reasons or {})
+    exit_code = fields.get("exit_code")
+    exit_signal = fields.get("exit_signal")
+    if exit_code is None and exit_signal is None:
+        reason = "runner supplied neither exit code nor signal"
+        out.setdefault("exit_code", reason)
+        out.setdefault("exit_signal", reason)
+    elif exit_code is None:
+        out.setdefault("exit_code", "process ended by signal")
+    elif exit_signal is None:
+        out.setdefault("exit_signal", "process ended with an exit code")
+    if "wall_seconds" in fields and fields["wall_seconds"] is None:
+        out.setdefault(
+            "wall_seconds",
+            wall_reason
+            or "terminal timestamp or attempt creation time is unavailable")
+    if fields.get("last_output_at") is None:
+        out.setdefault("last_output_at", last_output_default)
+    if fields.get("log_bytes") is None:
+        out.setdefault("log_bytes", log_bytes_default)
+    return {k: out[k] for k, v in fields.items() if v is None and k in out}
+
+
+def _collect_runner_diagnostics(handle, runner, *, pre_inspect=None):
+    """Gather runner diagnostics and whether terminal status is confirmed.
+
+    Runner-derived values are final only when inspect/collect explicitly
+    confirm a terminal status (`exited`, `cancelled`, `finished`) with no
+    errors, no provisional flag, and no contradictory status.
+    """
+    values = {}
+    reasons = {}
+    errors = []
+    statuses = {}
+    op_values = {}
+    op_reasons = {}
+    provisional_flagged = False
+    for operation in ("inspect", "collect"):
+        if operation == "inspect" and pre_inspect is not None:
+            evidence = pre_inspect
+        else:
+            method = getattr(runner, operation, None)
+            if not callable(method):
+                continue
+            try:
+                evidence = method(handle)
+            except Exception as exc:
+                errors.append(
+                    f"runner {operation} failed ({type(exc).__name__})")
+                continue
+        if isinstance(evidence, dict):
+            status = evidence.get("status")
+            if status is not None:
+                statuses[operation] = status
+            if evidence.get("provisional"):
+                provisional_flagged = True
+            cur_values = op_values.setdefault(operation, {})
+            for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                if evidence.get(key) is None:
+                    continue
+                if (key in ("exit_code", "exit_signal")
+                        and status is not None
+                        and status not in _TERMINAL_STATUSES):
+                    continue
+                cur_values[key] = evidence[key]
+                values[key] = evidence[key]
+            ev_reasons = evidence.get("unknown_reasons")
+            if isinstance(ev_reasons, dict):
+                cur_reasons = op_reasons.setdefault(operation, {})
+                for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                    if ev_reasons.get(key):
+                        cur_reasons[key] = ev_reasons[key]
+                        reasons[key] = ev_reasons[key]
+    inspect_status = statuses.get("inspect")
+    collect_status = statuses.get("collect")
+    observed_status = (
+        collect_status if collect_status is not None else inspect_status)
+    contradictory = False
+    if errors or provisional_flagged:
+        confirmed_terminal = False
+    elif collect_status is not None:
+        if collect_status not in _TERMINAL_STATUSES:
+            confirmed_terminal = False
+            if inspect_status in _TERMINAL_STATUSES:
+                contradictory = True
+        elif inspect_status is not None and inspect_status not in (
+                _TERMINAL_STATUSES | {"running"}):
+            confirmed_terminal = False
+            contradictory = True
+        else:
+            confirmed_terminal = True
+    elif inspect_status is not None:
+        confirmed_terminal = inspect_status in _TERMINAL_STATUSES
+    else:
+        confirmed_terminal = False
+    # M21-F7: only collect observations can supply final log statistics,
+    # including when collect omits a status and inspect confirms termination.
+    if confirmed_terminal:
+        collect_values = op_values.get("collect", {})
+        collect_reasons = op_reasons.get("collect", {})
+        for key in ("last_output_at", "log_bytes"):
+            if key in collect_values:
+                values[key] = collect_values[key]
+            else:
+                values.pop(key, None)
+        for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+            if key in collect_reasons:
+                reasons[key] = collect_reasons[key]
+            else:
+                reasons.pop(key, None)
+    if not confirmed_terminal and (
+            errors or contradictory or provisional_flagged
+            or observed_status is not None):
+        values.pop("exit_code", None)
+        values.pop("exit_signal", None)
+    return (
+        values, reasons, errors, observed_status,
+        confirmed_terminal, contradictory)
+
+
+def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
+    """Persist terminal diagnostics and explain any unavailable evidence."""
+    att = _attempt(conn, attempt_id)
+    try:
+        if now is None:
+            raise TypeError("terminal timestamp unavailable")
+        wall = max(0.0, float(now) - float(att["created_at"]))
+    except (TypeError, ValueError):
+        wall = None
+    d = diagnostics or {}
+    exit_code, exit_signal = _normalize_exit(
+        d.get("exit_code"), d.get("exit_signal"))
+    fields = {
+        "exit_code": exit_code,
+        "exit_signal": exit_signal,
+        "wall_seconds": wall,
+        "last_output_at": d.get("last_output_at"),
+        "log_bytes": d.get("log_bytes"),
+    }
+    provisional = d.get("provisional_diagnostics")
+    if not isinstance(provisional, dict):
+        provisional = {}
+    for key in provisional:
+        if key in fields:
+            fields[key] = None
+    evidence_reasons = dict(d.get("unknown_reasons") or {})
+    prov_reason = (d.get("provisional_reason")
+                   or "running_at_terminal_record")
+    for key in provisional:
+        if key in fields:
+            evidence_reasons.setdefault(key, prov_reason)
+    is_acpx = (_task_field(att, "runner") == "acpx"
+               or _task_field(att, "backend") == "acpx")
+    null_reasons = _diagnostic_null_reasons(
+        fields, evidence_reasons,
+        last_output_default=("log_unavailable" if is_acpx
+                             else "runner supplied no last-output timestamp"),
+        log_bytes_default=("log_unavailable" if is_acpx
+                           else "runner supplied no log byte count"))
+    first_end = att["ended_at"] is None
+    exit_known = att["exit_code"] is not None or att["exit_signal"] is not None
+    conn.execute(
+        "UPDATE attempts SET ended_at=COALESCE(ended_at, ?),"
+        " exit_code=CASE WHEN exit_code IS NULL AND exit_signal IS NULL"
+        "   THEN ? ELSE exit_code END,"
+        " exit_signal=CASE WHEN exit_code IS NULL AND exit_signal IS NULL"
+        "   THEN ? ELSE exit_signal END,"
+        " wall_seconds=COALESCE(wall_seconds, ?),"
+        " last_output_at=COALESCE(last_output_at, ?),"
+        " log_bytes=COALESCE(log_bytes, ?)"
+        " WHERE attempt_id=?",
+        (now, None if exit_known else fields["exit_code"],
+         None if exit_known else fields["exit_signal"], wall,
+         fields["last_output_at"], fields["log_bytes"], attempt_id))
+    if first_end:
+        payload = {
+            "diagnostics": fields,
+            "null_reasons": null_reasons,
+        }
+        if provisional:
+            payload["provisional_diagnostics"] = provisional
+        record_event(
+            conn, "attempt.ended", "coordinator",
+            project_id=att["project_id"], attempt_id=attempt_id,
+            payload=json.dumps(payload), now=now)
+
+
+def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
+                             unavailable_reason=None,
+                             running_reason="running_at_terminal_record",
+                             pre_inspect=None):
+    """Merge caller- or runner-provided terminal evidence without guessing."""
+    result = dict(diagnostics or {})
+    reasons = dict(result.get("unknown_reasons") or {})
+    handle = att["external_handle"]
+    observed_status = None
+    confirmed_terminal = False
+    contradictory = False
+    errors = []
+    runner_evidence = {}
+    runner_reasons = {}
+    if runner is not None and handle is not None:
+        (runner_evidence, runner_reasons, errors,
+         observed_status, confirmed_terminal, contradictory) = \
+            _collect_runner_diagnostics(handle, runner,
+                                        pre_inspect=pre_inspect)
+        for err in errors:
+            for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                if result.get(key) is None:
+                    reasons.setdefault(key, err)
+    runner_keys = set()
+    for key, value in runner_evidence.items():
+        if result.get(key) is None:
+            result[key] = value
+            runner_keys.add(key)
+    for key, rsn in runner_reasons.items():
+        if result.get(key) is None:
+            reasons.setdefault(key, rsn)
+    reason = unavailable_reason
+    if runner is not None and handle is None:
+        reason = "attempt has no external handle"
+    elif (runner is not None and handle is not None
+          and _task_field(att, "backend") != "ao"
+          and not confirmed_terminal):
+        if errors:
+            prov_reason = errors[0]
+            reason = reason or prov_reason
+        elif contradictory:
+            prov_reason = "runner reported contradictory status"
+            reason = reason or prov_reason
+        elif observed_status == "running" and running_reason:
+            prov_reason = running_reason
+            reason = running_reason
+        elif observed_status == "running":
+            prov_reason = reason or "running_at_terminal_record"
+        elif observed_status is not None:
+            prov_reason = f"runner status {observed_status!r} is not terminal"
+            reason = reason or prov_reason
+        else:
+            prov_reason = "runner supplied no terminal status"
+            reason = reason or prov_reason
+        if unavailable_reason is not None:
+            for exit_key in ("exit_code", "exit_signal"):
+                if exit_key in runner_keys:
+                    result.pop(exit_key, None)
+                    runner_keys.discard(exit_key)
+        provisional = {
+            key: result[key] for key in sorted(runner_keys)
+            if result.get(key) is not None
+        }
+        if provisional:
+            result["provisional_diagnostics"] = provisional
+            result["provisional_reason"] = prov_reason
+    if reason:
+        code = result.get("exit_code")
+        sig = result.get("exit_signal")
+        is_int = isinstance(code, int) and not isinstance(code, bool)
+        has_code = (is_int and code >= 0) or (code is not None and not is_int)
+        has_signal = sig is not None or (is_int and code < 0)
+        for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+            if result.get(key) is not None:
+                continue
+            if key == "exit_signal" and has_code:
+                continue
+            if key == "exit_code" and has_signal:
+                continue
+            reasons.setdefault(key, reason)
+    result["unknown_reasons"] = reasons
+    return result
+
+
+def _backfill_terminal_diagnostics(conn, runners, *, now=None,
+                                   project_id=None):
+    """Fill NULL terminal diagnostic fields for ended non-AO attempts from
+    confirmed terminal runner evidence; never overwrite non-NULL values."""
+    q = (
+        "SELECT attempt_id, project_id, runner, backend, external_handle"
+        " FROM attempts"
+        " WHERE state IN ('stopped','failed','abandoned','submitted',"
+        "'completed')"
+        " AND external_handle IS NOT NULL"
+        " AND backend != 'ao'"
+        " AND (ended_at IS NOT NULL OR EXISTS ("
+        "   SELECT 1 FROM events e WHERE e.attempt_id=attempts.attempt_id"
+        "   AND e.kind='attempt.ended'))"
+        " AND ((exit_code IS NULL AND exit_signal IS NULL)"
+        "   OR last_output_at IS NULL OR log_bytes IS NULL)"
+    )
+    args = ()
+    if project_id:
+        q += " AND project_id=?"
+        args = (project_id,)
+    backfilled = []
+    for row in conn.execute(
+            q + " ORDER BY created_at, attempt_id", args).fetchall():
+        runner = (runners or {}).get(row["runner"] or row["backend"])
+        if runner is None:
+            continue
+        (values, runner_reasons, errors, _observed_status,
+         confirmed_terminal, _contradictory) = \
+            _collect_runner_diagnostics(row["external_handle"], runner)
+        if not confirmed_terminal:
+            continue
+        exit_code, exit_signal = _normalize_exit(
+            values.get("exit_code"), values.get("exit_signal"))
+        last_output_at = values.get("last_output_at")
+        log_bytes = values.get("log_bytes")
+        with tx(conn):
+            att = _attempt(conn, row["attempt_id"])
+            if att["state"] not in _TERMINAL_ATTEMPT_STATES:
+                continue
+            exit_known = (att["exit_code"] is not None
+                          or att["exit_signal"] is not None)
+            fill_code = (exit_code if (not exit_known
+                                       and exit_code is not None) else None)
+            fill_sig = (exit_signal if (not exit_known
+                                        and exit_signal is not None) else None)
+            fill_last = (last_output_at if (att["last_output_at"] is None
+                                            and last_output_at is not None)
+                         else None)
+            fill_bytes = (log_bytes if (att["log_bytes"] is None
+                                        and log_bytes is not None) else None)
+            conn.execute(
+                "UPDATE attempts SET"
+                " exit_code=CASE WHEN exit_code IS NULL"
+                "   AND exit_signal IS NULL THEN ? ELSE exit_code END,"
+                " exit_signal=CASE WHEN exit_code IS NULL"
+                "   AND exit_signal IS NULL THEN ? ELSE exit_signal END,"
+                " last_output_at=COALESCE(last_output_at, ?),"
+                " log_bytes=COALESCE(log_bytes, ?)"
+                " WHERE attempt_id=?",
+                (fill_code, fill_sig, fill_last, fill_bytes,
+                 att["attempt_id"]))
+            after = _attempt(conn, att["attempt_id"])
+            filled = {
+                k: after[k] for k in _ATTEMPT_DIAGNOSTIC_FIELDS
+                if att[k] is None and after[k] is not None
+            }
+            prev_ev = conn.execute(
+                "SELECT payload FROM events WHERE attempt_id=? AND kind IN"
+                " ('attempt.ended','attempt.diagnostics_backfilled',"
+                " 'attempt.diagnostics_updated')"
+                " ORDER BY event_id DESC LIMIT 1",
+                (att["attempt_id"],)).fetchone()
+            had_provisional_reason = False
+            if prev_ev is not None:
+                try:
+                    prev_payload = json.loads(prev_ev["payload"])
+                    prev_reasons = prev_payload.get("null_reasons") or {}
+                    had_provisional_reason = (
+                        bool(prev_payload.get("provisional_diagnostics"))
+                        or any(
+                            v == "running_at_terminal_record"
+                            or (isinstance(v, str) and (
+                                v.startswith("runner status ")
+                                or v.startswith("runner inspect failed")
+                                or v.startswith("runner collect failed")
+                                or v in (
+                                    "runner supplied no terminal status",
+                                    "runner reported contradictory status",
+                                )))
+                            for v in prev_reasons.values()))
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            if not filled and not had_provisional_reason:
+                continue
+            final_fields = {k: after[k] for k in _ATTEMPT_DIAGNOSTIC_FIELDS}
+            err_reason = errors[0] if errors else None
+            is_acpx = (_task_field(att, "runner") == "acpx"
+                       or _task_field(att, "backend") == "acpx")
+            base_reasons = {}
+            for k in _ATTEMPT_DIAGNOSTIC_FIELDS:
+                if after[k] is None:
+                    if k in runner_reasons:
+                        base_reasons[k] = runner_reasons[k]
+                    elif err_reason:
+                        base_reasons[k] = err_reason
+            if after["exit_code"] is None and after["exit_signal"] is None:
+                fallback_exit = (
+                    runner_reasons.get("exit_code")
+                    or runner_reasons.get("exit_signal")
+                    or err_reason
+                    or "runner did not provide terminal diagnostics")
+                base_reasons.setdefault("exit_code", fallback_exit)
+                base_reasons.setdefault("exit_signal", fallback_exit)
+            null_reasons = _diagnostic_null_reasons(
+                final_fields, base_reasons,
+                last_output_default=(
+                    "log_unavailable" if is_acpx
+                    else "runner did not provide terminal diagnostics"),
+                log_bytes_default=(
+                    "log_unavailable" if is_acpx
+                    else "runner did not provide terminal diagnostics"))
+            kind = ("attempt.diagnostics_backfilled"
+                    if filled else "attempt.diagnostics_updated")
+            record_event(
+                conn, kind, "coordinator",
+                project_id=att["project_id"],
+                attempt_id=att["attempt_id"],
+                payload=json.dumps({
+                    "filled": filled,
+                    "diagnostics": final_fields,
+                    "null_reasons": null_reasons,
+                }),
+                now=now)
+            if filled:
+                backfilled.append(att["attempt_id"])
+    return backfilled
+
+
 def _contract_fields(conn, task, *, attempt_id, account_id, fence,
                      deadline_at):
     """The immutable contract bound into the dispatch intent digest
@@ -170,6 +623,10 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
         "deadline_at": deadline_at,
         "fence": fence, "account_id": account_id,
     }
+    required_threats = threats.required_threat_ids(task)
+    if required_threats:
+        packet["threats"] = required_threats
+        packet["threat_checklist"] = threats.checklist_text()
     # the selector's declared model is digest-bound too — the model the
     # spend gate authorized is the model the runner receives. When the
     # selector names none the packet omits "model" BY DESIGN (M5M
@@ -180,7 +637,7 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
     # classification level. The reserved name is never written into
     # the selector or this packet: both carry only real model names,
     # so nothing invented reaches the runner.
-    model = json.loads(task["account_selector"]).get("model")
+    model = _selector_for_attempt(conn, task, attempt_id).get("model")
     if model is not None:
         packet["model"] = model
     return packet
@@ -425,22 +882,37 @@ _LOCAL_STOP_TIMEOUT_S = 5.0
 _LOCAL_STOP_POLL_S = 0.02
 
 
+def _wait_for_termination_info(runner, handle):
+    """Bounded post-cancel death evidence returning (terminated, inspect_info).
+
+    'gone' is never proof: it is a missing runner record, so the child
+    remains unaccounted for.
+    """
+    if not handle or getattr(runner, "inspect", None) is None:
+        return False, None
+    inspect_fn = runner.inspect
+    deadline = time.monotonic() + _LOCAL_STOP_TIMEOUT_S
+    while True:
+        try:
+            info = inspect_fn(handle)
+        except Exception:
+            info = None
+        status = info.get("status") if isinstance(info, dict) else None
+        if status in _TERMINAL_STATUSES:
+            return True, info
+        if status == "gone":
+            return False, info
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, info
+        time.sleep(min(_LOCAL_STOP_POLL_S, remaining))
+
+
 def _wait_for_termination(runner, handle) -> bool:
     """Bounded post-cancel death evidence. 'gone' is never proof: it is
     a missing runner record, so the child remains unaccounted for."""
-    if not handle or getattr(runner, "inspect", None) is None:
-        return False
-    deadline = time.monotonic() + _LOCAL_STOP_TIMEOUT_S
-    while True:
-        status = _termination_status(runner, handle)
-        if status in _TERMINAL_STATUSES:
-            return True
-        if status == "gone":
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(_LOCAL_STOP_POLL_S, remaining))
+    terminated, _info = _wait_for_termination_info(runner, handle)
+    return terminated
 
 
 def _task_field(task, key):
@@ -1064,7 +1536,7 @@ def _recovery_data_dir(conn):
     return _data_dir(conn) or getattr(conn, "_sp_data_dir", None)
 
 
-def _local_runner_for_recovery(conn, runners):
+def _local_runner_for_recovery(conn, runners, att=None):
     runner = runners.get("local") if runners is not None else None
     if isinstance(getattr(runner, "state_path", None), (str, os.PathLike)):
         return runner
@@ -1296,8 +1768,8 @@ def _recover_legacy_local_attempts(conn, runners=None, *, now=None,
         rows = _legacy_local_candidates(conn, project_id=project_id)
         if not rows:
             return report
-        runner = _local_runner_for_recovery(conn, runners or {})
         for att in rows:
+            runner = _local_runner_for_recovery(conn, runners or {}, att=att)
             try:
                 scan = _classify_legacy_local_attempt(runner, att, conn=conn)
             except Exception as e:
@@ -1521,10 +1993,12 @@ def clear_account_capacity_deficit(conn, account_id, *, attempt_id=None,
 
 def _select_account_respecting_deficits(conn, selector, *, project_id, role,
                                         backend, min_assurance="none",
-                                        now=0.0):
+                                        now=0.0, model=None, tier=None,
+                                        spend_limit_usd=None):
     account_id, reason = accounts.select_account(
         conn, selector, project_id=project_id, role=role,
-        backend=backend, min_assurance=min_assurance, now=now)
+        backend=backend, min_assurance=min_assurance, now=now,
+        model=model, tier=tier, spend_limit_usd=spend_limit_usd)
     deficits = _deficit_account_ids(conn)
     if not deficits:
         return account_id, reason
@@ -1543,37 +2017,61 @@ def _select_account_respecting_deficits(conn, selector, *, project_id, role,
             cand = accounts.next_pool_member(
                 conn, selector, None, project_id=project_id, role=role,
                 backend=backend, tried_accounts=tried,
-                min_assurance=min_assurance, now=now)
+                min_assurance=min_assurance, now=now,
+                model=model, tier=tier, spend_limit_usd=spend_limit_usd)
             if cand is None:
                 break
             eligible.append(cand)
             tried.add(cand)
         if eligible:
-            loads = {
-                aid: conn.execute(
-                    "SELECT COUNT(*) FROM account_slots WHERE account_id=?"
-                    " AND attempt_id IS NOT NULL", (aid,)).fetchone()[0]
-                for aid in eligible
-            }
-            return min(eligible, key=lambda a: (loads[a], a)), None
+            return accounts._pick_pool_member(
+                conn, selector["name"], eligible), None
         if account_id is not None:
             return None, "capacity-deficit"
-        members = conn.execute(
-            "SELECT account_id FROM pools WHERE pool_name=?",
-            (selector["name"],)).fetchall()
-        for m in members:
-            mid = m["account_id"]
+        eff_model = model if model is not None else selector.get("model")
+        eff_tier = tier if tier is not None else selector.get("tier")
+        for mid in accounts._pool_members(conn, selector["name"]):
             if mid in deficits and accounts.eligibility(
                     conn, mid, project_id=project_id, role=role,
                     backend=backend, min_assurance=min_assurance,
-                    now=now) in (None, "capacity-full"):
+                    now=now, model=eff_model, tier=eff_tier,
+                    spend_limit_usd=spend_limit_usd) in (
+                        None, "capacity-full"):
                 return None, "capacity-deficit"
         return None, reason
     return account_id, reason
 
 
+def _routed_role_config(policy, role):
+    """The role's policy route, or {} when the role has no valid route."""
+    if policy is None:
+        return {}
+    try:
+        return policy_mod.route(policy, role)
+    except ScopePilotError:
+        return {}
+
+
+def _effective_dispatch_selector(task, policy, selector_override=None):
+    """The selector whose model authorization must govern account choice."""
+    selector = dict(selector_override or json.loads(task["account_selector"]))
+    if selector.get("model") is None:
+        routed_model = _routed_role_config(policy, task["role"]).get("model")
+        if routed_model is not None:
+            selector["model"] = routed_model
+    return selector
+
+
+def _selection_constraints(policy, task):
+    """Risk-tier and spend inputs account selection must enforce."""
+    spend_limit = (policy_mod.spend_limit(policy, task["project_id"])
+                   if policy is not None else None)
+    return threats.task_tier(task["risk"]), spend_limit
+
+
 def reserve(conn, task, *, min_assurance="none", now=None,
-            runner_name=None, policy=None, local_runner=None):
+            runner_name=None, policy=None, selector_override=None,
+            local_runner=None):
     """Atomically: select account, claim account + worker slots, allocate
     fence, insert attempt and dispatch intent. Runs inside the caller's
     transaction; a slot-claim failure must abort the whole reserve.
@@ -1582,10 +2080,13 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     the packet digest binds it and launch reads the stored value — the
     model is never re-resolved downstream."""
     _restore_pending_quarantines(conn, now=now, local_runner=local_runner)
-    selector = json.loads(task["account_selector"])
+    selector = _effective_dispatch_selector(task, policy, selector_override)
+    tier, spend_limit = _selection_constraints(policy, task)
     account_id, reason = _select_account_respecting_deficits(
         conn, selector, project_id=task["project_id"], role=task["role"],
-        backend=task["backend"], min_assurance=min_assurance, now=now or 0)
+        backend=task["backend"], min_assurance=min_assurance, now=now or 0,
+        model=selector.get("model"), tier=tier,
+        spend_limit_usd=spend_limit)
     if account_id is None:
         return None, reason
     if _has_account_capacity_deficit(conn, account_id):
@@ -1607,38 +2108,28 @@ def reserve(conn, task, *, min_assurance="none", now=None,
         (task["task_id"], task["task_revision"]))
     if cur.rowcount == 0:
         raise Conflict("task-not-eligible")
-    # D-43/F7: resolve the authorized model once — selector's explicit
-    # model, else the role's routed policy model — and pin it into the
-    # durable selector. The dispatch packet built below binds it into
-    # the digest, and _launch_packet/_digest_intact re-derive it from
-    # this stored value: the model the spend gate authorized is exactly
-    # what the runner receives, and nothing re-resolves it later.
-    if selector.get("model") is None:
-        routed_model = None
-        if policy is not None:
-            try:
-                routed_model = policy_mod.route(
-                    policy, task["role"]).get("model")
-            except ScopePilotError:
-                routed_model = None
-        if routed_model is not None:
-            selector = {**selector, "model": routed_model}
-            conn.execute(
-                "UPDATE tasks SET account_selector=? WHERE task_id=?"
-                " AND task_revision=?",
-                (json.dumps(selector), task["task_id"],
-                 task["task_revision"]))
-            task = {k: task[k] for k in task.keys()}
-            task["account_selector"] = json.dumps(selector)
+    # D-43/F7: the effective authorized model was resolved before account
+    # selection. Pin that same value into the durable selector; the packet
+    # digest binds it and launch never re-resolves it downstream.
+    if (selector_override is None
+            and selector != json.loads(task["account_selector"])):
+        conn.execute(
+            "UPDATE tasks SET account_selector=? WHERE task_id=?"
+            " AND task_revision=?",
+            (json.dumps(selector), task["task_id"],
+             task["task_revision"]))
+        task = {k: task[k] for k in task.keys()}
+        task["account_selector"] = json.dumps(selector)
     attempt_id = new_attempt_id()
     ts = str(now)
     conn.execute(
         "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
-        " role, backend, account_id, state, base_sha, created_at, updated_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " role, backend, account_id, state, base_sha, created_at, updated_at,"
+        " account_selector)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (attempt_id, task["project_id"], task["task_id"], task["task_revision"],
          task["role"], task["backend"], account_id, "reserved",
-         task["base_sha"], ts, ts))
+         task["base_sha"], ts, ts, json.dumps(selector)))
     slot = conn.execute(
         "UPDATE account_slots SET attempt_id=?"
         " WHERE account_id=? AND ordinal=("
@@ -2063,7 +2554,7 @@ def launch(conn, runner, attempt, *, now=None):
     return None
 
 
-def _fail_launch(conn, attempt, error, now):
+def _fail_launch(conn, attempt, error, now, diagnostics=None):
     """Launch never reached a child: abandon the intent, free the
     reservation and recycle the task. Conditional on the attempt still
     being 'reserved' — a concurrent stop/quarantine owns resolution."""
@@ -2074,6 +2565,13 @@ def _fail_launch(conn, attempt, error, now):
             (str(now), attempt["attempt_id"]))
         if cur.rowcount == 0:
             return
+        if diagnostics is None:
+            diagnostics = {
+                "unknown_reasons": {
+                    key: "launch created no child; process diagnostics do not apply"
+                    for key in _ATTEMPT_DIAGNOSTIC_FIELDS}}
+        record_attempt_end(conn, attempt["attempt_id"], now=now,
+                           diagnostics=diagnostics)
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=?", (attempt["attempt_id"],))
@@ -2130,11 +2628,21 @@ def _resolve_start_error(conn, runner, attempt, err, now):
                     conn, attempt, runner=runner, handle=handle,
                     pre_inspected=True)
             if dead:
-                _fail_launch(conn, attempt, str(err), now)
+                _fail_launch(
+                    conn, attempt, str(err), now,
+                    diagnostics=_attempt_end_diagnostics(
+                        dict(attempt, external_handle=handle), runner,
+                        unavailable_reason=(
+                            "runner did not provide terminal diagnostics")))
                 return
         # could not prove the child dead — quarantine below
     elif probe == "never":
-        _fail_launch(conn, attempt, str(err), now)
+        _fail_launch(
+            conn, attempt, str(err), now,
+            diagnostics={
+                "unknown_reasons": {
+                    key: "runner proved the process was never launched"
+                    for key in _ATTEMPT_DIAGNOSTIC_FIELDS}})
         return
     # 'unknown', 'never' while a start was in flight at probe time
     # (the spawn may still land), or a launched child whose death is
@@ -2270,18 +2778,114 @@ def _launch_packet(conn, attempt):
             "digest persisted in the dispatch intent")
     packet["packet_digest"] = attempt["packet_digest"]
     packet["candidate_ref"] = gitops.attempt_ref(attempt["attempt_id"])
+    packet["lessons"] = lessons.lessons_for_paths(
+        conn, packet.get("allowed_paths") or [], limit=20)
     packet["prompt"] = _prompt(packet)
     cwd = _attempt_workspace(conn, attempt)
+    data_dir = _data_dir(conn)
     if cwd:
         packet["cwd"] = cwd
-        data_dir = _data_dir(conn)
-        packet["inbox"] = os.path.join(
-            data_dir, "inbox", f"{attempt['attempt_id']}.git")
+        inbox = (os.path.join(data_dir, "inbox",
+                              f"{attempt['attempt_id']}.git")
+                 if data_dir else None)
+        if inbox and os.path.isdir(inbox):
+            packet["inbox"] = os.path.realpath(inbox)
     if attempt["account_id"]:
         row = conn.execute(
             "SELECT launcher FROM accounts WHERE account_id=?",
             (attempt["account_id"],)).fetchone()
         packet["launcher"] = row["launcher"] if row else None
+
+        auth = conn.execute(
+            "SELECT payload FROM events"
+            " WHERE kind='dispatch.authorized' AND attempt_id=?"
+            " ORDER BY event_id DESC LIMIT 1",
+            (attempt["attempt_id"],)).fetchone()
+        auth_model = None
+        projected = 0.0
+        if auth is not None:
+            try:
+                auth_payload = json.loads(auth["payload"])
+                auth_model = auth_payload.get("model")
+                projected = float(auth_payload.get("projected_usd") or 0.0)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                auth_model = None
+                projected = 0.0
+
+        # M21-F1/F2 launch seam: catalog-enrolled local accounts carry
+        # their trusted launch metadata (never credential file contents)
+        # to LocalRunner. Env/rw paths come from discovery's durable
+        # account metadata; the live catalog supplies only the agent's
+        # default model, while account_models carries the freshest
+        # paid/availability state. Legacy/manual local accounts without
+        # catalog metadata receive a synthesized minimal sandbox profile
+        # confined to <inbox>/home with no extra rw paths or catalog
+        # defaults. The runner revalidates all of it before spawn.
+        meta = accounts.get_catalog_meta(conn, attempt["account_id"])
+        if meta is not None:
+            launch_meta = {
+                "agent_id": meta["agent_id"],
+                "provider": None,
+                "account_id": attempt["account_id"],
+                "home_dir": meta.get("home_dir"),
+                "env": dict(meta.get("env") or {}),
+                "sandbox_rw_paths": list(meta.get("sandbox_rw_paths") or []),
+                "signed_out": bool(meta.get("signed_out")),
+                "live_models": meta.get("live_models"),
+                "models": {},
+                "default_model": None,
+                "authorized_projected_usd": projected,
+            }
+            try:
+                from . import agent_catalog
+                catalog = agent_catalog.load_catalog(data_dir=data_dir)
+                found = catalog.find_account(attempt["account_id"])
+            except Exception as e:
+                raise RuntimeError(
+                    f"attempt {attempt['attempt_id']}: catalog launch "
+                    f"metadata unavailable for {attempt['account_id']}: {e}"
+                ) from e
+            if found is not None:
+                agent, _acct = found
+                launch_meta["agent_id"] = agent.agent_id
+                launch_meta["provider"] = agent.provider
+                launch_meta["default_model"] = agent.default_model
+                for mid, spec in agent.models.items():
+                    launch_meta["models"][mid] = {
+                        "paid": bool(spec.paid), "tier": spec.tier,
+                        "status": "available", "roles": list(spec.roles),
+                    }
+            for mid, mrow in accounts.get_account_models(
+                    conn, attempt["account_id"]).items():
+                # A live-only row is deliberately retained even when it is
+                # uncatalogued: discovery marks it unknown/paid, and the
+                # runner fails it closed. Stale catalog rows for models the
+                # current catalog no longer offers are not revived.
+                if mid in launch_meta["models"] or mrow.get("source") == "live":
+                    launch_meta["models"][mid] = {
+                        "paid": bool(mrow.get("paid")),
+                        "tier": mrow.get("tier"),
+                        "status": mrow.get("status"),
+                        "roles": list(mrow.get("roles") or []),
+                    }
+            packet["catalog"] = launch_meta
+        elif ((attempt["runner"] or attempt["backend"]) == "local"
+              and packet.get("inbox")):
+            inbox_home = os.path.join(packet["inbox"], "home")
+            packet["catalog"] = {
+                "agent_id": None,
+                "manual": True,
+                "account_id": attempt["account_id"],
+                "home_dir": inbox_home,
+                "env": {"HOME": inbox_home},
+                "sandbox_rw_paths": [],
+                "signed_out": False,
+                "live_models": None,
+                "models": {},
+                "default_model": None,
+                "authorized_model": auth_model,
+                "authorized_projected_usd": projected,
+            }
     return packet
 
 
@@ -2323,6 +2927,18 @@ def _prompt(packet):
                      "verifier): " + "; ".join(rendered) + ".")
     if packet.get("dependencies"):
         lines.append(f"Dependency tasks: {packet['dependencies']}.")
+    if packet.get("threat_checklist"):
+        lines.append(
+            "Tier-A threat checklist. Return threat_map in the worker "
+            "report; every listed ID must be `n/a: <reason>` or "
+            "`mitigated: <file:line>; test: <test name>`.\n"
+            + packet["threat_checklist"])
+    if packet.get("lessons"):
+        rendered = []
+        for row in packet["lessons"]:
+            rendered.append(f"- {row['text']}")
+        lines.append("Relevant lessons from prior work:\n"
+                     + "\n".join(rendered))
     if packet.get("deadline_at") is not None:
         lines.append(f"Deadline: {packet['deadline_at']}.")
     lines.append(
@@ -2807,16 +3423,48 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name, *,
             and _live_bucket_count(conn, task["project_id"], bucket)
             >= limit):
         return None, f"cap-{bucket}", None, ()
+    selector_override = None
+    fallback = None
+    tier, spend_limit = _selection_constraints(policy, task)
+    if policy is not None:
+        routed = _routed_role_config(policy, task["role"])
+        fallbacks = routed.get("fallback") or []
+        if fallbacks:
+            primary_selector = _effective_dispatch_selector(task, policy)
+            choice = accounts.select_with_fallback(
+                conn, primary_selector, fallbacks,
+                project_id=task["project_id"], role=task["role"],
+                backend=task["backend"], now=now or 0,
+                tier=tier, spend_limit_usd=spend_limit)
+            if choice.get("fallback") is not None:
+                selector_override = choice["selector"]
+                fallback = dict(choice["fallback"])
+                fallback["primary"] = json.loads(task["account_selector"])
+    spend_task = task
+    if selector_override is not None:
+        spend_task = {k: task[k] for k in task.keys()}
+        spend_task["account_selector"] = json.dumps(selector_override)
     try:
-        model, projected = _check_dispatch_spend(conn, policy, task)
+        model, projected = _check_dispatch_spend(conn, policy, spend_task)
     except policy_mod.SpendRefused:
         return (None, "spend-refused", None,
-                _escalate_spend_refusal(conn, policy, task, now))
+                _escalate_spend_refusal(conn, policy, spend_task, now))
     attempt, reason = reserve(conn, task, now=now,
                               runner_name=runner_name, policy=policy,
+                              selector_override=selector_override,
                               local_runner=local_runner)
     if attempt is not None:
         _charge_reserved_spend(conn, task, attempt, model, projected, now)
+        if fallback is not None:
+            record_event(
+                conn, "role.fallback", "coordinator",
+                project_id=task["project_id"],
+                attempt_id=attempt["attempt_id"],
+                payload=json.dumps({
+                    "role": task["role"], "primary": fallback["primary"],
+                    "chosen": fallback["chosen"],
+                    "quota_evidence": fallback["quota_evidence"]}),
+                now=now)
         if model is not None:
             # M5M/F15: the authorized classification commits atomically
             # with the reservation — a crash or a later launch failure
@@ -3265,7 +3913,7 @@ def _post_submit_attempt_state(conn, att) -> str:
     return "submitted"
 
 
-def _resolve_local_runner(conn, runner=None):
+def _resolve_local_runner(conn, runner=None, *, handle=None):
     if runner is not None:
         return runner, None
     data_dir = _recovery_data_dir(conn)
@@ -3314,7 +3962,8 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
     activity_before = _start_activity(attempt_id)
     if activity_before[1]:
         return False, "local launch still in flight"
-    local_runner, err = _resolve_local_runner(conn, runner=runner)
+    local_runner, err = _resolve_local_runner(
+        conn, runner=runner, handle=handle)
     if local_runner is None:
         return False, err or "local runner unavailable"
     if not pre_inspected:
@@ -3328,7 +3977,7 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
         status = info.get("status") if isinstance(info, dict) else None
         if status not in _TERMINAL_STATUSES:
             return False, f"local worker status is {status!r}"
-    if isinstance(local_runner, _REAL_LOCAL_RUNNER):
+    if isinstance(local_runner, LocalRunner):
         handle_records, evidence_records, errors = \
             _legacy_runner_evidence(local_runner, att)
         if errors:
@@ -3397,28 +4046,38 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
     return True, None
 
 
-def _cancel_and_prove_local(conn, att, *, runner=None):
-    """Cancel a local worker and prove D-228 termination before release."""
+def _cancel_and_prove_local_with_inspect(conn, att, *, runner=None):
+    """Cancel a local worker and prove D-228 termination before release,
+    returning (runner, error, inspect_info)."""
     handle = att["external_handle"]
     if handle is None:
-        return None, "local stop: attempt has no external handle"
-    stop_runner, err = _resolve_local_runner(conn, runner=runner)
+        return None, "local stop: attempt has no external handle", None
+    stop_runner, err = _resolve_local_runner(
+        conn, runner=runner, handle=handle)
     if err is not None or stop_runner is None:
-        return None, err or "local stop: runner cancellation unavailable"
+        return None, err or "local stop: runner cancellation unavailable", None
     cancel = getattr(stop_runner, "cancel", None)
     if cancel is None:
-        return stop_runner, "local stop: runner cancellation unavailable"
+        return stop_runner, "local stop: runner cancellation unavailable", None
     try:
         cancel(handle)
     except Exception as e:
-        return stop_runner, str(e)
-    if not _wait_for_termination(stop_runner, handle):
-        return stop_runner, "local stop: worker termination unverified"
+        return stop_runner, str(e), None
+    terminated, inspect_info = _wait_for_termination_info(stop_runner, handle)
+    if not terminated:
+        return stop_runner, "local stop: worker termination unverified", None
     proven, reason = _local_attempt_termination_proven(
         conn, att, runner=stop_runner, pre_inspected=True)
     if not proven:
-        return stop_runner, f"local stop: {reason}"
-    return stop_runner, None
+        return stop_runner, f"local stop: {reason}", None
+    return stop_runner, None, inspect_info
+
+
+def _cancel_and_prove_local(conn, att, *, runner=None):
+    """Cancel a local worker and prove D-228 termination before release."""
+    stop_runner, err, _info = _cancel_and_prove_local_with_inspect(
+        conn, att, runner=runner)
+    return stop_runner, err
 
 
 def _quarantine_local_stop(conn, att, *, error, now, post_submit=False):
@@ -3438,7 +4097,8 @@ def _quarantine_local_stop(conn, att, *, error, now, post_submit=False):
 
 
 def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
-                     report_digest="", now=None, runner=None):
+                     report_digest="", report=None, now=None, runner=None,
+                     diagnostics=None):
     """Validate live submission authority (fence + state), then commit a
     submission receipt. Identical retries return the original receipt.
     For local attempts (D-228), slots are released only if scope/worker
@@ -3446,18 +4106,21 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
     stop_attempt or reconcile proves termination."""
     with tx(conn):
         att = _attempt(conn, attempt_id)
+        report_json = (json.dumps(report, sort_keys=True, separators=(",", ":"))
+                       if report is not None else None)
         existing = conn.execute(
             "SELECT * FROM submissions WHERE idempotency_key=?",
             (idempotency_key,)).fetchone()
         if existing is not None:
             if (existing["attempt_id"] == att["attempt_id"]
                     and existing["candidate_sha"] == candidate_sha
-                    and existing["report_digest"] == report_digest):
+                    and existing["report_digest"] == report_digest
+                    and existing["report_json"] == report_json):
                 return existing["submission_id"]
             raise Conflict(
                 f"idempotency key {idempotency_key} reused with new contents")
         task = conn.execute(
-            "SELECT active_fence FROM tasks WHERE task_id=? AND task_revision=?",
+            "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
             (att["task_id"], att["task_revision"])).fetchone()
         latest = conn.execute(
             "SELECT max(task_revision) AS r FROM tasks WHERE task_id=?",
@@ -3471,6 +4134,11 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         if att["fence"] != task["active_fence"]:
             raise FenceError(
                 f"attempt {attempt_id} holds stale fence {att['fence']}")
+        required_threats = threats.required_threat_ids(task)
+        if required_threats:
+            threats.validate_threat_map(
+                report.get("threat_map") if isinstance(report, dict) else None,
+                required_threats)
         # INTEG-F9: inside the D-12 sandbox the candidate was pushed to
         # the attempt's inbox only; mirror it into canonical before
         # recording the submission so verification always finds the
@@ -3479,24 +4147,39 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
         submission_id = f"sub-{attempt_id}"
         conn.execute(
             "INSERT INTO submissions (submission_id, idempotency_key,"
-            " attempt_id, candidate_sha, report_digest, fence, created_at)"
-            " VALUES (?,?,?,?,?,?,?)",
+            " attempt_id, candidate_sha, report_digest, report_json, fence,"
+            " created_at) VALUES (?,?,?,?,?,?,?,?)",
             (submission_id, idempotency_key, attempt_id, candidate_sha,
-             report_digest, att["fence"], str(now)))
+             report_digest, report_json, att["fence"], str(now)))
+        # D-58: release BEFORE marking 'submitted' — the
+        # unresolved-AO-spawn guard inside release_slots keys on the
+        # pre-submit state; releasing after the state update would
+        # hide a claimed NULL-handle attempt behind a terminal state.
+        diag_runner = runner
+        if att["backend"] == "local" and runner is not None:
+            resolved, _err = _resolve_local_runner(
+                conn, runner=runner, handle=att["external_handle"])
+            if resolved is not None:
+                diag_runner = resolved
+        end_diagnostics = _attempt_end_diagnostics(
+            att, diag_runner, diagnostics,
+            unavailable_reason=(
+                "runner adapter was not supplied to submission"
+                if diag_runner is None else
+                "runner did not provide terminal diagnostics"),
+            running_reason=None)
+        record_attempt_end(conn, attempt_id, now=now,
+                           diagnostics=end_diagnostics)
         slots_released = False
         if att["backend"] != "local":
-            # D-58: release BEFORE marking 'submitted' — the
-            # unresolved-AO-spawn guard inside release_slots keys on the
-            # pre-submit state; releasing after the state update would
-            # hide a claimed NULL-handle attempt behind a terminal state.
             release_slots(conn, attempt_id)
             slots_released = True
         else:
             proven, _reason = _local_attempt_termination_proven(
-                conn, att, runner=runner)
+                conn, att, runner=diag_runner)
             if proven:
                 with _verified_local_release(
-                        conn, attempt_id, runner=runner):
+                        conn, attempt_id, runner=diag_runner):
                     release_slots(conn, attempt_id)
                 slots_released = True
         conn.execute(
@@ -3525,7 +4208,7 @@ def spawn_in_flight(att) -> bool:
 
 
 def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
-                 runner=None):
+                 runner=None, diagnostics=None):
     with tx(conn):
         att = _attempt(conn, attempt_id)
         post_submit = _is_post_submission(conn, att)
@@ -3614,13 +4297,18 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
         else:
             cancel_error = None
             stop_runner = runner
+            pre_inspect = None
             if att["backend"] == "local":
-                stop_runner, cancel_error = _cancel_and_prove_local(
-                    conn, att, runner=runner)
+                stop_runner, cancel_error, pre_inspect = \
+                    _cancel_and_prove_local_with_inspect(
+                        conn, att, runner=runner)
             if cancel_error is None:
                 with _verified_local_release(
                         conn, attempt_id, runner=stop_runner):
-                    _release_and_finish(conn, attempt_id, final_state, now)
+                    _release_and_finish(
+                        conn, attempt_id, final_state, now,
+                        runner=stop_runner, diagnostics=diagnostics,
+                        pre_inspect=pre_inspect)
                 # recycle only on the release path, and only when no other
                 # live attempt claims the task (F8): a quarantined attempt
                 # keeps the task reserved until reconcile resolves it
@@ -3648,7 +4336,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
     "defaults_applied" lists the applied deadline-default decision
     ids. Returns a small report."""
     report = {"reattached": [], "released": [], "quarantined": [],
-              "mirror_errors": [], "defaults_applied": []}
+              "mirror_errors": [], "defaults_applied": [],
+              "backfilled": []}
     legacy = _recover_legacy_local_attempts(
         conn, runners, now=now, project_id=project_id)
     legacy_modern_released = legacy.pop("legacy_modern_released", [])
@@ -3876,7 +4565,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     _release_and_finish(
                         conn, att["attempt_id"],
                         "abandoned" if att["state"] == "reserved"
-                        else "stopped", now)
+                        else "stopped", now, runner=runner)
                 _recycle_task_if_unclaimed(
                     conn, att["task_id"], att["task_revision"],
                     att["attempt_id"])
@@ -3921,7 +4610,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         with _verified_local_release(
                                 conn, att["attempt_id"], runner=runner):
                             _release_and_finish(
-                                conn, att["attempt_id"], "stopped", now)
+                                conn, att["attempt_id"], "stopped", now,
+                                runner=runner)
                         _recycle_task_if_unclaimed(
                             conn, att["task_id"], att["task_revision"],
                             att["attempt_id"])
@@ -4042,6 +4732,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                              attempt_id=att["attempt_id"],
                              payload=json.dumps({"probe": probe}),
                              now=now)
+    report["backfilled"] = _backfill_terminal_diagnostics(
+        conn, runners, now=now, project_id=project_id)
     # D-46/M5M-F12: enforce overdue deadlines before returning — each
     # row above committed its own tx(conn) (db.tx does not nest), so
     # this runs OUTSIDE them on the reconciled final state. A
@@ -4283,7 +4975,17 @@ def _bump_task_fence(conn, task_id, task_revision, now):
         (cur.lastrowid, task_id, task_revision))
 
 
-def _release_and_finish(conn, attempt_id, state, now):
+def _release_and_finish(conn, attempt_id, state, now, *, runner=None,
+                        diagnostics=None, pre_inspect=None):
+    att = _attempt(conn, attempt_id)
+    reason = ("runner adapter was not supplied to terminal transition"
+              if runner is None else
+              "runner did not provide terminal diagnostics")
+    end_diagnostics = _attempt_end_diagnostics(
+        att, runner, diagnostics, unavailable_reason=reason,
+        pre_inspect=pre_inspect)
+    record_attempt_end(conn, attempt_id, now=now,
+                       diagnostics=end_diagnostics)
     release_slots(conn, attempt_id)
     conn.execute(
         "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?",

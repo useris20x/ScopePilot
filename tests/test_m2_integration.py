@@ -121,7 +121,7 @@ def test_unusable_output_classifies_and_fails_over(env, text,
     r = collect_and_parse(env, att)
     assert r.error == expected_error
 
-    f = outputs.classify_failure(r, "attempt exited")
+    f = outputs.classify_failure(r, "attempt exited", exit_code=1)
     assert f.error_class == "incorrect_result"
     assert f.counts_against_budget is True
 
@@ -164,7 +164,7 @@ def test_bad_tail_after_valid_report_is_unusable(env, tail,
     assert r.error == expected_error
     assert r.doc != report_for(att)    # earlier valid doc never returned
 
-    f = outputs.classify_failure(r, "attempt exited")
+    f = outputs.classify_failure(r, "attempt exited", exit_code=1)
     assert f.error_class == "incorrect_result"
     assert f.counts_against_budget is True
 
@@ -218,7 +218,7 @@ def test_quota_loss_spares_budget_and_pool_redispatches(env):
 
     r = collect_and_parse(env, att)
     assert r.error == outputs.EMPTY
-    f = outputs.classify_failure(r, "HTTP 429 rate limit exceeded")
+    f = outputs.classify_failure(r, "HTTP 429 rate limit exceeded", exit_code=1)
     assert f.error_class == "quota"
     assert f.counts_against_budget is False
 

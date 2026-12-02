@@ -23,7 +23,7 @@ import pytest
 
 from scopepilot import gitops, scheduler
 from scopepilot.runners import LocalRunner
-from helpers import attempt_row, exact, make_account, make_task
+from helpers import attempt_row, exact, make_account, make_task, isolated_local_packet
 
 
 def _recorder(tmp_path):
@@ -98,6 +98,7 @@ def test_ac_w1_packet_prompt_and_cwd_substitution(tmp_path):
         prompt=prompt, cwd=str(workdir),
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} arg {{packet}}")
+    packet = isolated_local_packet(tmp_path, packet)
     handle = runner.start(packet)
     try:
         assert _await(str(evidence), "prompt") == prompt
@@ -123,6 +124,7 @@ def test_ac_w1_packet_file_prompt_substitution(tmp_path):
         prompt=prompt,
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} file {{packet_file}}")
+    packet = isolated_local_packet(tmp_path, packet)
     handle = runner.start(packet)
     try:
         assert _await(str(evidence), "prompt") == prompt
@@ -143,6 +145,7 @@ def test_ac_w1_prompt_fallback_only_when_absent(tmp_path):
         allowed_paths=["lib/"],
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} arg {{packet}}")
+    packet = isolated_local_packet(tmp_path, packet)
     handle = runner.start(packet)
     try:
         got = _await(str(evidence), "prompt")
@@ -167,6 +170,7 @@ def test_ac_w1_empty_prompt_is_not_replaced_by_fallback(tmp_path, mode):
         prompt="",
         launcher=f"{sys.executable} {_recorder(tmp_path)} "
                  f"{evidence} {mode} {token}")
+    packet = isolated_local_packet(tmp_path, packet)
     handle = runner.start(packet)
     try:
         prompt_path = os.path.join(str(evidence), "prompt")

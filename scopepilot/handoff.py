@@ -2,14 +2,15 @@ import json
 
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound
-from .scheduler import (_ensure_quarantined_slots, _fence_current,
-                        _has_account_capacity_deficit,
+from .scheduler import (_attempt_end_diagnostics, _ensure_quarantined_slots,
+                        _fence_current, _has_account_capacity_deficit,
                         _recover_legacy_local_attempts, new_attempt_id,
-                        packet_digest, release_slots, spawn_in_flight)
+                        packet_digest, record_attempt_end, release_slots,
+                        spawn_in_flight)
 
 
 def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
-            now=None):
+            now=None, runner=None, diagnostics=None):
     """§6.3: stop/fence the source attempt, free its slot, and create a
     queued successor under a new fence with an isolated workspace claim.
     The successor becomes 'reserved' on attach (supervised launch is
@@ -83,6 +84,15 @@ def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
             (fence, att["task_id"], att["task_revision"]))
         if not unresolved:
             release_slots(conn, attempt_id)
+        if not unresolved:
+            end_diagnostics = _attempt_end_diagnostics(
+                att, runner, diagnostics,
+                unavailable_reason=(
+                    "runner adapter was not supplied to handoff"
+                    if runner is None else
+                    "runner did not provide terminal diagnostics"))
+            record_attempt_end(conn, attempt_id, now=now,
+                               diagnostics=end_diagnostics)
         conn.execute(
             "UPDATE attempts SET state=?, updated_at=?"
             " WHERE attempt_id=?",

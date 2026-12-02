@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 from . import accounts, contracts, decisions, gates, gitops, outputs
 from . import policy as policy_mod
-from . import promotion, scheduler, teamrun_import
+from . import promotion, scheduler, teamrun_import, threats
 from .clock import Clock
 from .db import connect, migrate, record_event, tx
 from .errors import Conflict, ScopePilotError
@@ -149,10 +149,90 @@ def _failover_selector(task, policy):
     return routed if routed.get("mode") == "pool" else None
 
 
-def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
+def _attempt_diagnostics(col, info, output_text, log_text, now):
+    """Terminal process evidence exposed by the runner, with only
+    coordinator-derived fallbacks for the FakeRunner test double."""
+    def first(key):
+        return col[key] if key in col else info.get(key)
+
+    unknown_reasons = {}
+    for evidence in (col, info):
+        reasons = evidence.get("unknown_reasons")
+        if not isinstance(reasons, dict):
+            continue
+        for key in ("exit_code", "exit_signal", "last_output_at", "log_bytes"):
+            if reasons.get(key):
+                unknown_reasons.setdefault(key, reasons[key])
+    log_bytes = first("log_bytes")
+    if (log_bytes is None and log_text is not None
+            and "log_bytes" not in unknown_reasons):
+        log_bytes = len(str(log_text).encode())
+    last_output = first("last_output_at")
+    if (last_output is None and (output_text or log_text)
+            and "last_output_at" not in unknown_reasons):
+        last_output = now
+    out = {"exit_code": first("exit_code"),
+           "exit_signal": first("exit_signal"),
+           "last_output_at": last_output,
+           "log_bytes": log_bytes}
+    if unknown_reasons:
+        out["unknown_reasons"] = unknown_reasons
+    return out
+
+
+def _primary_pool_selector(conn, task):
+    """Return the task's primary pool selector if it started as a pool
+    task (even after intra-pool failover temporarily pinned exact)."""
+    sel = json.loads(task["account_selector"])
+    if sel.get("mode") == "pool":
+        return sel
+    first = conn.execute(
+        "SELECT account_selector FROM attempts WHERE task_id=?"
+        " AND task_revision=? AND account_selector IS NOT NULL"
+        " ORDER BY created_at, attempt_id LIMIT 1",
+        (task["task_id"], task["task_revision"])).fetchone()
+    if first is not None:
+        try:
+            first_sel = json.loads(first["account_selector"])
+        except (TypeError, json.JSONDecodeError):
+            first_sel = None
+        if isinstance(first_sel, dict) and first_sel.get("mode") == "pool":
+            return first_sel
+    return None
+
+
+def _eligible_fallback_primary(conn, task, policy, *, project_id, tried, now):
+    """Return the primary pool selector when a quota failure leaves no
+    usable primary member and an ordered policy fallback can be
+    evaluated in this tick's dispatch pass; None otherwise."""
+    if policy is None:
+        return None
+    primary = _primary_pool_selector(conn, task)
+    if primary is None:
+        return None
+    try:
+        fallbacks = policy_mod.route(policy, task["role"]).get("fallback") or []
+    except ScopePilotError:
+        return None
+    if not fallbacks:
+        return None
+    choice = accounts.select_with_fallback(
+        conn, primary, fallbacks, project_id=project_id,
+        role=task["role"], backend=task["backend"], now=now)
+    if choice.get("fallback") is None or choice.get("account_id") in tried:
+        return None
+    return primary
+
+
+def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
+                  diagnostics=None, runner=None, failure=None):
     """Classify a terminal but unusable attempt, charge or spare the task
     budget, then fail over inside the pool with the tried set."""
-    failure = outputs.classify_failure(res, log_text)
+    d = diagnostics or {}
+    if failure is None:
+        failure = outputs.classify_failure(
+            res, log_text, exit_code=d.get("exit_code"),
+            exit_signal=d.get("exit_signal"))
     if att["account_id"]:
         if failure.error_class == "quota":
             accounts.set_health(conn, att["account_id"], "cooldown",
@@ -164,12 +244,14 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
         "SELECT * FROM tasks WHERE task_id=? AND task_revision=?",
         (att["task_id"], att["task_revision"])).fetchone()
     scheduler.stop_attempt(conn, att["attempt_id"], now=now,
-                           final_state="failed")
+                           final_state="failed", runner=runner,
+                           diagnostics=diagnostics)
     tried = {r[0] for r in conn.execute(
         "SELECT DISTINCT account_id FROM attempts WHERE task_id=?"
         " AND task_revision=? AND account_id IS NOT NULL",
         (att["task_id"], att["task_revision"]))}
-    pool_sel = _failover_selector(task, policy)
+    pool_sel = _primary_pool_selector(conn, task) or _failover_selector(
+        task, policy)
     next_acc = None
     if pool_sel is not None:
         next_acc = accounts.next_pool_member(
@@ -180,6 +262,15 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
         "SELECT policy FROM projects WHERE project_id=?",
         (project_id,)).fetchone()["policy"] or "{}")
     max_attempts = project_policy.get("max_attempts")
+    exhausted_budget = bool(
+        failure.counts_against_budget and max_attempts
+        and task["repair_count"] + 1 >= max_attempts)
+    fallback_sel = None
+    if (not exhausted_budget and next_acc is None
+            and failure.error_class == "quota"):
+        fallback_sel = _eligible_fallback_primary(
+            conn, task, policy, project_id=project_id, tried=tried,
+            now=now or 0)
     with tx(conn):
         if failure.counts_against_budget:
             conn.execute(
@@ -196,8 +287,7 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
                          "failed_account": att["account_id"],
                          "next_account": next_acc,
                          "tried_accounts": sorted(tried)}), now=now)
-        if (failure.counts_against_budget and max_attempts
-                and task["repair_count"] + 1 >= max_attempts):
+        if exhausted_budget:
             conn.execute(
                 "UPDATE tasks SET status='deferred' WHERE task_id=?"
                 " AND task_revision=?",
@@ -210,6 +300,13 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
                 " AND task_revision=?",
                 (json.dumps({"mode": "exact", "id": next_acc}),
                  task["task_id"], task["task_revision"]))
+        elif fallback_sel is not None:
+            if json.loads(task["account_selector"]) != fallback_sel:
+                conn.execute(
+                    "UPDATE tasks SET account_selector=? WHERE task_id=?"
+                    " AND task_revision=?",
+                    (json.dumps(fallback_sel),
+                     task["task_id"], task["task_revision"]))
         else:
             # pool exhausted (or exact selector): never re-dispatch an
             # already-tried account
@@ -221,7 +318,7 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now):
 
 
 def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
-                    pending):
+                    pending, diagnostics=None, runner=None):
     if col.get("outcome") == "completed" and res.ok:
         res = res.expect(
             project_id=project_id, task_id=att["task_id"],
@@ -233,13 +330,14 @@ def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
             return {"attempt_id": att["attempt_id"],
                     "task_id": att["task_id"], "role": "worker",
                     "candidate_sha": res.doc["candidate_sha"]}
-    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id,
+                            now, diagnostics=diagnostics, runner=runner)
     return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
             "role": "worker", "error_class": failure.error_class}
 
 
 def _collect_critic(conn, att, res, col, log_text, policy, project_id, now,
-                    pending):
+                    pending, diagnostics=None, runner=None):
     # convention: critic tasks are named critic-<task>-r<rev>-<attempt>,
     # reviewing the submission made by that worker attempt
     m = _CRITIC_TASK.match(att["task_id"])
@@ -272,13 +370,15 @@ def _collect_critic(conn, att, res, col, log_text, policy, project_id, now,
             return {"attempt_id": att["attempt_id"],
                     "task_id": att["task_id"], "role": "critic",
                     "verdict": res.doc["verdict"]}
-    failure = _fail_attempt(conn, att, res, log_text, policy, project_id, now)
+    failure = _fail_attempt(conn, att, res, log_text, policy, project_id,
+                            now, diagnostics=diagnostics, runner=runner)
     return {"attempt_id": att["attempt_id"], "task_id": att["task_id"],
             "role": "critic", "error_class": failure.error_class}
 
 
 def _finish_critic_attempt(conn, att, now):
     with tx(conn):
+        scheduler.record_attempt_end(conn, att["attempt_id"], now=now)
         conn.execute(
             "UPDATE attempts SET state='completed', updated_at=?"
             " WHERE attempt_id=?", (str(now), att["attempt_id"]))
@@ -944,6 +1044,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
 
     # 3. collect finished attempt output
     pending_workers, pending_critics = [], []
+    collected_diagnostics = {}
     for att in conn.execute(
             "SELECT * FROM attempts WHERE project_id=? AND state='running'"
             " ORDER BY created_at, attempt_id", (project_id,)).fetchall():
@@ -955,19 +1056,24 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         if (col.get("outcome") == "unknown"
                 and info.get("status") == "running"):
             continue                                # still running
-        output_text = (col.get("output") if col.get("output") is not None
-                       else info.get("output", ""))
-        log_text = (col.get("log") if col.get("log") is not None
-                    else info.get("log", ""))
+        output_text = col["output"] if "output" in col else info.get("output")
+        log_text = col["log"] if "log" in col else info.get("log")
         if att["role"] not in ("worker", "critic"):
             continue
+        diagnostics = _attempt_diagnostics(
+            col, info, output_text, log_text, now)
+        collected_diagnostics[att["attempt_id"]] = diagnostics
+        scheduler.record_attempt_end(conn, att["attempt_id"], now=now,
+                                     diagnostics=diagnostics)
         res = outputs.parse_output(att["role"], output_text)
         if att["role"] == "worker":
             entry = _collect_worker(conn, att, res, col, log_text, policy,
-                                    project_id, now, pending_workers)
+                                    project_id, now, pending_workers,
+                                    diagnostics=diagnostics, runner=runner)
         else:
             entry = _collect_critic(conn, att, res, col, log_text, policy,
-                                    project_id, now, pending_critics)
+                                    project_id, now, pending_critics,
+                                    diagnostics=diagnostics, runner=runner)
         report.collected.append(entry)
 
     # 4. submission receipts for valid worker output
@@ -977,7 +1083,28 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                 conn, attempt_id=att["attempt_id"],
                 candidate_sha=res.doc["candidate_sha"],
                 idempotency_key=f"autopilot-{att['attempt_id']}",
-                report_digest=scheduler.packet_digest(res.doc), now=now)
+                report_digest=scheduler.packet_digest(res.doc), report=res.doc,
+                now=now,
+                runner=runners.get(att["runner"] or att["backend"]),
+                diagnostics=collected_diagnostics.get(att["attempt_id"]))
+        except threats.InvalidThreatMap as e:
+            with tx(conn):
+                record_event(conn, "submit.failed", "coordinator",
+                             project_id=project_id,
+                             attempt_id=att["attempt_id"],
+                             payload=json.dumps({
+                                 "error": str(e),
+                                 "error_class": "incorrect_result"}),
+                             now=now)
+            bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
+            _fail_attempt(
+                conn, att, bad, None, policy, project_id, now,
+                diagnostics=collected_diagnostics.get(att["attempt_id"]),
+                runner=runners.get(att["runner"] or att["backend"]),
+                failure=outputs.Failure(
+                    "incorrect_result", True,
+                    f"invalid tier-A threat_map: {e}"))
+            continue
         except ScopePilotError as e:
             # superseded revision or stale fence: the attempt can never
             # submit, so finish it and free its slots instead of
@@ -1124,7 +1251,10 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                              {"review_job_id": doc.get("review_job_id"),
                               "error": str(e)}), now=now)
             bad = replace(res, error=outputs.SCHEMA_INVALID, detail=str(e))
-            _fail_attempt(conn, att, bad, "", policy, project_id, now)
+            _fail_attempt(
+                conn, att, bad, None, policy, project_id, now,
+                diagnostics=collected_diagnostics.get(att["attempt_id"]),
+                runner=runners.get(att["runner"] or att["backend"]))
             continue
         _finish_critic_attempt(conn, att, now)
         report.verdicts_recorded.append(vid)

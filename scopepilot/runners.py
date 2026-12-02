@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import secrets
@@ -23,6 +24,77 @@ from .db import record_event
 
 OUTCOMES = ("completed", "needs_decision", "retryable_failure",
             "permanent_failure", "unknown")
+
+
+
+def _output_log_stats(log_path, err_path):
+    """Total bytes and newest mtime of sanitized runner output files.
+
+    Returns log_bytes=None if either expected file is missing, unset,
+    not a regular file, or unstatable so partial sums are never treated
+    as complete; existing zero-byte files sum to a known 0.
+    """
+    total = 0
+    newest = None
+    unavailable = False
+    for path in (log_path, err_path):
+        if not path:
+            unavailable = True
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            unavailable = True
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unavailable = True
+            continue
+        total += st.st_size
+        newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
+    return {
+        "log_bytes": None if unavailable else total,
+        "last_output_at": newest,
+    }
+
+
+def _stats_unknown_reasons(stats):
+    reasons = {}
+    if stats.get("log_bytes") is None:
+        reasons["log_bytes"] = "log_unavailable"
+    if stats.get("last_output_at") is None:
+        reasons["last_output_at"] = "log_unavailable"
+    return reasons
+
+
+_OUTPUT_TAIL_BYTES = 64 * 1024
+
+
+def _output_log_tails(output_path, log_path):
+    """Read bounded tails from the already-sanitized durable runner files.
+
+    Preserves three states per file: None when the path is unset, missing,
+    or unreadable; "" when the file exists and is zero bytes; and decoded
+    tail text (<= 64 KiB) when nonempty.
+    """
+    def tail(path):
+        if not path:
+            return None
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                start = max(0, f.tell() - _OUTPUT_TAIL_BYTES)
+                f.seek(start)
+                data = f.read(_OUTPUT_TAIL_BYTES)
+        except OSError:
+            return None
+        if start > 0:
+            i = 0
+            while i < 3 and i < len(data) and (data[i] & 0xC0) == 0x80:
+                i += 1
+            data = data[i:]
+        return data.decode("utf-8", errors="replace")
+
+    return {"output": tail(output_path), "log": tail(log_path)}
 
 
 def _fsync_dir(path):
@@ -529,6 +601,50 @@ def _signal_identity_pid(pid, identity, sig):
         pass
 
 
+def _handle_alive(procs, handle, h):
+    """Whether a handle's process is still alive, using in-process Popen
+    when available or the persisted (boot_id, starttime) guard."""
+    proc = procs.get(handle)
+    if proc is not None and hasattr(proc, "poll"):
+        return proc.poll() is None
+    verdict = _owned_pid(h.get("pid"), h.get("proc_identity"))
+    if verdict == "ours":
+        return True
+    if verdict == "gone":
+        return False
+    return _pid_alive(h.get("pid"))
+
+
+def _terminate_owned_pid(pid, identity, term_grace, *, kill_pgid=False) -> bool:
+    """SIGTERM -> grace -> SIGKILL -> verify. Signals only while the
+    live pid still matches the recorded (boot_id, starttime); a pid
+    that cannot be proven ours is never signalled. Returns True iff
+    the original child is dead."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        verdict = _owned_pid(pid, identity)
+        if verdict == "gone":
+            return True
+        if verdict != "ours":
+            return False
+        if sig == signal.SIGKILL and kill_pgid:
+            try:
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        deadline = time.monotonic() + term_grace
+        while time.monotonic() < deadline:
+            verdict = _owned_pid(pid, identity)
+            if verdict != "ours":
+                return verdict == "gone"
+            time.sleep(0.05)
+    return _owned_pid(pid, identity) == "gone"
+
+
 class Runner(Protocol):
     """§6.4 runner contract. Adapters declare supported operations;
     `probe` is optional and supports post-crash reconciliation."""
@@ -789,7 +905,130 @@ def _normalize_local_provider_diag(diag, *, attempt_id, path):
 # sanitized, structured diagnostic is captured in parallel.
 _LOCAL_SUPERVISOR_SCRIPT = r"""
 import ctypes, json, os, re, select, signal, subprocess, sys, time
+
+def _boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+def _stat_info(pid):
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            parts = f.read().rsplit(")", 1)[1].split()
+        return parts[0], parts[19]
+    except (OSError, IndexError, ValueError):
+        return None, None
+
+def _exe_info(pid):
+    try:
+        return os.readlink(f"/proc/{int(pid)}/exe")
+    except OSError:
+        return None
+
+def _inner_ident(pid):
+    st, start = _stat_info(pid)
+    exe = _exe_info(pid)
+    boot = _boot_id()
+    if not st or not start or not exe or not boot:
+        return None
+    return (boot, start, exe)
+
+_, sup_start = _stat_info(os.getpid())
+inner_pid = None
+inner_ident = None
+cancel_requested = False
+
+def _capture_inner(buf):
+    global inner_pid, inner_ident
+    if inner_pid is not None or not buf:
+        return False
+    try:
+        data = json.loads(buf.decode())
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return True
+    parsed = data.get("child-pid")
+    if not isinstance(parsed, int) or isinstance(parsed, bool) or parsed <= 0:
+        return True
+    ident = _inner_ident(parsed)
+    if ident is None or not sup_start:
+        return True
+    try:
+        if int(ident[1]) < int(sup_start):
+            return True
+    except ValueError:
+        return True
+    inner_pid = parsed
+    inner_ident = ident
+    return True
+
+def _drain_info(fd, buf):
+    if fd is None:
+        return None, buf
+    while True:
+        try:
+            r, _, _ = select.select([fd], [], [], 0)
+        except InterruptedError:
+            continue
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, buf
+        if not r:
+            return fd, buf
+        try:
+            chunk = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, buf
+        if not chunk:
+            _capture_inner(buf)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, buf
+        buf += chunk
+        if b"}" in buf and _capture_inner(buf):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, buf
+
+def _kill_verified_inner():
+    if not inner_pid or not inner_ident:
+        return
+    st, start = _stat_info(inner_pid)
+    exe = _exe_info(inner_pid)
+    boot = _boot_id()
+    if not st or st == "Z":
+        return
+    if (boot, start, exe) != inner_ident:
+        return
+    try:
+        os.kill(int(inner_pid), signal.SIGKILL)
+    except OSError:
+        pass
+
+def on_stop(sig, _frame):
+    global cancel_requested
+    cancel_requested = True
+
+signal.signal(signal.SIGTERM, on_stop)
+signal.signal(signal.SIGINT, on_stop)
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
+os.umask(0o077)
 subreaper = False
 try:
     subreaper = ctypes.CDLL("libc.so.6").prctl(36, 1) == 0  # PR_SET_CHILD_SUBREAPER
@@ -806,7 +1045,8 @@ diag_path = sys.argv[7]
 class_subs = json.loads(sys.argv[8])
 quota_patterns = json.loads(sys.argv[9])
 auth_patterns = json.loads(sys.argv[10])
-child_argv = sys.argv[11:]
+attempt_dir = sys.argv[11]
+child_argv = sys.argv[12:]
 
 DIAG_SCHEMA = "scopepilot.local-provider-diagnostic/v1"
 TAIL_LINES = 20
@@ -1043,13 +1283,6 @@ while True:
     nonce_bytes += chunk
 os.close(proof_fd)
 nonce = nonce_bytes.decode()
-cancel_requested = False
-
-def note_cancel(sig, frame):
-    global cancel_requested
-    cancel_requested = True
-signal.signal(signal.SIGTERM, note_cancel)
-signal.signal(signal.SIGINT, note_cancel)
 
 def write_exit_proof(evidence="subreaper-wait-echild-v1"):
     # Authoritative containment proof: the supervisor is a subreaper, so
@@ -1119,15 +1352,27 @@ write_diag("launch-authorized", "starting")
 worker_env = {k: os.environ[k]
               for k in ("PATH", "HOME", "TERM", "SCOPEPILOT_PACKET")
               if k in os.environ}
-out_r = out_w = err_r = err_w = None
+out_r = out_w = err_r = err_w = info_r = info_w = None
+spawn_argv = list(child_argv)
+pass_fds = ()
 try:
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
-    proc = subprocess.Popen(child_argv, cwd=json.loads(sys.argv[1]),
+    if (spawn_argv
+            and os.path.basename(spawn_argv[0]) == "bwrap"
+            and "--chdir" in spawn_argv):
+        info_r, info_w = os.pipe()
+        os.set_inheritable(info_w, True)
+        idx = spawn_argv.index("--chdir")
+        spawn_argv = (spawn_argv[:idx] + ["--info-fd", str(info_w)]
+                      + spawn_argv[idx:])
+        pass_fds = (info_w,)
+    proc = subprocess.Popen(spawn_argv, cwd=json.loads(sys.argv[1]),
                             env=worker_env, stdin=subprocess.DEVNULL,
-                            stdout=out_w, stderr=err_w, close_fds=True)
+                            stdout=out_w, stderr=err_w,
+                            pass_fds=pass_fds, close_fds=True)
 except OSError:
-    for fd in (out_r, out_w, err_r, err_w):
+    for fd in (out_r, out_w, err_r, err_w, info_r, info_w):
         if fd is not None:
             try:
                 os.close(fd)
@@ -1136,7 +1381,7 @@ except OSError:
     write_diag("spawn-failed", "spawn-failed")
     sys.exit(92)
 except Exception:
-    for fd in (out_r, out_w, err_r, err_w):
+    for fd in (out_r, out_w, err_r, err_w, info_r, info_w):
         if fd is not None:
             try:
                 os.close(fd)
@@ -1144,11 +1389,14 @@ except Exception:
                 pass
     write_diag("supervisor-error", "unknown")
     raise
-for fd in (out_w, err_w):
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+for fd in (out_w, err_w, info_w):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+info_fd = info_r
+info_buf = b""
 os.set_blocking(out_r, False)
 os.set_blocking(err_r, False)
 pipes = {out_r: "stdout", err_r: "stderr"}
@@ -1227,6 +1475,44 @@ def final_startup_classification():
 def write_exit_diag():
     write_diag("exited", final_startup_classification(),
                exit_code=worker_rc, exit_observed=worker_exited)
+
+def write_exit_code():
+    if not attempt_dir or not worker_exited:
+        return
+    tmp = os.path.join(attempt_dir, ".exit_code.tmp")
+    try:
+        os.makedirs(attempt_dir, mode=0o700, exist_ok=True)
+        os.chmod(attempt_dir, 0o700)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w") as f:
+                f.write(str(worker_rc))
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, os.path.join(attempt_dir, "exit_code"))
+        try:
+            dfd = os.open(attempt_dir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
 
 def read_start(pid):
     try:
@@ -1330,6 +1616,8 @@ terminate_started = None
 natural_exit_cleanup = False
 last_signal = 0.0
 while True:
+    if info_fd is not None:
+        info_fd, info_buf = _drain_info(info_fd, info_buf)
     drain_output()
     now = time.monotonic()
     if terminate_started is None:
@@ -1339,9 +1627,20 @@ while True:
             terminate_started = now
             natural_exit_cleanup = True
     if reap_children():
+        if info_fd is not None:
+            info_fd, info_buf = _drain_info(info_fd, info_buf)
+            if info_fd is not None:
+                try:
+                    os.close(info_fd)
+                except OSError:
+                    pass
+                info_fd = None
+        if cancel_requested or os.path.exists(cancel_path) or worker_rc < 0:
+            _kill_verified_inner()
         finish_capture()
         write_exit_diag()
         write_exit_proof()
+        write_exit_code()
         break
     if terminate_started is not None:
         if natural_exit_cleanup:
@@ -1352,6 +1651,8 @@ while True:
             sig = signal.SIGKILL
         if now - last_signal >= 0.05:
             signal_descendants(sig)
+            if sig == signal.SIGKILL:
+                _kill_verified_inner()
             last_signal = now
     time.sleep(0.02)
 
@@ -1444,6 +1745,11 @@ def _scope_unit_name(attempt_id: str) -> str:
 
 def _resolve_host_binary(name: str) -> str:
     path = shutil.which(name)
+    if not path:
+        for candidate in (f"/usr/bin/{name}", f"/bin/{name}"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                path = candidate
+                break
     if not path:
         raise RuntimeError(f"local scope: {name} not found on PATH")
     resolved = os.path.realpath(path)
@@ -1755,30 +2061,44 @@ class LocalRunner:
     `launcher` is an argv template; `{packet}` inside an argument is
     replaced by the packet's approved prompt (the short `_prompt`
     summary only when the packet carries none), `{packet_file}` by a
-    JSON file holding that same prompt plus the packet, and the child
-    is spawned in `packet['cwd']` when the packet provides one. The
-    full packet JSON is always passed as SCOPEPILOT_PACKET. Pids and
-    D-228 transient systemd user scope identity are tracked on disk for
-    reconciliation.
+    JSON file holding that same prompt plus the packet, `{model}` from
+    the authorized packet/catalog metadata, and the child is spawned in
+    `packet['cwd']` when the packet provides one. The full packet JSON
+    is always passed as SCOPEPILOT_PACKET. Pids and D-228 transient
+    systemd user scope identity are tracked on disk for reconciliation.
 
-    M17/M22: local workers run in a bubblewrap mount sandbox inside a
-    dedicated transient cgroup v2 user scope (`sp-att-<attempt-id>.scope`).
-    The host root is read-only, /tmp, runtime socket directories, HOME,
-    and repos are masked with tmpfses, and only the account's declared
-    paths plus the attempt workdir/inbox are re-exposed from the host. Worker output is
-    appended to <data>/logs/<attempt>.log. Cancellation writes 1 to
-    <cgroup>/cgroup.kill (fallback systemctl --user kill) and verifies
-    termination solely via empty cgroup.procs or unit gone.
+    Workers run under a subreaper supervisor inside a dedicated
+    transient cgroup v2 user scope (`sp-att-<attempt-id>.scope`) and
+    bubblewrap mount/namespace isolation (catalog/manual D-12 empty
+    rootfs via `sandbox.sandbox_argv` when carrying a catalog sandbox
+    profile without D-201 overrides, or M17/M22 D-201 `_sandbox_argv`
+    with `/run/user`, `/run/dbus`, `/run/systemd` masked for legacy and
+    path-enrolled manual accounts; `SCOPEPILOT_WORKER_SANDBOX=off` is
+    only permitted for audited non-catalog overrides). Output is
+    appended to `<data>/logs/<attempt>.log` with bounded diagnostic
+    capture and durable `exit_code`. Cancellation writes 1 to
+    `<cgroup>/cgroup.kill` (fallback `systemctl --user kill`) and
+    verifies termination solely via empty `cgroup.procs` or unit gone.
     """
 
     name = "local"
+    _PLACEHOLDER_RE = re.compile(r"\{(?:packet|packet_file|model)\}")
+    term_grace = 0.5
+    kill_grace = 1.0
+    tree_poll = 0.02
+    tree_stable_grace = 0.05
+    scope_kill_timeout = 4.0
+    scope_start_timeout = 10.0
 
-    def __init__(self, state_path: str):
+    def __init__(self, state_path: str, *, term_grace: float | None = None):
         self.state_path = state_path
         self._intents = IntentStore(state_path + ".intents")
         self.data_dir = os.path.dirname(os.path.abspath(state_path)) or "."
+        self._attempts_dir = state_path + ".attempts"
         self._lock_path = state_path + ".lock"
         self._procs = {}
+        if term_grace is not None:
+            self.term_grace = term_grace
 
     @contextlib.contextmanager
     def _state_lock(self):
@@ -2046,8 +2366,6 @@ class LocalRunner:
         argv.append("--")
         return argv
 
-    scope_start_timeout = 10.0
-
     @staticmethod
     def _await_scope_entry(proc, attempt_id, scope_unit, *, timeout=10.0):
         """Wait until `systemd-run` has placed `proc.pid` into the bound
@@ -2153,6 +2471,217 @@ class LocalRunner:
             return
         _write_durable(path, "cancelled\n")
 
+    @staticmethod
+    def _catalog_profile(packet):
+        catalog = packet.get("catalog")
+        if not isinstance(catalog, dict):
+            raise RuntimeError(
+                "local packet catalog sandbox profile must be a dict")
+        missing = [k for k in ("agent_id", "env", "sandbox_rw_paths",
+                               "models")
+                   if k not in catalog]
+        if missing:
+            raise RuntimeError(
+                "local catalog sandbox profile missing required fields: "
+                + ", ".join(missing))
+        if not isinstance(catalog["env"], dict):
+            raise RuntimeError("local catalog env must be a dict")
+        if not isinstance(catalog["sandbox_rw_paths"], (list, tuple)):
+            raise RuntimeError("local catalog sandbox_rw_paths must be a list")
+        if not isinstance(catalog["models"], dict):
+            raise RuntimeError("local catalog models must be a dict")
+        if catalog.get("manual"):
+            if catalog["sandbox_rw_paths"]:
+                raise RuntimeError(
+                    "manual local sandbox profile cannot declare extra rw paths")
+            if catalog["models"] or catalog.get("default_model") is not None:
+                raise RuntimeError(
+                    "manual local sandbox profile cannot declare catalog models")
+        return catalog
+
+    @staticmethod
+    def _catalog_env(packet, catalog):
+        """Construct the scrubbed catalog-account child environment.
+
+        Only HOME and the fixed provider-config variables in
+        sandbox.CATALOG_ACCOUNT_ENV may come from the catalog (manual
+        non-catalog accounts are restricted strictly to HOME inside
+        inbox). They are paths, so they must expand to absolute paths;
+        arbitrary operator variables and credential-looking values remain
+        fail-closed in sandbox_argv.
+        """
+        env = {
+            "HOME": os.path.realpath(os.path.expanduser("~")),
+            "TERM": os.environ.get("TERM", "xterm"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "SCOPEPILOT_PACKET": json.dumps(packet),
+        }
+        manual = bool(catalog.get("manual"))
+        allowed = (frozenset({"HOME"}) if manual
+                   else sandbox.CATALOG_ACCOUNT_ENV)
+        for key, value in catalog["env"].items():
+            key = str(key)
+            if key not in allowed:
+                raise RuntimeError(
+                    f"local catalog env {key!r} is outside the fixed "
+                    "catalog account allowlist")
+            if not isinstance(value, str) or not value:
+                raise RuntimeError(
+                    f"local catalog env {key} must be a non-empty path")
+            expanded = os.path.expanduser(value)
+            if not os.path.isabs(expanded):
+                raise RuntimeError(
+                    f"local catalog env {key} must expand to an absolute "
+                    f"path, got {value!r}")
+            env[key] = os.path.realpath(expanded)
+        if manual and "HOME" not in catalog["env"]:
+            raise RuntimeError(
+                "manual local sandbox profile must set HOME inside inbox")
+        return env
+
+    @staticmethod
+    def _hardcoded_launcher_models(launcher):
+        """Extract any hard-coded model arguments from launcher tokens."""
+        tokens = shlex.split(launcher)
+        hardcoded = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("-m", "--model"):
+                if i + 1 >= len(tokens):
+                    raise RuntimeError(
+                        "local catalog launcher has trailing model flag "
+                        "without a value; refusing launch")
+                val = tokens[i + 1]
+                if "{model}" not in val:
+                    hardcoded.append(val)
+                i += 2
+                continue
+            if tok.startswith("--model="):
+                val = tok.split("=", 1)[1]
+                if "{model}" not in val:
+                    hardcoded.append(val)
+            elif tok.startswith("-m="):
+                val = tok.split("=", 1)[1]
+                if "{model}" not in val:
+                    hardcoded.append(val)
+            i += 1
+        return hardcoded
+
+    @classmethod
+    def _catalog_model(cls, packet, launcher, catalog):
+        if catalog.get("signed_out"):
+            raise RuntimeError(
+                "local catalog account is signed-out; refusing launch")
+        needs_model = "{model}" in launcher
+        hardcoded = cls._hardcoded_launcher_models(launcher)
+        model = packet.get("model")
+        if model is None:
+            model = catalog.get("default_model")
+        if needs_model and not model:
+            raise RuntimeError(
+                "local catalog launcher needs {model} but the catalog "
+                "has no default model; refusing to launch a literal "
+                "placeholder")
+        if catalog.get("manual"):
+            if model is not None:
+                if (not isinstance(model, str) or not model
+                        or "{" in model or "}" in model):
+                    raise RuntimeError(
+                        f"local catalog model {model!r} is invalid (fail closed)")
+                if catalog.get("authorized_model") != model:
+                    raise RuntimeError(
+                        f"manual local model {model!r} was not authorized at "
+                        "dispatch; refusing launch")
+            for hc in hardcoded:
+                if not hc or catalog.get("authorized_model") != hc:
+                    raise RuntimeError(
+                        f"manual local launcher hard-codes unauthorized model "
+                        f"{hc!r}; refusing launch")
+            return model
+        if model is None:
+            if hardcoded or "default_model" in catalog or catalog.get("models"):
+                raise RuntimeError(
+                    "local catalog account has no authorized model or "
+                    "default_model; refusing launch")
+            return None
+        if not isinstance(model, str) or not model or "{" in model or "}" in model:
+            raise RuntimeError(
+                f"local catalog model {model!r} is invalid (fail closed)")
+        models = catalog["models"]
+        spec = models.get(model)
+        if spec is None:
+            raise RuntimeError(
+                f"local catalog model {model!r} is not offered by account "
+                f"{packet.get('account_id')}; refusing launch")
+        live = catalog.get("live_models")
+        if live is not None and model not in live:
+            raise RuntimeError(
+                f"local catalog model {model!r} is unavailable in the "
+                "account's live model list; refusing launch")
+        if not isinstance(spec, dict):
+            raise RuntimeError(
+                f"local catalog model {model!r} has a malformed policy")
+        if spec.get("status", "unavailable") != "available":
+            raise RuntimeError(
+                f"local catalog model {model!r} is unavailable; refusing "
+                "launch")
+        tier = spec.get("tier")
+        if tier == "unknown" or tier not in (None, "free", "paid"):
+            raise RuntimeError(
+                f"local catalog model {model!r} has unknown tier {tier!r}; "
+                "refusing launch")
+        paid = spec.get("paid")
+        if not isinstance(paid, bool):
+            raise RuntimeError(
+                f"local catalog model {model!r} has missing paid flag; "
+                "refusing launch")
+        if (tier == "paid" and not paid) or (tier == "free" and paid):
+            raise RuntimeError(
+                f"local catalog model {model!r} has inconsistent tier/paid "
+                "policy; refusing launch")
+        try:
+            projected = float(catalog.get("authorized_projected_usd") or 0.0)
+        except (TypeError, ValueError):
+            projected = 0.0
+        if paid and projected <= 0:
+            raise RuntimeError(
+                f"local catalog paid model {model!r} has no positive "
+                "authorized projected spend; refusing launch at zero spend")
+        provider = catalog.get("provider")
+        for hc in hardcoded:
+            allowed_hc = {model}
+            if isinstance(provider, str) and provider:
+                allowed_hc.add(f"{provider}/{model}")
+                if provider == "ollama":
+                    allowed_hc.add(f"ollama/{model}-32k")
+            if hc not in allowed_hc:
+                raise RuntimeError(
+                    f"local catalog launcher hard-codes model {hc!r} which "
+                    f"cannot be proven authorized for {model!r}; refusing "
+                    "launch")
+        return model
+
+    @staticmethod
+    def _prepare_catalog_rw(catalog):
+        paths = []
+        for raw in catalog["sandbox_rw_paths"]:
+            if not isinstance(raw, str) or not raw:
+                raise RuntimeError(
+                    f"local catalog sandbox rw path must be a non-empty "
+                    f"string, got {raw!r}")
+            path = os.path.realpath(os.path.expanduser(raw))
+            if not os.path.isabs(path):
+                raise RuntimeError(
+                    f"local catalog sandbox rw path must be absolute, "
+                    f"got {raw!r}")
+            # The catalog declares provider-owned config leaves. They are
+            # only normalized here; sandbox_argv validates the boundary
+            # before creating any missing leaf, and credential files are
+            # never read or copied.
+            paths.append(path)
+        return paths
+
     def start(self, packet: dict) -> str:
         attempt_id = packet["attempt_id"]
         scope_unit = _scope_unit_name(attempt_id)
@@ -2169,6 +2698,7 @@ class LocalRunner:
         # durable handle leaves residue probe() must read as 'unknown'.
         self._intents.write(
             attempt_id, "local", extra={"scope_unit": scope_unit})
+        attempt_dir = os.path.join(self._attempts_dir, attempt_id)
         log_fd = None
         proof_r = None
         proof_path = None
@@ -2177,31 +2707,79 @@ class LocalRunner:
         launch_w = None
         cancel_path = None
         try:
-            launcher = packet.get("launcher")
-            if not launcher:
-                raise RuntimeError("account has no launcher configured")
             prompt = (packet["prompt"] if "prompt" in packet
                       else self._prompt(packet))
+            launcher = packet.get("launcher")
+            if not isinstance(launcher, str) or not launcher.strip():
+                raise RuntimeError("account has no launcher configured")
             cwd_present = "cwd" in packet
             cwd = packet.get("cwd")
             if cwd_present and (not isinstance(cwd, str) or not cwd
                                 or not os.path.isdir(cwd)):
                 raise RuntimeError(
                     f"local packet: cwd is not a directory: {cwd!r}")
-            sandbox_ro, sandbox_rw = self._account_sandbox_paths(packet)
-            inbox = self._resolve_inbox(packet, cwd if cwd_present else None)
-            sandbox_off = os.environ.get(
-                "SCOPEPILOT_WORKER_SANDBOX") == "off"
-            bwrap = shutil.which("bwrap")
-            if not bwrap and not sandbox_off:
-                raise RuntimeError(
-                    "local sandbox: bwrap not found on PATH; set "
-                    "SCOPEPILOT_WORKER_SANDBOX=off only as an audited "
-                    "operator override")
-            if sandbox_off:
-                self._record_sandbox_disabled(
-                    packet,
-                    "operator override" if bwrap else "bwrap not found")
+            has_catalog = "catalog" in packet
+            requires_isolation = True
+            if requires_isolation:
+                missing = [k for k in ("attempt_id", "account_id", "cwd",
+                                       "inbox", "launcher")
+                           if not packet.get(k)]
+                if not has_catalog:
+                    missing.append("catalog")
+                if missing:
+                    raise RuntimeError(
+                        "local packet missing required sandbox isolation "
+                        f"fields: {', '.join(missing)}; refusing unsandboxed "
+                        "launch")
+                catalog = self._catalog_profile(packet)
+                cwd_present = True
+                cwd = packet["cwd"]
+                inbox = packet["inbox"]
+                for field, path in (("cwd", cwd), ("inbox", inbox)):
+                    if (not isinstance(path, str) or not os.path.isabs(path)
+                            or not os.path.isdir(path)):
+                        raise RuntimeError(
+                            f"local packet {field} must be an existing "
+                            f"absolute directory, got {path!r}")
+                env = self._catalog_env(packet, catalog)
+                model = self._catalog_model(packet, launcher, catalog)
+                rw_paths = self._prepare_catalog_rw(catalog)
+                sandbox_ro, sandbox_rw = self._account_sandbox_paths(packet)
+                sandbox_off = os.environ.get(
+                    "SCOPEPILOT_WORKER_SANDBOX") == "off"
+                manual = bool(catalog.get("manual"))
+                # Real catalog accounts always use D-12 sandbox.sandbox_argv.
+                # Manual accounts with no D-201 path enrollments and no
+                # SCOPEPILOT_WORKER_SANDBOX=off override also use D-12
+                # sandbox.sandbox_argv; D-201 path-enrolled or override manual
+                # accounts keep M17/M22 _sandbox_argv / override behavior.
+                use_catalog_sandbox = (not manual) or (
+                    not sandbox_off and not sandbox_ro and not sandbox_rw)
+            else:
+                catalog = None
+                model = None
+                rw_paths = []
+                sandbox_ro, sandbox_rw = self._account_sandbox_paths(packet)
+                inbox = self._resolve_inbox(
+                    packet, cwd if cwd_present else None)
+                sandbox_off = os.environ.get(
+                    "SCOPEPILOT_WORKER_SANDBOX") == "off"
+                use_catalog_sandbox = False
+                env = None
+
+            bwrap = None
+            if not use_catalog_sandbox:
+                bwrap = shutil.which("bwrap")
+                if not bwrap and not sandbox_off:
+                    raise RuntimeError(
+                        "local sandbox: bwrap not found on PATH; set "
+                        "SCOPEPILOT_WORKER_SANDBOX=off only as an audited "
+                        "operator override")
+                if sandbox_off:
+                    self._record_sandbox_disabled(
+                        packet,
+                        "operator override" if bwrap else "bwrap not found")
+
             systemd_run = _resolve_host_binary("systemd-run")
             _resolve_host_binary("systemctl")
             cg_root = os.path.normpath(_CGROUP_ROOT)
@@ -2213,32 +2791,58 @@ class LocalRunner:
                         os.path.join(cg_root, "cgroup.controllers"))):
                 raise RuntimeError(
                     "local scope: cgroup v2 unified hierarchy required")
+
             controlled_roots = []
             if cwd_present:
                 controlled_roots.append(os.path.realpath(cwd))
             if inbox:
                 controlled_roots.append(os.path.realpath(inbox))
+            controlled_roots.extend(os.path.realpath(p) for p in rw_paths)
             controlled_roots.extend(os.path.realpath(p) for p in sandbox_rw)
             validated_path = _validate_launcher_path(
                 os.environ.get("PATH", "/usr/bin:/bin"), controlled_roots)
-            argv = []
+
             packet_file = None
             if "{packet_file}" in launcher:
-                fd, packet_file = tempfile.mkstemp(
-                    dir=inbox or os.path.dirname(self.state_path) or ".",
-                    prefix="packet-", suffix=".json", text=True)
-                with os.fdopen(fd, "w") as f:
-                    f.write(json.dumps(
-                        {"prompt": prompt, "packet": packet}))
-            for arg in shlex.split(launcher):
-                argv.append(arg.replace("{packet}", prompt)
-                            .replace("{packet_file}", packet_file or ""))
+                if use_catalog_sandbox:
+                    child_dir = os.path.join(inbox, "attempt")
+                    _makedirs_durable(child_dir)
+                    os.chmod(child_dir, 0o700)
+                    packet_file = os.path.join(child_dir, "packet.json")
+                    with open(packet_file, "w") as f:
+                        f.write(json.dumps(
+                            {"prompt": prompt, "packet": packet}))
+                    os.chmod(packet_file, 0o600)
+                else:
+                    fd, packet_file = tempfile.mkstemp(
+                        dir=inbox or os.path.dirname(self.state_path) or ".",
+                        prefix="packet-", suffix=".json", text=True)
+                    with os.fdopen(fd, "w") as f:
+                        f.write(json.dumps(
+                            {"prompt": prompt, "packet": packet}))
+
+            if has_catalog:
+                subs = {
+                    "{packet}": prompt,
+                    "{packet_file}": packet_file or "",
+                    "{model}": model or "",
+                }
+                argv = [self._PLACEHOLDER_RE.sub(
+                            lambda m: subs[m.group(0)], arg)
+                        for arg in shlex.split(launcher)]
+                if any("{model}" in arg or "{packet}" in arg
+                       or "{packet_file}" in arg for arg in argv):
+                    raise RuntimeError(
+                        "local launcher still contains an unsubstituted "
+                        "placeholder; refusing launch")
+            else:
+                argv = [
+                    arg.replace("{packet}", prompt)
+                       .replace("{packet_file}", packet_file or "")
+                    for arg in shlex.split(launcher)]
             if not argv:
                 raise RuntimeError("account has no launcher configured")
-            env = {"PATH": validated_path,
-                   "HOME": os.environ.get("HOME", "/tmp"),
-                   "TERM": os.environ.get("TERM", "xterm"),
-                   "SCOPEPILOT_PACKET": json.dumps(packet)}
+
             # execvp failure must remain a proven non-spawn even though
             # bwrap/supervisor, not the launcher, is the spawned binary.
             # Resolve argv[0] HERE, in the coordinator and before either the
@@ -2247,12 +2851,36 @@ class LocalRunner:
             # can never validate one executable and exec another below the
             # attempt worktree (M19-F3/T2).
             argv[0] = _resolve_launcher_executable(argv[0], validated_path)
-            if not sandbox_off:
-                argv = self._sandbox_argv(
-                    bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
-                    inbox=inbox, env=env, packet_file=packet_file,
-                    sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
-            systemd_env = dict(env)
+
+            if use_catalog_sandbox:
+                argv = sandbox.sandbox_argv(
+                    cwd, inbox, env, extra_rw_paths=rw_paths,
+                    extra_tools=(argv[0],),
+                    catalog_account=not catalog.get("manual"),
+                    die_with_parent=True) + argv
+                systemd_env = {
+                    "PATH": validated_path,
+                    "HOME": os.environ.get("HOME", "/tmp"),
+                    "TERM": env.get("TERM", os.environ.get("TERM", "xterm")),
+                    "SCOPEPILOT_PACKET": env["SCOPEPILOT_PACKET"],
+                }
+            else:
+                worker_base_env = {
+                    "PATH": validated_path,
+                    "HOME": os.environ.get("HOME", "/tmp"),
+                    "TERM": os.environ.get("TERM", "xterm"),
+                    "SCOPEPILOT_PACKET": (
+                        env["SCOPEPILOT_PACKET"]
+                        if env and "SCOPEPILOT_PACKET" in env
+                        else json.dumps(packet)),
+                }
+                if not sandbox_off:
+                    argv = self._sandbox_argv(
+                        bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
+                        inbox=inbox, env=worker_base_env,
+                        packet_file=packet_file,
+                        sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
+                systemd_env = dict(worker_base_env)
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
                 if key in os.environ:
                     systemd_env[key] = os.environ[key]
@@ -2264,6 +2892,8 @@ class LocalRunner:
             # unavailable/unknown.
             diag_path = self.provider_diagnostic_path(attempt_id)
             log_fd = self._open_log(attempt_id)
+            os.makedirs(attempt_dir, mode=0o700, exist_ok=True)
+            os.chmod(attempt_dir, 0o700)
             proof_dir = os.path.join(self.data_dir, "local-exit")
             # Crash loss of this post-exit evidence is fail-closed ambiguity;
             # it does not need the pre-spawn directory fsync that durable
@@ -2313,6 +2943,7 @@ class LocalRunner:
                     os.close(log_fd)
                 except OSError:
                     pass
+            shutil.rmtree(attempt_dir, ignore_errors=True)
             self._intents.clear(attempt_id)
             raise
         sup_argv = [
@@ -2323,7 +2954,8 @@ class LocalRunner:
             attempt_id, diag_path,
             json.dumps(list(_CLASS_SUBS)),
             json.dumps(list(quota._QUOTA_PATTERNS)),
-            json.dumps(list(quota._AUTH_PATTERNS))] + argv
+            json.dumps(list(quota._AUTH_PATTERNS)),
+            attempt_dir] + argv
         cmd = [
             systemd_run, "--user", "--scope", "--quiet",
             "--unit", scope_unit_arg, "--"] + sup_argv
@@ -2354,6 +2986,7 @@ class LocalRunner:
                         os.close(fd)
                     except OSError:
                         pass
+            shutil.rmtree(attempt_dir, ignore_errors=True)
             self._intents.clear(attempt_id)
             raise
         except Exception:
@@ -2391,6 +3024,7 @@ class LocalRunner:
                         os.close(fd)
                     except OSError:
                         pass
+            shutil.rmtree(attempt_dir, ignore_errors=True)
             self._intents.clear(attempt_id)
             raise
         except Exception as e:
@@ -2401,6 +3035,7 @@ class LocalRunner:
                         attempt_id, "local",
                         extra={
                             **partial, "pid": proc.pid,
+                            "attempt_dir": attempt_dir,
                             "cancel_path": cancel_path,
                             "diagnostic_path": diag_path,
                             "exit_proof_path": proof_path,
@@ -2434,6 +3069,10 @@ class LocalRunner:
                 "pid": proc.pid,
                 "proc_identity": list(ident) if ident else None,
                 "pgid": pgid, "sid": sid,
+                "account_id": packet.get("account_id"),
+                "cwd": cwd if cwd_present else None,
+                "inbox": inbox,
+                "attempt_dir": attempt_dir,
                 "scope_unit": scope_meta["scope_unit"],
                 "cgroup_path": scope_meta["cgroup_path"],
                 "cgroup_inode": scope_meta["cgroup_inode"],
@@ -2456,9 +3095,14 @@ class LocalRunner:
                     f"local scope reuse refused: {handle!r} appeared "
                     f"during launch")
             state["handles"][handle] = {
-                "attempt_id": attempt_id, "pid": proc.pid,
+                "attempt_id": attempt_id,
+                "account_id": packet.get("account_id"),
+                "pid": proc.pid,
                 "proc_identity": list(ident) if ident else None,
                 "pgid": pgid, "sid": sid,
+                "cwd": cwd if cwd_present else None,
+                "inbox": inbox,
+                "attempt_dir": attempt_dir,
                 "scope_unit": scope_meta["scope_unit"],
                 "cgroup_path": scope_meta["cgroup_path"],
                 "cgroup_inode": scope_meta["cgroup_inode"],
@@ -2470,6 +3114,7 @@ class LocalRunner:
                 "launch_authorized": False,
                 "status": "starting"}
             self._save(state)
+            os.chmod(self.state_path, 0o600)
         self._intents.clear(attempt_id)         # durable handle exists
         try:
             try:
@@ -2501,14 +3146,23 @@ class LocalRunner:
             self._save(state)
         return handle
 
-    term_grace = 0.5
-    kill_grace = 1.0
-    tree_poll = 0.02
-    tree_stable_grace = 0.05
-    scope_kill_timeout = 4.0
+    def _alive(self, handle_or_pid, h=None):
+        if h is not None:
+            return _handle_alive(self._procs, handle_or_pid, h)
+        return _pid_alive(handle_or_pid)
 
-    def _alive(self, pid):
-        return _pid_alive(pid)
+    def _read_exit_code(self, handle, h):
+        attempt_dir = h.get("attempt_dir")
+        if attempt_dir:
+            try:
+                with open(os.path.join(attempt_dir, "exit_code")) as f:
+                    return int(f.read().strip())
+            except (OSError, ValueError):
+                pass
+        proc = self._procs.get(handle)
+        if proc is not None:
+            return proc.poll()
+        return None
 
     @staticmethod
     def _pack_tree(members):
@@ -2711,11 +3365,28 @@ class LocalRunner:
             return {"status": "gone"}
         if _has_scope_identity(h):
             obs, _info = _observe_scope_state(h)
-            status = {
-                "live": "running",
-                "empty": "exited",
-                "gone": "exited",
-            }.get(obs, "unknown")
+            if obs == "live":
+                status = "running"
+            elif obs in ("empty", "gone"):
+                if (h.get("attempt_dir")
+                        and h.get("status") != "cancelled"
+                        and not h.get("scope_exit_proof")
+                        and self._read_exit_code(handle, h) is None):
+                    out = {
+                        "status": "unknown",
+                        "pid": h.get("pid"),
+                        "provisional": True,
+                    }
+                    if h.get("scope_unit") is not None:
+                        out["scope_unit"] = h.get("scope_unit")
+                    if h.get("cgroup_path") is not None:
+                        out["cgroup_path"] = h.get("cgroup_path")
+                    if h.get("diagnostic_path") is not None:
+                        out["diagnostic_path"] = h.get("diagnostic_path")
+                    return out
+                status = "exited"
+            else:
+                status = "unknown"
             out = {"status": status, "pid": h.get("pid")}
             if h.get("scope_unit") is not None:
                 out["scope_unit"] = h.get("scope_unit")
@@ -2724,6 +3395,21 @@ class LocalRunner:
             if h.get("diagnostic_path") is not None:
                 out["diagnostic_path"] = h.get("diagnostic_path")
             return out
+        if (h.get("attempt_dir")
+                and not any(k in h for k in (
+                    "exit_proof_path", "tree_members",
+                    "tree_exit_proof", "termination_unknown"))):
+            if h.get("status") == "cancelled":
+                return {"status": "exited", "pid": h.get("pid")}
+            if self._alive(handle, h):
+                return {"status": "running", "pid": h.get("pid")}
+            if self._read_exit_code(handle, h) is None:
+                return {
+                    "status": "unknown",
+                    "pid": h.get("pid"),
+                    "provisional": True,
+                }
+            return {"status": "exited", "pid": h.get("pid")}
         # Legacy pre-cgroup row: even a persisted 'cancelled' terminal
         # marker is revalidated after restart via M19-F5 rules.
         status = self._tree_status(h)
@@ -2986,7 +3672,8 @@ class LocalRunner:
             h["termination_unknown"] = True
             self._save(state)
             raise RuntimeError(
-                "local cancel: missing pid identity evidence")
+                "local cancel: missing pid identity evidence; "
+                "could not verify termination")
 
         members = None
         dead = False
@@ -3132,13 +3819,103 @@ class LocalRunner:
         self._cancel_legacy_handle(handle, state, h)
 
     def collect(self, handle: str) -> dict:
+        h = self._load()["handles"].get(handle)
+        if not h:
+            return {"outcome": "unknown", "handle": handle, "status": "gone"}
+        diag_path = h.get("diagnostic_path")
         info = self.inspect(handle)
-        outcome = {"running": "unknown", "exited": "completed",
-                   "gone": "unknown"}.get(info["status"], "unknown")
-        out = {"outcome": outcome, "handle": handle}
-        if info.get("diagnostic_path") is not None:
-            out["diagnostic_path"] = info["diagnostic_path"]
-        return out
+
+        def _with_diag(res: dict) -> dict:
+            if diag_path is not None:
+                res["diagnostic_path"] = diag_path
+            return res
+
+        status = info["status"]
+        if status == "running":
+            return _with_diag({
+                "outcome": "unknown",
+                "handle": handle,
+                "status": "running",
+                "pid": h.get("pid"),
+            })
+
+        rc = self._read_exit_code(handle, h)
+        exit_signal = None
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc < 0:
+            try:
+                exit_signal = signal.Signals(-rc).name
+            except ValueError:
+                exit_signal = f"SIG{-rc}"
+
+        if status == "unknown":
+            out = {
+                "outcome": "unknown",
+                "handle": handle,
+                "status": "unknown",
+                "pid": h.get("pid"),
+            }
+            if (info.get("provisional")
+                    or (h.get("attempt_dir") and rc is None)):
+                out["provisional"] = True
+                out["exit_code"] = None
+                out["exit_signal"] = None
+                out["unknown_reasons"] = {
+                    "exit_code": "missing_exit_code",
+                    "exit_signal": "missing_exit_code",
+                }
+            return _with_diag(out)
+
+        if h.get("status") == "cancelled":
+            if not h.get("attempt_dir") and rc is None:
+                return _with_diag({
+                    "outcome": "completed",
+                    "handle": handle,
+                    "status": "exited",
+                    "pid": h.get("pid"),
+                })
+            exit_code = (
+                rc if isinstance(rc, int) and not isinstance(rc, bool)
+                and rc >= 0 else None)
+            return _with_diag({
+                "outcome": "permanent_failure",
+                "handle": handle,
+                "status": "cancelled",
+                "pid": h.get("pid"),
+                "exit_code": exit_code,
+                "exit_signal": exit_signal,
+            })
+
+        if rc is None:
+            if not h.get("attempt_dir"):
+                return _with_diag({
+                    "outcome": "completed",
+                    "handle": handle,
+                    "status": "exited",
+                    "pid": h.get("pid"),
+                })
+            return _with_diag({
+                "outcome": "unknown",
+                "handle": handle,
+                "status": "unknown",
+                "provisional": True,
+                "pid": h.get("pid"),
+                "exit_code": None,
+                "exit_signal": None,
+                "unknown_reasons": {
+                    "exit_code": "missing_exit_code",
+                    "exit_signal": "missing_exit_code",
+                },
+            })
+
+        outcome = "completed" if rc == 0 else "unknown"
+        return _with_diag({
+            "outcome": outcome,
+            "handle": handle,
+            "status": "exited",
+            "pid": h.get("pid"),
+            "exit_code": rc,
+            "exit_signal": exit_signal,
+        })
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.
@@ -3883,33 +4660,65 @@ class AcpxRunner:
             return {"outcome": "unknown", "handle": handle,
                     "status": "gone"}
         self._sync_capture(h)
+        log_path = h.get("log_path")
+        err_path = h.get("err_path")
+        if self._alive(handle, h):
+            stats = _output_log_stats(log_path, err_path)
+            tails = _output_log_tails(log_path, err_path)
+            out = {"outcome": "unknown", "handle": handle,
+                   "status": "running", "pid": h.get("pid"),
+                   "exit_code": None, "exit_signal": None,
+                   **stats, **tails}
+            reasons = _stats_unknown_reasons(stats)
+            if reasons:
+                out["unknown_reasons"] = reasons
+            return out
         proc = self._procs.get(handle)
         rc = proc.poll() if proc is not None else None
-        if self._alive(handle, h):
-            return {"outcome": "unknown", "handle": handle,
-                    "status": "running", "pid": h["pid"]}
         # the supervisor durably recorded the child's exit code — a
         # reconstructed runner after coordinator death recovers it here
         # instead of classifying on rc=None (F1)
         if rc is None:
-            try:
-                with open(os.path.join(h["attempt_dir"], "exit_code")
-                          ) as f:
-                    rc = int(f.read().strip())
-            except (OSError, ValueError):
-                rc = None
+            attempt_dir = h.get("attempt_dir")
+            if attempt_dir:
+                try:
+                    with open(os.path.join(attempt_dir, "exit_code")) as f:
+                        rc = int(f.read().strip())
+                except (OSError, ValueError):
+                    rc = None
         # provider output was sanitized by the supervisor before it
         # ever reached these files; classify on the recovered evidence
+        stats = _output_log_stats(log_path, err_path)
+        tails = _output_log_tails(log_path, err_path)
+        reasons = _stats_unknown_reasons(stats)
+        exit_signal = None
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc < 0:
+            try:
+                exit_signal = signal.Signals(-rc).name
+            except ValueError:
+                exit_signal = f"SIG{-rc}"
         if h.get("status") == "cancelled":
-            return {"outcome": "permanent_failure", "handle": handle,
-                    "status": "cancelled", "pid": h["pid"]}
-        events, malformed = self._read_events(h["log_path"])
+            exit_code = (
+                rc if isinstance(rc, int) and not isinstance(rc, bool)
+                and rc >= 0 else None)
+            out = {"outcome": "permanent_failure", "handle": handle,
+                   "status": "cancelled", "pid": h.get("pid"),
+                   "exit_code": exit_code, "exit_signal": exit_signal,
+                   **stats, **tails}
+            if reasons:
+                out["unknown_reasons"] = reasons
+            return out
+        events, malformed = self._read_events(log_path)
         outcome, detail = _classify_events(
             events, malformed, exit_code=rc if rc is not None else -1)
-        return {"outcome": outcome, "handle": handle, "status": "exited",
-                "pid": h["pid"], "exit_code": rc,
-                "events": len(events), "malformed_events": malformed,
-                "detail": detail}
+        out = {"outcome": outcome, "handle": handle, "status": "exited",
+               "pid": h.get("pid"), "exit_code": rc,
+               "exit_signal": exit_signal,
+               "events": len(events), "malformed_events": malformed,
+               "detail": detail, **stats, **tails}
+        if reasons:
+            out["unknown_reasons"] = reasons
+        return out
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.
@@ -3966,38 +4775,14 @@ class AcpxRunner:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     def _alive(self, handle, h):
-        proc = self._procs.get(handle)
-        if proc is not None:
-            return proc.poll() is None
-        verdict = _owned_pid(h.get("pid"), h.get("proc_identity"))
-        if verdict == "ours":
-            return True
-        if verdict == "gone":
-            return False
-        return _pid_alive(h.get("pid"))     # legacy state: best effort
+        return _handle_alive(self._procs, handle, h)
 
     def _terminate_pid(self, pid, identity=None) -> bool:
         """SIGTERM → grace → SIGKILL → verify. Signals only while the
         live pid still matches the recorded (boot_id, starttime); a pid
         that cannot be proven ours is never signalled. Returns True iff
         the original child is dead."""
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            verdict = _owned_pid(pid, identity)
-            if verdict == "gone":
-                return True
-            if verdict != "ours":
-                return False            # unverifiable: never signal
-            try:
-                os.kill(pid, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-            deadline = time.monotonic() + self.term_grace
-            while time.monotonic() < deadline:
-                verdict = _owned_pid(pid, identity)
-                if verdict != "ours":
-                    return verdict == "gone"
-                time.sleep(0.05)
-        return _owned_pid(pid, identity) == "gone"
+        return _terminate_owned_pid(pid, identity, self.term_grace)
 
     def _resolve_inbox(self, packet, cwd, attempt_dir, attempt_id):
         """The attempt's rw inbox (§7.2): packet['inbox'] when given,
@@ -4088,6 +4873,8 @@ class AcpxRunner:
     @staticmethod
     def _read_events(path):
         events, malformed = [], 0
+        if not path:
+            return events, malformed
         try:
             with open(path, errors="replace") as f:
                 for line in f:
@@ -4098,7 +4885,7 @@ class AcpxRunner:
                         events.append(json.loads(line))
                     except json.JSONDecodeError:
                         malformed += 1
-        except FileNotFoundError:
+        except OSError:
             pass
         return events, malformed
 

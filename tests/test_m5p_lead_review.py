@@ -52,11 +52,13 @@ def test_ac_s3_start_begins_and_finishes_during_probe(env):
 def test_ac_s3_ambiguous_spawn_exception_preserves_intent(tmp_path, monkeypatch):
     runner = LocalRunner(str(tmp_path / 'local.json'))
     runner._save({'handles': {}})
+    packet = helpers.make_local_packet(
+        tmp_path, attempt_id='a', launcher='sleep 1')
     def ambiguous(*args, **kwargs):
         raise RuntimeError('spawn outcome unknown')
     monkeypatch.setattr('scopepilot.runners.subprocess.Popen', ambiguous)
-    with pytest.raises(RuntimeError):
-        runner.start({'attempt_id': 'a', 'launcher': 'sleep 1'})
+    with pytest.raises(RuntimeError, match='spawn outcome unknown'):
+        runner.start(packet)
     assert runner.probe('a') == 'unknown'
 
 

@@ -46,7 +46,14 @@ _REQUIRES_SCOPE = pytest.mark.skipif(
 def _packet(tmp_path, attempt_id, launcher, **kw):
     workdir = tmp_path / f"work-{attempt_id}"
     workdir.mkdir(exist_ok=True)
+    inbox = tmp_path / f"inbox-{attempt_id}"
+    inbox.mkdir(exist_ok=True)
+    home = inbox / "home"
+    home.mkdir(exist_ok=True)
     packet = {
+        "account_id": "test-local",
+        "inbox": str(inbox),
+        "catalog": {"agent_id": "manual", "manual": True, "env": {"HOME": str(home)}, "sandbox_rw_paths": [], "models": {}},
         "attempt_id": attempt_id,
         "task_id": "t-diag",
         "task_revision": 1,

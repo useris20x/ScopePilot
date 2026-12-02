@@ -13,6 +13,8 @@ import time
 
 import pytest
 
+from helpers import isolated_local_packet
+
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.db import tx
@@ -344,9 +346,9 @@ def test_ac_s2_unit_start_new_session_and_records_identity(
     monkeypatch.setattr(os, "getsid", lambda pid: pid)
     runner = LocalRunner(str(tmp_path / "local.json"))
 
-    handle = runner.start({
+    handle = runner.start(isolated_local_packet(tmp_path, {
         "attempt_id": "att-ident", "task_id": "t1", "task_revision": 1,
-        "cwd": str(workdir), "inbox": str(inbox), "launcher": "/bin/sh"})
+        "cwd": str(workdir), "inbox": str(inbox), "launcher": "/bin/sh"}))
 
     assert spawned["start_new_session"] is True
     sep = spawned["argv"].index("--")
@@ -940,7 +942,9 @@ def test_ac_s2_integration_real_bwrap_orphaned_grandchild_cannot_escape(
     monkeypatch.delenv("SCOPEPILOT_WORKER_SANDBOX", raising=False)
     workdir = tmp_path / "wd-daemon"
     workdir.mkdir()
-    launcher = workdir / "launcher.sh"
+    tool_dir = tmp_path / "tools-daemon"
+    tool_dir.mkdir()
+    launcher = tool_dir / "launcher.sh"
     launcher.write_text(
         "#!/bin/sh\n"
         "/bin/sh -c 'sleep 300 & printf \"%s\\n\" \"$!\" > daemon.pid.tmp"
@@ -948,10 +952,10 @@ def test_ac_s2_integration_real_bwrap_orphaned_grandchild_cannot_escape(
         "sleep 300\n")
     launcher.chmod(stat.S_IRWXU)
     runner = LocalRunner(str(tmp_path / "local.json"))
-    handle = runner.start({
+    handle = runner.start(isolated_local_packet(tmp_path, {
         "attempt_id": "att-s2-daemon", "task_id": "t1",
         "task_revision": 1, "cwd": str(workdir),
-        "launcher": str(launcher)})
+        "launcher": str(launcher)}))
     row_init = runner._load()["handles"][handle]
     unit = row_init.get("scope_unit")
     cg_fs = row_init.get("cgroup_path")
