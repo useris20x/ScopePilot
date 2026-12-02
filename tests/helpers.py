@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 from scopepilot import accounts, gitops
 
@@ -106,3 +107,49 @@ def push_candidate(seed, attempt_id, files, message="candidate", base=None):
     gitops.git("push", "origin",
                f"HEAD:{gitops.attempt_ref(attempt_id)}", cwd=seed)
     return sha
+
+
+def make_local_packet(
+    tmp_path,
+    *,
+    attempt_id="att-1",
+    account_id="local-test",
+    launcher="sleep 30",
+    model=None,
+    task_id="t1",
+    task_revision=1,
+    base_sha=None,
+    allowed_paths=(),
+    catalog_updates=None,
+):
+    """Build an isolated sandboxed LocalRunner packet under tmp_path."""
+    root = Path(tmp_path) / f"local-{attempt_id}"
+    cwd = root / "worktree"
+    inbox = root / "inbox.git"
+    home = inbox / "home"
+    for d in (cwd, inbox, home):
+        d.mkdir(parents=True, exist_ok=True)
+    catalog = {
+        "agent_id": "test",
+        "account_id": account_id,
+        "env": {"HOME": str(home)},
+        "sandbox_rw_paths": [],
+        "models": {},
+    }
+    if catalog_updates:
+        catalog.update(catalog_updates)
+    packet = {
+        "attempt_id": attempt_id,
+        "account_id": account_id,
+        "task_id": task_id,
+        "task_revision": task_revision,
+        "base_sha": base_sha,
+        "allowed_paths": list(allowed_paths),
+        "cwd": str(cwd),
+        "inbox": str(inbox),
+        "launcher": launcher,
+        "catalog": catalog,
+    }
+    if model is not None:
+        packet["model"] = model
+    return packet

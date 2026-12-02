@@ -876,9 +876,14 @@ def _discover(args, conn, now):
             (acct.account_id,)).fetchone()
         meta_existing = (accounts.get_catalog_meta(conn, acct.account_id)
                          if existing is not None else None)
+        enable_state = accounts.catalog_enable_state(
+            conn, acct.account_id, data_dir=args.data_dir, catalog=cat)
+        current_evidence = enable_state["current_owner_evidence"]
+        stored_evidence = enable_state["stored_owner_evidence"]
         has_ev = bool(
-            acct.owner_evidence
-            or (meta_existing and meta_existing.get("owner_evidence")))
+            current_evidence
+            or (stored_evidence
+                and not enable_state["operator_hard_disabled"]))
         eff_enabled = (
             bool(existing["enabled"])
             if (existing is not None and (acct.enabled or has_ev))
@@ -907,11 +912,12 @@ def _discover(args, conn, now):
             disabled.append({
                 "agent": agent.agent_id,
                 "account_id": acct.account_id,
-                "reason": (acct.disabled_reason
+                "reason": (enable_state["disabled_reason"]
+                           or acct.disabled_reason
                            or (meta_existing or {}).get("disabled_reason")
                            or "disabled"),
             })
-        candidates.append((agent, acct, pf))
+        candidates.append((agent, acct, pf, enable_state))
 
     if signed_out_updates or args.enroll:
         with tx(conn):
@@ -931,7 +937,7 @@ def _discover(args, conn, now):
                     accounts.record_model_preflight(
                         conn, acct.account_id, agent=agent, result=pf, now=now)
             if args.enroll:
-                for agent, acct, pf in candidates:
+                for agent, acct, pf, enable_state in candidates:
                     aid = acct.account_id
                     row = conn.execute(
                         "SELECT enabled FROM accounts WHERE account_id=?",
@@ -973,13 +979,18 @@ def _discover(args, conn, now):
                             " capacity=? WHERE account_id=?",
                             (launcher, agent.teamrun_agent, acct.capacity,
                              aid))
-                        if not acct.enabled and not acct.owner_evidence:
+                        current_evidence = enable_state[
+                            "current_owner_evidence"]
+                        if not acct.enabled and not current_evidence:
                             meta = accounts.get_catalog_meta(conn, aid)
-                            if not (meta and meta.get("owner_evidence")):
+                            stored_evidence = (
+                                meta and meta.get("owner_evidence"))
+                            if (enable_state["operator_hard_disabled"]
+                                    or not stored_evidence):
                                 conn.execute(
                                     "UPDATE accounts SET enabled=0"
                                     " WHERE account_id=?", (aid,))
-                        elif acct.enabled and acct.owner_evidence:
+                        elif acct.enabled and current_evidence:
                             conn.execute(
                                 "UPDATE accounts SET enabled=1"
                                 " WHERE account_id=?", (aid,))
@@ -989,7 +1000,7 @@ def _discover(args, conn, now):
                         home_dir=acct.home_dir,
                         env=acct.env,
                         sandbox_rw_paths=acct.sandbox_rw_paths,
-                        disabled_reason=acct.disabled_reason,
+                        disabled_reason=enable_state["disabled_reason"],
                         catalog_disabled=acct.catalog_disabled,
                         owner_evidence=acct.owner_evidence,
                         allowed_tiers=agent.allowed_tiers,
@@ -1045,8 +1056,12 @@ def _list_catalog(args, conn):
             u_reason = "signed-out"
 
         db_enabled = bool(db_row["enabled"]) if is_enrolled else acct.enabled
+        enable_state = accounts.catalog_enable_state(
+            conn, aid, data_dir=args.data_dir, catalog=cat)
         has_evidence = bool(
-            acct.owner_evidence or (meta and meta.get("owner_evidence")))
+            enable_state["current_owner_evidence"]
+            or (enable_state["stored_owner_evidence"]
+                and not enable_state["operator_hard_disabled"]))
         if is_enrolled:
             eff_enabled = (db_enabled
                            if (acct.enabled or has_evidence) else False)
@@ -1056,7 +1071,8 @@ def _list_catalog(args, conn):
 
         if not eff_enabled:
             state = "disabled"
-            reason = (acct.disabled_reason
+            reason = (enable_state["disabled_reason"]
+                      or acct.disabled_reason
                       or (meta or {}).get("disabled_reason")
                       or "disabled")
         elif not usable:

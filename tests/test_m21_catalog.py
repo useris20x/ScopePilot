@@ -66,6 +66,28 @@ def _setup_isolated_host(tmp_path: Path, monkeypatch, *, bins=(), homes=(),
     return home, bindir
 
 
+def _agy_override_toml(extra_toml: str = "") -> str:
+    return (
+        "[agents.agy]\n"
+        "enabled = true\n"
+        'owner_evidence = "test: fake agy mount smoke verified in isolation"\n'
+        "[agents.agy.accounts.agy-useris20x]\n"
+        "enabled = true\n"
+        '[agents.agy.accounts."agy-andrius.daranda"]\n'
+        "enabled = true\n"
+        '[agents.agy.accounts."agy-studio.bars2"]\n'
+        "enabled = true\n"
+        "[agents.agy.accounts.agy-sentiqra]\n"
+        "enabled = true\n"
+        + extra_toml
+    )
+
+
+def _enable_fake_agy_override(data_dir, extra_toml: str = "") -> None:
+    (Path(data_dir) / "agents.toml").write_text(
+        _agy_override_toml(extra_toml))
+
+
 # ---------------------------------------------------------------------------
 # AC-C1: catalog as data, malformed fail-closed, operator override, spend
 # ---------------------------------------------------------------------------
@@ -102,15 +124,21 @@ def test_ac_c1_unit_packaged_catalog_complete():
         assert devin.models[paid_mid].tier == "paid"
     assert all(not m.paid for m in cat.agents["devin-kk"].models.values())
 
-    # Agy: 5 accounts, aegis20x disabled
+    # Agy: 5 accounts, gated disabled under D-246 pending P-5 live smoke;
+    # aegis20x retains its separate Google eligibility disabled reason.
     agy = cat.agents["agy"]
     assert agy.binary == "agy"
     assert agy.model_list_argv == ("agy", "models")
+    assert agy.enabled is False
+    assert agy.catalog_disabled is True
+    assert "D-246" in (agy.disabled_reason or "")
     assert set(agy.accounts) == {
         "agy-useris20x", "agy-andrius.daranda", "agy-studio.bars2",
         "agy-sentiqra", "agy-aegis20x",
     }
-    assert agy.accounts["agy-useris20x"].enabled is True
+    assert agy.accounts["agy-useris20x"].enabled is False
+    assert agy.accounts["agy-useris20x"].catalog_disabled is True
+    assert "D-246" in (agy.accounts["agy-useris20x"].disabled_reason or "")
     assert agy.accounts["agy-aegis20x"].enabled is False
     assert "eligibility" in agy.accounts["agy-aegis20x"].disabled_reason.lower()
     assert agy.accounts["agy-studio.bars2"].env == {
@@ -427,6 +455,169 @@ def test_ac_c3_unit_enable_refuses_catalog_disabled_without_evidence(
     assert payload["owner_evidence"] == "owner approved kiro 2026-12-01"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("override_toml", [
+    "[agents.kiro]\nenabled = false\n"
+    "disabled_reason = \"operator stop agent\"\n",
+    "[agents.kiro.accounts.kiro]\nenabled = false\n"
+    "disabled_reason = \"operator stop account\"\n",
+], ids=["agent", "account"])
+def test_ac_c3_m21_f3_unit_operator_disable_override_wins_stored_evidence(
+        env, tmp_path, monkeypatch, capsys, override_toml):
+    """AC-C3/M21-F3: an explicit current operator disable wins over stored
+    enable evidence immediately, and even fresh CLI evidence cannot enable the
+    account while that evidence-less override remains current."""
+    _setup_isolated_host(tmp_path, monkeypatch, bins=("kiro-cli",))
+    make_project(env, "p1")
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+    evidence = "owner approved kiro before the operator stop"
+    assert cli.main(["--data-dir", env.data_dir, "account", "enable",
+                     "--id", "kiro", "--owner-evidence", evidence]) == 0
+    capsys.readouterr()
+    assert accounts.select_account(
+        env.conn, exact("kiro"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == ("kiro", None)
+
+    (Path(env.data_dir) / "agents.toml").write_text(override_toml)
+
+    state = accounts.catalog_enable_state(
+        env.conn, "kiro", data_dir=env.data_dir)
+    assert state["operator_hard_disabled"] is True
+    assert state["stored_owner_evidence"] == evidence
+    assert state["current_owner_evidence"] is None
+    assert accounts.select_account(
+        env.conn, exact("kiro"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == (None, "operator-disabled")
+    with pytest.raises(Conflict, match="current operator override"):
+        accounts.set_enabled(env.conn, "kiro", True, now=env.clock.now(),
+                             data_dir=env.data_dir)
+    with pytest.raises(Conflict, match="current operator override"):
+        accounts.set_enabled(env.conn, "kiro", True,
+                             owner_evidence="fresh owner evidence",
+                             now=env.clock.now(), data_dir=env.data_dir)
+
+
+@pytest.mark.unit
+def test_ac_c3_m21_f3_unit_current_override_evidence_authorizes_enable(
+        env, tmp_path, monkeypatch, capsys):
+    """AC-C3/M21-F3: owner evidence in the current effective override may
+    authorize `account enable` even when the override keeps the account
+    disabled by default; the evidence is recorded in the enable event."""
+    _setup_isolated_host(tmp_path, monkeypatch, bins=("kiro-cli",))
+    evidence = "owner 2026-12-02 permits manual kiro enable"
+    (Path(env.data_dir) / "agents.toml").write_text(
+        "[agents.kiro.accounts.kiro]\n"
+        "enabled = false\n"
+        "disabled_reason = \"operator default off pending owner use\"\n"
+        f"owner_evidence = \"{evidence}\"\n")
+    make_project(env, "p1")
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+    assert env.conn.execute(
+        "SELECT enabled FROM accounts WHERE account_id='kiro'"
+    ).fetchone()["enabled"] == 0
+
+    assert cli.main(["--data-dir", env.data_dir, "account", "enable",
+                     "--id", "kiro"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["enabled"] is True
+    ev = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='account.enabled'"
+        " ORDER BY event_id DESC LIMIT 1").fetchone()
+    payload = json.loads(ev["payload"])
+    assert payload["owner_evidence"] == evidence
+    assert payload["catalog_override"] is True
+
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+    assert env.conn.execute(
+        "SELECT enabled FROM accounts WHERE account_id='kiro'"
+    ).fetchone()["enabled"] == 1
+    assert accounts.select_account(
+        env.conn, exact("kiro"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == ("kiro", None)
+
+
+@pytest.mark.integration
+def test_ac_c3_m21_f3_integration_enable_then_operator_disable_never_dispatches(
+        env, tmp_path, monkeypatch, capsys):
+    """AC-C3/M21-F3 integration: catalog-disabled kiro is enabled with owner
+    evidence and survives ordinary rediscovery; a later evidence-less operator
+    disable wins on rediscovery, keeps the old evidence only as audit metadata,
+    and selection/dispatch never pick the account."""
+    _setup_isolated_host(tmp_path, monkeypatch, bins=("kiro-cli",))
+    make_project(env, "p1")
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+    evidence = "owner approved kiro before operator disable"
+    assert cli.main(["--data-dir", env.data_dir, "account", "enable",
+                     "--id", "kiro", "--owner-evidence", evidence]) == 0
+    capsys.readouterr()
+
+    # Ordinary rediscovery without an operator disable preserves the manual
+    # owner-evidence enable; this is the initial AC-C3 catalog-disabled case.
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+    assert env.conn.execute(
+        "SELECT enabled FROM accounts WHERE account_id='kiro'"
+    ).fetchone()["enabled"] == 1
+    assert accounts.select_account(
+        env.conn, exact("kiro"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == ("kiro", None)
+
+    (Path(env.data_dir) / "agents.toml").write_text(
+        "[agents.kiro]\n"
+        "enabled = false\n"
+        "disabled_reason = \"operator hard stop after owner evidence\"\n")
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    rediscovered = json.loads(capsys.readouterr().out)
+    assert {
+        "agent": "kiro",
+        "account_id": "kiro",
+        "reason": "operator hard stop after owner evidence",
+    } in rediscovered["disabled"]
+
+    row = env.conn.execute(
+        "SELECT enabled FROM accounts WHERE account_id='kiro'").fetchone()
+    assert row["enabled"] == 0
+    meta = accounts.get_catalog_meta(env.conn, "kiro")
+    assert meta["owner_evidence"] == evidence
+    assert meta["catalog_disabled"] is True
+    assert meta["disabled_reason"] == "operator hard stop after owner evidence"
+
+    assert accounts.select_account(
+        env.conn, exact("kiro"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == (None, "disabled")
+    assert accounts.select_account(
+        env.conn, pool("pool:worker"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == (None, "pool-empty")
+
+    make_task(env, "t-kiro-f3", selector=pool("pool:worker"), backend="local")
+    pol = policy.load_policy(data_dir=env.data_dir)
+    d = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": env.runner}, now=env.clock.now(), policy=pol)
+    assert d["launched"] == []
+    assert d["waiting"] == [("t-kiro-f3", "pool-empty")]
+    assert env.conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
+
+    for argv in (["account", "enable", "--id", "kiro"],
+                 ["account", "enable", "--id", "kiro", "--owner-evidence",
+                  "fresh owner evidence"]):
+        rc = cli.main(["--data-dir", env.data_dir, *argv])
+        assert rc == 2
+        assert "current operator override" in capsys.readouterr().err
+    assert env.conn.execute(
+        "SELECT enabled FROM accounts WHERE account_id='kiro'"
+    ).fetchone()["enabled"] == 0
+
+
 @pytest.mark.integration
 def test_ac_c3_integration_kiro_discovered_disabled_never_selected(
         env, tmp_path, monkeypatch, capsys):
@@ -525,7 +716,8 @@ def test_ac_c4_integration_readiness_and_account_list_catalog(
     entries = {e["account_id"]: e for e in json.loads(capsys.readouterr().out)}
     assert len(entries) == 19
     assert entries["devin"]["state"] == "usable-not-enrolled"
-    assert entries["agy-useris20x"]["state"] == "usable-not-enrolled"
+    assert entries["agy-useris20x"]["state"] == "disabled"
+    assert "D-246" in entries["agy-useris20x"]["reason"]
     assert entries["kiro"]["state"] == "disabled"
     assert "temporarily disabled" in entries["kiro"]["reason"]
     assert entries["agy-aegis20x"]["state"] == "disabled"
@@ -555,7 +747,7 @@ def test_ac_c4_integration_readiness_and_account_list_catalog(
                      "--catalog"]) == 0
     after = {e["account_id"]: e for e in json.loads(capsys.readouterr().out)}
     assert after["devin"]["state"] == "enrolled-pooled"
-    assert after["agy-useris20x"]["state"] == "enrolled-pooled"
+    assert after["agy-useris20x"]["state"] == "disabled"
     assert after["kiro"]["state"] == "disabled"
     assert after["agy-aegis20x"]["state"] == "disabled"
 
@@ -603,6 +795,7 @@ def test_ac_c5_unit_catalog_policy_routing_and_worker_order(
     assert policy.critic_pool(pol, "B") == "pool:critic"
     assert policy.critic_pool(pol, "C") is None
 
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -687,6 +880,7 @@ def test_ac_c5_integration_devin_at_capacity_dispatches_agy_and_tier_c_local(
         bins=("devin", "devin-kk", "agy", "opencode", "codex"),
         homes=(".devin-kk", ".codex-personal"),
     )
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -789,6 +983,7 @@ def test_ac_c6_unit_per_account_model_routing_and_signed_out(
         homes=(".agy-accounts/studio.bars2", ".agy-accounts/sentiqra"),
         agy_script=agy_script,
     )
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     disc = json.loads(capsys.readouterr().out)
@@ -845,6 +1040,7 @@ def test_ac_c6_integration_fake_agy_changed_list_and_preflight_refusal(
         "exit 0\n",
     )
 
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -1315,6 +1511,7 @@ def test_ac_c6_integration_scheduler_reserve_model_routing_and_audit(
             "exit 0\n"
         ),
     )
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -1426,6 +1623,7 @@ def test_ac_c6_unknown_unit_live_model_recorded_paid_and_refused(
             "exit 0\n"
         ),
     )
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -1535,6 +1733,7 @@ def test_ac_c6_unknown_integration_fail_closed_custom_policy_and_owner_catalog(
             "exit 0\n"
         ),
     )
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -1648,10 +1847,11 @@ def test_ac_c6_unknown_integration_fail_closed_custom_policy_and_owner_catalog(
 
     # 5. Explicit owner catalog model in <data_dir>/agents.toml promotes the
     #    model to free and allows dispatch ONLY to the account offering it live.
-    (Path(env.data_dir) / "agents.toml").write_text(
+    _enable_fake_agy_override(
+        env.data_dir,
         '[agents.agy.models."mystery-live-model"]\n'
         'tier = "free"\n'
-        "paid = false\n"
+        "paid = false\n",
     )
     assert cli.main(["--data-dir", env.data_dir, "readiness"]) == 0
     capsys.readouterr()
@@ -1674,7 +1874,7 @@ def test_ac_c6_unknown_integration_fail_closed_custom_policy_and_owner_catalog(
                            now=env.clock.now(), runner=env.runner)
     env.conn.execute(
         "UPDATE tasks SET status='delivered' WHERE task_id='t-unk-default'")
-    (Path(env.data_dir) / "agents.toml").unlink()
+    _enable_fake_agy_override(env.data_dir)
     assert cli.main(["--data-dir", env.data_dir, "account", "discover",
                      "--enroll", "--project", "p1"]) == 0
     capsys.readouterr()
@@ -1689,3 +1889,105 @@ def test_ac_c6_unknown_integration_fail_closed_custom_policy_and_owner_catalog(
         policy=policy.load_policy(data_dir=env.data_dir))
     assert out_rev["launched"] == []
     assert out_rev["waiting"] == [("t-unk-after-remove", "spend-refused")]
+
+
+@pytest.mark.unit
+def test_m21_sandbox_r2_a1_unit_agy_gated_behind_c3_without_reading_creds(
+        env, tmp_path, monkeypatch, capsys):
+    """M21-SANDBOX-R2-A1 (D-246) unit: catalog agy accounts start gated
+    disabled under AC-C3 until sandboxed live startup smoke (P-5) provides
+    owner evidence; discovery never executes agy models or reads auth files,
+    readiness passes showing disabled reason, and enable requires evidence."""
+    probe_marker = tmp_path / "agy-probed"
+    home, bindir = _setup_isolated_host(
+        tmp_path, monkeypatch, bins=("agy",),
+        homes=(".agy-accounts/andrius.daranda", ".agy-accounts/aegis20x"),
+        agy_script=(
+            "#!/bin/sh\n"
+            f"touch {probe_marker}\n"
+            "exit 1\n"
+        ),
+    )
+    secret = home / ".agy-accounts" / "andrius.daranda" / "auth.json"
+    secret.write_text("SECRET_DO_NOT_READ")
+    secret.chmod(0o000)
+    try:
+        assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                         "--enroll", "--project", "p1"]) == 0
+        disc = json.loads(capsys.readouterr().out)
+        assert not probe_marker.exists()
+        disabled_ids = {d["account_id"]: d["reason"] for d in disc["disabled"]}
+        for aid in ("agy-useris20x", "agy-andrius.daranda"):
+            assert aid in disabled_ids
+            assert "D-246" in disabled_ids[aid]
+            row = env.conn.execute(
+                "SELECT enabled FROM accounts WHERE account_id=?", (aid,)
+            ).fetchone()
+            assert row["enabled"] == 0
+            meta = accounts.get_catalog_meta(env.conn, aid)
+            assert meta["catalog_disabled"] is True
+
+        pooled = readiness.check_agents_pooled(env.conn, env.data_dir)
+        assert pooled["status"] == "pass"
+        assert any(d["account_id"] == "agy-useris20x"
+                   for d in pooled["disabled"])
+
+        rc_refuse = cli.main(["--data-dir", env.data_dir, "account", "enable",
+                              "--id", "agy-useris20x"])
+        assert rc_refuse == 2
+        assert "owner-evidence" in capsys.readouterr().err
+
+        rc_allow = cli.main([
+            "--data-dir", env.data_dir, "account", "enable",
+            "--id", "agy-useris20x", "--owner-evidence",
+            "D-246 P-5 sandboxed live smoke ok"])
+        assert rc_allow == 0
+        assert json.loads(capsys.readouterr().out)["enabled"] is True
+
+        # Enabling [agents.agy] in override keeps agy-aegis20x eligibility-disabled.
+        _enable_fake_agy_override(env.data_dir)
+        cat = agent_catalog.load_catalog(data_dir=env.data_dir)
+        assert cat.agents["agy"].accounts["agy-useris20x"].enabled is True
+        assert cat.agents["agy"].accounts["agy-aegis20x"].enabled is False
+        assert "eligibility" in (
+            cat.agents["agy"].accounts["agy-aegis20x"].disabled_reason.lower())
+    finally:
+        secret.chmod(0o600)
+
+
+@pytest.mark.integration
+def test_m21_sandbox_r2_a1_integration_gated_agy_never_selected_until_enabled(
+        env, tmp_path, monkeypatch, capsys):
+    """M21-SANDBOX-R2-A1 (D-246) integration: discovered catalog agy accounts
+    are never selected or dispatched while gated disabled, and only become
+    selectable after explicit AC-C3 owner-evidence enable."""
+    _setup_isolated_host(
+        tmp_path, monkeypatch, bins=("agy",),
+        homes=(".agy-accounts/andrius.daranda",),
+    )
+    make_project(env, "p1")
+    scheduler.ensure_worker_slots(env.conn, 2)
+    assert cli.main(["--data-dir", env.data_dir, "account", "discover",
+                     "--enroll", "--project", "p1"]) == 0
+    capsys.readouterr()
+
+    make_task(env, "t-agy-gated", selector=pool("pool:worker"), backend="local")
+    pol = policy.load_policy(data_dir=env.data_dir)
+    d1 = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": env.runner}, now=env.clock.now(), policy=pol)
+    assert d1["launched"] == []
+    assert d1["waiting"] == [("t-agy-gated", "pool-empty")]
+    assert accounts.select_account(
+        env.conn, exact("agy-useris20x"), project_id="p1", role="worker",
+        backend="local", now=env.clock.now()) == (None, "disabled")
+
+    assert cli.main([
+        "--data-dir", env.data_dir, "account", "enable",
+        "--id", "agy-andrius.daranda", "--owner-evidence",
+        "P-5 sandboxed agy smoke passed"]) == 0
+    capsys.readouterr()
+    d2 = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": env.runner}, now=env.clock.now(), policy=pol)
+    assert len(d2["launched"]) == 1
+    assert attempt_row(env, d2["launched"][0])["account_id"] == (
+        "agy-andrius.daranda")

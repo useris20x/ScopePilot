@@ -162,7 +162,8 @@ teamrun_agent = "agy"
 roles = ["worker"]
 default_model = "gemini-4-hydrogen-high"
 capacity = 1
-enabled = true
+enabled = false
+disabled_reason = "D-246: sandboxed live agy startup smoke pending (P-5)"
 
 [agents.agy.models."gemini-4-hydrogen-low"]
 tier = "free"
@@ -188,25 +189,29 @@ paid = false
 home_dir = "~"
 env = {}
 sandbox_rw_paths = []
-enabled = true
+enabled = false
+disabled_reason = "D-246: sandboxed live agy startup smoke pending (P-5)"
 
 [agents.agy.accounts."agy-andrius.daranda"]
 home_dir = "~/.agy-accounts/andrius.daranda"
 env = { HOME = "~/.agy-accounts/andrius.daranda" }
 sandbox_rw_paths = ["~/.agy-accounts/andrius.daranda"]
-enabled = true
+enabled = false
+disabled_reason = "D-246: sandboxed live agy startup smoke pending (P-5)"
 
 [agents.agy.accounts."agy-studio.bars2"]
 home_dir = "~/.agy-accounts/studio.bars2"
 env = { HOME = "~/.agy-accounts/studio.bars2" }
 sandbox_rw_paths = ["~/.agy-accounts/studio.bars2"]
-enabled = true
+enabled = false
+disabled_reason = "D-246: sandboxed live agy startup smoke pending (P-5)"
 
 [agents.agy.accounts.agy-sentiqra]
 home_dir = "~/.agy-accounts/sentiqra"
 env = { HOME = "~/.agy-accounts/sentiqra" }
 sandbox_rw_paths = ["~/.agy-accounts/sentiqra"]
-enabled = true
+enabled = false
+disabled_reason = "D-246: sandboxed live agy startup smoke pending (P-5)"
 
 [agents.agy.accounts.agy-aegis20x]
 home_dir = "~/.agy-accounts/aegis20x"

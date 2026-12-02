@@ -201,9 +201,8 @@ def test_ac_s3_fake_probe_during_inflight_start_is_never_never(tmp_path):
 @pytest.mark.unit
 def test_ac_s3_local_start_clears_intent_and_probes_launched(tmp_path):
     runner = LocalRunner(str(tmp_path / "local.json"))
-    handle = runner.start({"attempt_id": "att-1",
-                           "launcher": "sleep 30",
-                           "task_id": "t1", "task_revision": 1})
+    handle = runner.start(helpers.make_local_packet(
+        tmp_path, attempt_id="att-1", launcher="sleep 30"))
     try:
         assert handle == "local-att-1"
         assert not runner._intents.exists("att-1")
@@ -225,7 +224,8 @@ def test_ac_s3_local_prespawn_failure_discharges_intent(tmp_path):
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner._save({"handles": {}})          # store exists for 'never'
     with pytest.raises(RuntimeError, match="no launcher"):
-        runner.start({"attempt_id": "att-1"})
+        runner.start(helpers.make_local_packet(
+            tmp_path, attempt_id="att-1", launcher="   "))
     assert not runner._intents.exists("att-1")
     assert runner.probe("att-1") == "never"
 
@@ -237,8 +237,9 @@ def test_ac_s3_local_exec_failure_proves_non_spawn(tmp_path):
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner._save({"handles": {}})
     with pytest.raises(FileNotFoundError):
-        runner.start({"attempt_id": "att-1",
-                      "launcher": "no-such-binary-ac-s3-xyz"})
+        runner.start(helpers.make_local_packet(
+            tmp_path, attempt_id="att-1",
+            launcher="no-such-binary-ac-s3-xyz"))
     assert not runner._intents.exists("att-1")
     assert runner.probe("att-1") == "never"
 
@@ -268,7 +269,8 @@ def test_ac_s3_local_spawn_then_handle_failure_keeps_intent(
     runner._save = boom                    # die right after the spawn
     try:
         with pytest.raises(RuntimeError, match="persist failed"):
-            runner.start({"attempt_id": "att-1", "launcher": "sleep 30"})
+            runner.start(helpers.make_local_packet(
+                tmp_path, attempt_id="att-1", launcher="sleep 30"))
         assert spawned, "the child really spawned"
         assert runner._intents.exists("att-1")
         # the intent even records the orphan's pid for follow-up
@@ -306,13 +308,15 @@ def test_ac_s3_local_ambiguous_spawn_exception_preserves_intent(
     reconstructed runner agrees."""
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner._save({"handles": {}})
+    packet = helpers.make_local_packet(
+        tmp_path, attempt_id="att-1", launcher="sleep 30")
 
     def ambiguous(*args, **kwargs):
         raise RuntimeError("spawn outcome unknown")
 
     monkeypatch.setattr(subprocess, "Popen", ambiguous)
     with pytest.raises(RuntimeError, match="spawn outcome unknown"):
-        runner.start({"attempt_id": "att-1", "launcher": "sleep 30"})
+        runner.start(packet)
     assert runner._intents.exists("att-1")
     assert runner.probe("att-1") == "unknown"
     r2 = LocalRunner(str(tmp_path / "local.json"))     # restart
@@ -327,13 +331,15 @@ def test_ac_s3_local_spawn_oserror_proves_non_spawn(
     discharged and probe may honestly answer 'never'."""
     runner = LocalRunner(str(tmp_path / "local.json"))
     runner._save({"handles": {}})
+    packet = helpers.make_local_packet(
+        tmp_path, attempt_id="att-1", launcher="sleep 30")
 
     def no_spawn(*args, **kwargs):
         raise OSError(errno.EAGAIN, "resource temporarily unavailable")
 
     monkeypatch.setattr(subprocess, "Popen", no_spawn)
     with pytest.raises(OSError):
-        runner.start({"attempt_id": "att-1", "launcher": "sleep 30"})
+        runner.start(packet)
     assert not runner._intents.exists("att-1")
     assert runner.probe("att-1") == "never"
 
@@ -406,7 +412,8 @@ def test_ac_s3_intent_dir_fsync_failure_blocks_start(
 
     monkeypatch.setattr(runners, "_fsync_dir", boom)
     with pytest.raises(OSError, match="dir fsync failed"):
-        runner.start({"attempt_id": "att-1", "launcher": "sleep 30"})
+        runner.start(helpers.make_local_packet(
+            tmp_path, attempt_id="att-1", launcher="sleep 30"))
     assert not spawned                           # spawn never attempted
     assert runner.probe("att-1") == "unknown"
 
@@ -422,6 +429,8 @@ def test_ac_s3_handle_save_fsync_failure_fails_closed(
     state_path = str(tmp_path / "local.json")
     runner = LocalRunner(state_path)
     os.makedirs(runner._intents.dir)   # isolate the failure to _save
+    packet = helpers.make_local_packet(
+        tmp_path, attempt_id="att-1", launcher="sleep 30")
     spawned = []
     real_popen = subprocess.Popen
 
@@ -441,7 +450,7 @@ def test_ac_s3_handle_save_fsync_failure_fails_closed(
     monkeypatch.setattr(runners, "_fsync_dir", fail_state_dir)
     try:
         with pytest.raises(OSError, match="dir fsync failed"):
-            runner.start({"attempt_id": "att-1", "launcher": "sleep 30"})
+            runner.start(packet)
         assert spawned                           # child really spawned
         assert runner._intents.exists("att-1")   # intent preserved
         # evidence is never 'never' while a child may live — the

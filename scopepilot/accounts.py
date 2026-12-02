@@ -1,4 +1,6 @@
 import json
+import tomllib
+from pathlib import Path
 
 from . import agent_catalog
 from .db import record_event, tx
@@ -445,24 +447,108 @@ def _infer_data_dir(conn):
     return None
 
 
-def _catalog_disabled_reason(conn, account_id, *, data_dir=None):
-    """Return disabled reason if ``account_id`` is catalog-disabled without
-    an operator-override ``owner_evidence``, else None."""
-    meta = get_catalog_meta(conn, account_id)
-    if meta is not None and meta["catalog_disabled"]:
-        return meta["disabled_reason"] or "catalog-disabled"
-    dd = data_dir if data_dir is not None else _infer_data_dir(conn)
+def _operator_override_data(data_dir):
+    """Read the already-validated operator override TOML for provenance.
+
+    The merged catalog intentionally does not expose whether ``enabled=false``
+    came from the packaged catalog or from the current operator override.
+    M21-F3 depends on that distinction: an explicit operator disable is a
+    hard barrier, while the packaged disabled default may be enabled with
+    fresh owner evidence. ``load_catalog`` is always called before this data
+    is consumed, so malformed input has already failed closed; parse errors
+    here are still treated as catalog errors rather than ignored.
+    """
+    if data_dir is None:
+        return {}
+    path = Path(data_dir) / "agents.toml"
+    if not path.exists():
+        return {}
     try:
-        cat = agent_catalog.load_catalog(data_dir=dd)
-    except agent_catalog.CatalogError:
-        # Fail closed if override catalog is malformed, or check packaged.
-        raise
+        raw = path.read_bytes()
+    except OSError as e:
+        raise agent_catalog.CatalogError(
+            f"{path}: cannot read override catalog: {e}") from e
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise agent_catalog.CatalogError(
+            f"{path}: invalid catalog TOML: {e}") from e
+    return data if isinstance(data, dict) else {}
+
+
+def _operator_override_disable_info(data_dir, agent_id, account_id, *,
+                                    override_data=None):
+    """Return (explicitly_disabled, override_reason) for an agent/account."""
+    data = (override_data if override_data is not None
+            else _operator_override_data(data_dir))
+    agents = data.get("agents", {})
+    if not isinstance(agents, dict):
+        return False, None
+    entry = agents.get(agent_id)
+    if not isinstance(entry, dict):
+        return False, None
+    if entry.get("enabled") is False:
+        return True, entry.get("disabled_reason")
+    raw_accounts = entry.get("accounts", {})
+    if not isinstance(raw_accounts, dict):
+        return False, None
+    acct = raw_accounts.get(account_id)
+    if isinstance(acct, dict) and acct.get("enabled") is False:
+        return True, acct.get("disabled_reason")
+    return False, None
+
+
+def catalog_enable_state(conn, account_id, *, data_dir=None, catalog=None):
+    """Current catalog/override enable state for one account.
+
+    ``current_owner_evidence`` is evidence supplied by the *current* effective
+    catalog/override. ``stored_owner_evidence`` is audit/state evidence recorded
+    in the database by an earlier enable or discovery. An explicit current
+    operator disable without current evidence is exposed as
+    ``operator_hard_disabled`` and must dominate the stored evidence (M21-F3).
+    """
+    meta = get_catalog_meta(conn, account_id)
+    dd = data_dir if data_dir is not None else _infer_data_dir(conn)
+    cat = catalog if catalog is not None else agent_catalog.load_catalog(
+        data_dir=dd)
     found = cat.find_account(account_id)
+
+    state = {
+        "meta": meta,
+        "agent": None,
+        "account": None,
+        "catalog_disabled": bool(meta and meta["catalog_disabled"]),
+        "effective_disabled": bool(meta and meta["catalog_disabled"]),
+        "disabled_reason": ((meta or {}).get("disabled_reason")
+                            if meta else None),
+        "stored_owner_evidence": (meta or {}).get("owner_evidence"),
+        "current_owner_evidence": None,
+        "operator_disabled": False,
+        "operator_disabled_reason": None,
+        "operator_hard_disabled": False,
+    }
     if found is not None:
-        _agent, acct = found
-        if acct.catalog_disabled and not acct.owner_evidence:
-            return acct.disabled_reason or "catalog-disabled"
-    return None
+        agent, acct = found
+        current_evidence = acct.owner_evidence or agent.owner_evidence
+        op_disabled, op_reason = _operator_override_disable_info(
+            dd, agent.agent_id, account_id)
+        state.update({
+            "agent": agent,
+            "account": acct,
+            "catalog_disabled": bool(
+                state["catalog_disabled"] or acct.catalog_disabled
+                or agent.catalog_disabled),
+            "effective_disabled": not acct.enabled,
+            "disabled_reason": (op_reason or acct.disabled_reason
+                                or agent.disabled_reason
+                                or state["disabled_reason"]),
+            "current_owner_evidence": current_evidence,
+            "operator_disabled": op_disabled,
+            "operator_disabled_reason": op_reason,
+        })
+    state["operator_hard_disabled"] = bool(
+        state["operator_disabled"] and not state["current_owner_evidence"])
+    return state
 
 
 def set_enabled(conn, account_id, enabled, now=None, *,
@@ -475,20 +561,31 @@ def set_enabled(conn, account_id, enabled, now=None, *,
         else None
     )
     if enabled:
-        reason = _catalog_disabled_reason(
+        state = catalog_enable_state(
             conn, account_id, data_dir=data_dir)
-        if reason is not None:
-            if not evidence_clean:
+        reason = state["disabled_reason"] or "catalog-disabled"
+        if state["operator_hard_disabled"]:
+            raise Conflict(
+                f"account {account_id} is disabled by the current operator "
+                f"override ({reason}); remove the override or supply "
+                "owner_evidence in the current catalog override to enable")
+        if state["catalog_disabled"]:
+            current_evidence = state["current_owner_evidence"]
+            if not evidence_clean and not current_evidence:
                 raise Conflict(
                     f"account {account_id} is catalog-disabled ({reason}); "
                     "--owner-evidence TEXT is required to enable")
-            ev_payload["owner_evidence"] = evidence_clean
-            ev_payload["catalog_override"] = True
-            if _table_exists(conn, "account_catalog_meta"):
-                conn.execute(
-                    "UPDATE account_catalog_meta SET owner_evidence=?,"
-                    " updated_at=? WHERE account_id=?",
-                    (evidence_clean, str(now or ""), account_id))
+            if evidence_clean:
+                ev_payload["owner_evidence"] = evidence_clean
+                ev_payload["catalog_override"] = True
+                if _table_exists(conn, "account_catalog_meta"):
+                    conn.execute(
+                        "UPDATE account_catalog_meta SET owner_evidence=?,"
+                        " updated_at=? WHERE account_id=?",
+                        (evidence_clean, str(now or ""), account_id))
+            elif current_evidence:
+                ev_payload["owner_evidence"] = current_evidence
+                ev_payload["catalog_override"] = True
         elif evidence_clean:
             ev_payload["owner_evidence"] = evidence_clean
     conn.execute("UPDATE accounts SET enabled=? WHERE account_id=?",
@@ -564,6 +661,11 @@ def _check_eligibility(conn, account_id, *, project_id, role, backend,
 
     if not a["enabled"] and add("disabled"):
         return reasons
+    dd = _infer_data_dir(conn)
+    if dd is not None and (Path(dd) / "agents.toml").exists():
+        state = catalog_enable_state(conn, account_id, data_dir=dd)
+        if state["operator_hard_disabled"] and add("operator-disabled"):
+            return reasons
     if a["lifecycle"] != "active" and add(f"lifecycle-{a['lifecycle']}"):
         return reasons
     if a["health"] == "expired" and add("health-expired"):

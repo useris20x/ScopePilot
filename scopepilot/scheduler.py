@@ -166,11 +166,17 @@ def _diagnostic_null_reasons(
 
 
 def _collect_runner_diagnostics(handle, runner):
-    """Gather runner diagnostics and status without inventing exit/signal while running."""
+    """Gather runner diagnostics and whether terminal status is confirmed.
+
+    Runner-derived values are final only when inspect/collect explicitly
+    confirm a terminal status (`exited`, `cancelled`, `finished`) with no
+    errors, no provisional flag, and no contradictory status.
+    """
     values = {}
     reasons = {}
     errors = []
-    observed_status = None
+    statuses = {}
+    provisional_flagged = False
     for operation in ("inspect", "collect"):
         method = getattr(runner, operation, None)
         if not callable(method):
@@ -181,20 +187,54 @@ def _collect_runner_diagnostics(handle, runner):
             errors.append(f"runner {operation} failed ({type(exc).__name__})")
             continue
         if isinstance(evidence, dict):
-            if evidence.get("status") is not None:
-                observed_status = evidence.get("status")
+            status = evidence.get("status")
+            if status is not None:
+                statuses[operation] = status
+            if evidence.get("provisional"):
+                provisional_flagged = True
             for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
-                if evidence.get(key) is not None:
-                    values[key] = evidence[key]
+                if evidence.get(key) is None:
+                    continue
+                if (key in ("exit_code", "exit_signal")
+                        and status is not None
+                        and status not in _TERMINAL_STATUSES):
+                    continue
+                values[key] = evidence[key]
             ev_reasons = evidence.get("unknown_reasons")
             if isinstance(ev_reasons, dict):
                 for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
                     if ev_reasons.get(key):
                         reasons[key] = ev_reasons[key]
-    if observed_status == "running":
+    inspect_status = statuses.get("inspect")
+    collect_status = statuses.get("collect")
+    observed_status = (
+        collect_status if collect_status is not None else inspect_status)
+    contradictory = False
+    if errors or provisional_flagged:
+        confirmed_terminal = False
+    elif collect_status is not None:
+        if collect_status not in _TERMINAL_STATUSES:
+            confirmed_terminal = False
+            if inspect_status in _TERMINAL_STATUSES:
+                contradictory = True
+        elif inspect_status is not None and inspect_status not in (
+                _TERMINAL_STATUSES | {"running"}):
+            confirmed_terminal = False
+            contradictory = True
+        else:
+            confirmed_terminal = True
+    elif inspect_status is not None:
+        confirmed_terminal = inspect_status in _TERMINAL_STATUSES
+    else:
+        confirmed_terminal = False
+    if not confirmed_terminal and (
+            errors or contradictory or provisional_flagged
+            or observed_status is not None):
         values.pop("exit_code", None)
         values.pop("exit_signal", None)
-    return values, reasons, errors, observed_status
+    return (
+        values, reasons, errors, observed_status,
+        confirmed_terminal, contradictory)
 
 
 def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
@@ -223,9 +263,11 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
         if key in fields:
             fields[key] = None
     evidence_reasons = dict(d.get("unknown_reasons") or {})
+    prov_reason = (d.get("provisional_reason")
+                   or "running_at_terminal_record")
     for key in provisional:
         if key in fields:
-            evidence_reasons.setdefault(key, "running_at_terminal_record")
+            evidence_reasons.setdefault(key, prov_reason)
     is_acpx = (_task_field(att, "runner") == "acpx"
                or _task_field(att, "backend") == "acpx")
     null_reasons = _diagnostic_null_reasons(
@@ -246,8 +288,8 @@ def record_attempt_end(conn, attempt_id, *, now, diagnostics=None):
         " last_output_at=COALESCE(last_output_at, ?),"
         " log_bytes=COALESCE(log_bytes, ?)"
         " WHERE attempt_id=?",
-        (now, None if exit_known else exit_code,
-         None if exit_known else exit_signal, wall,
+        (now, None if exit_known else fields["exit_code"],
+         None if exit_known else fields["exit_signal"], wall,
          fields["last_output_at"], fields["log_bytes"], attempt_id))
     if first_end:
         payload = {
@@ -270,14 +312,19 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
     reasons = dict(result.get("unknown_reasons") or {})
     handle = att["external_handle"]
     observed_status = None
+    confirmed_terminal = False
+    contradictory = False
+    errors = []
     runner_evidence = {}
     runner_reasons = {}
     if runner is not None and handle is not None:
-        runner_evidence, runner_reasons, errors, observed_status = \
+        (runner_evidence, runner_reasons, errors,
+         observed_status, confirmed_terminal, contradictory) = \
             _collect_runner_diagnostics(handle, runner)
         for err in errors:
             for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
-                reasons.setdefault(key, err)
+                if result.get(key) is None:
+                    reasons.setdefault(key, err)
     runner_keys = set()
     for key, value in runner_evidence.items():
         if result.get(key) is None:
@@ -289,15 +336,38 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
     reason = unavailable_reason
     if runner is not None and handle is None:
         reason = "attempt has no external handle"
-    elif (_task_field(att, "backend") != "ao"
-          and running_reason and observed_status == "running"):
-        reason = running_reason
+    elif (runner is not None and handle is not None
+          and _task_field(att, "backend") != "ao"
+          and not confirmed_terminal):
+        if errors:
+            prov_reason = errors[0]
+            reason = reason or prov_reason
+        elif contradictory:
+            prov_reason = "runner reported contradictory status"
+            reason = reason or prov_reason
+        elif observed_status == "running" and running_reason:
+            prov_reason = running_reason
+            reason = running_reason
+        elif observed_status == "running":
+            prov_reason = reason or "running_at_terminal_record"
+        elif observed_status is not None:
+            prov_reason = f"runner status {observed_status!r} is not terminal"
+            reason = reason or prov_reason
+        else:
+            prov_reason = "runner supplied no terminal status"
+            reason = reason or prov_reason
+        if unavailable_reason is not None:
+            for exit_key in ("exit_code", "exit_signal"):
+                if exit_key in runner_keys:
+                    result.pop(exit_key, None)
+                    runner_keys.discard(exit_key)
         provisional = {
             key: result[key] for key in sorted(runner_keys)
             if result.get(key) is not None
         }
         if provisional:
             result["provisional_diagnostics"] = provisional
+            result["provisional_reason"] = prov_reason
     if reason:
         code = result.get("exit_code")
         sig = result.get("exit_signal")
@@ -319,7 +389,7 @@ def _attempt_end_diagnostics(att, runner=None, diagnostics=None, *,
 def _backfill_terminal_diagnostics(conn, runners, *, now=None,
                                    project_id=None):
     """Fill NULL terminal diagnostic fields for ended non-AO attempts from
-    runner evidence; never overwrite non-NULL values or invent exit/signal."""
+    confirmed terminal runner evidence; never overwrite non-NULL values."""
     q = (
         "SELECT attempt_id, project_id, runner, backend, external_handle"
         " FROM attempts"
@@ -343,9 +413,10 @@ def _backfill_terminal_diagnostics(conn, runners, *, now=None,
         runner = (runners or {}).get(row["runner"] or row["backend"])
         if runner is None:
             continue
-        values, runner_reasons, errors, observed_status = \
+        (values, runner_reasons, errors, _observed_status,
+         confirmed_terminal, _contradictory) = \
             _collect_runner_diagnostics(row["external_handle"], runner)
-        if observed_status == "running":
+        if not confirmed_terminal:
             continue
         exit_code, exit_signal = _normalize_exit(
             values.get("exit_code"), values.get("exit_signal"))
@@ -388,17 +459,27 @@ def _backfill_terminal_diagnostics(conn, runners, *, now=None,
                 " 'attempt.diagnostics_updated')"
                 " ORDER BY event_id DESC LIMIT 1",
                 (att["attempt_id"],)).fetchone()
-            had_running_reason = False
+            had_provisional_reason = False
             if prev_ev is not None:
                 try:
-                    prev_reasons = (json.loads(prev_ev["payload"])
-                                    .get("null_reasons") or {})
-                    had_running_reason = (
-                        "running_at_terminal_record"
-                        in prev_reasons.values())
+                    prev_payload = json.loads(prev_ev["payload"])
+                    prev_reasons = prev_payload.get("null_reasons") or {}
+                    had_provisional_reason = (
+                        bool(prev_payload.get("provisional_diagnostics"))
+                        or any(
+                            v == "running_at_terminal_record"
+                            or (isinstance(v, str) and (
+                                v.startswith("runner status ")
+                                or v.startswith("runner inspect failed")
+                                or v.startswith("runner collect failed")
+                                or v in (
+                                    "runner supplied no terminal status",
+                                    "runner reported contradictory status",
+                                )))
+                            for v in prev_reasons.values()))
                 except (TypeError, ValueError, AttributeError):
                     pass
-            if not filled and not had_running_reason:
+            if not filled and not had_provisional_reason:
                 continue
             final_fields = {k: after[k] for k in _ATTEMPT_DIAGNOSTIC_FIELDS}
             err_reason = errors[0] if errors else None
@@ -1476,13 +1557,110 @@ def _launch_packet(conn, attempt):
         conn, packet.get("allowed_paths") or [], limit=20)
     packet["prompt"] = _prompt(packet)
     cwd = _attempt_workspace(conn, attempt)
+    data_dir = _data_dir(conn)
     if cwd:
         packet["cwd"] = cwd
+        inbox = (os.path.join(data_dir, "inbox",
+                              f"{attempt['attempt_id']}.git")
+                 if data_dir else None)
+        if inbox and os.path.isdir(inbox):
+            packet["inbox"] = os.path.realpath(inbox)
     if attempt["account_id"]:
         row = conn.execute(
             "SELECT launcher FROM accounts WHERE account_id=?",
             (attempt["account_id"],)).fetchone()
         packet["launcher"] = row["launcher"] if row else None
+
+        auth = conn.execute(
+            "SELECT payload FROM events"
+            " WHERE kind='dispatch.authorized' AND attempt_id=?"
+            " ORDER BY event_id DESC LIMIT 1",
+            (attempt["attempt_id"],)).fetchone()
+        auth_model = None
+        projected = 0.0
+        if auth is not None:
+            try:
+                auth_payload = json.loads(auth["payload"])
+                auth_model = auth_payload.get("model")
+                projected = float(auth_payload.get("projected_usd") or 0.0)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                auth_model = None
+                projected = 0.0
+
+        # M21-F1/F2 launch seam: catalog-enrolled local accounts carry
+        # their trusted launch metadata (never credential file contents)
+        # to LocalRunner. Env/rw paths come from discovery's durable
+        # account metadata; the live catalog supplies only the agent's
+        # default model, while account_models carries the freshest
+        # paid/availability state. Legacy/manual local accounts without
+        # catalog metadata receive a synthesized minimal sandbox profile
+        # confined to <inbox>/home with no extra rw paths or catalog
+        # defaults. The runner revalidates all of it before spawn.
+        meta = accounts.get_catalog_meta(conn, attempt["account_id"])
+        if meta is not None:
+            launch_meta = {
+                "agent_id": meta["agent_id"],
+                "provider": None,
+                "account_id": attempt["account_id"],
+                "home_dir": meta.get("home_dir"),
+                "env": dict(meta.get("env") or {}),
+                "sandbox_rw_paths": list(meta.get("sandbox_rw_paths") or []),
+                "signed_out": bool(meta.get("signed_out")),
+                "live_models": meta.get("live_models"),
+                "models": {},
+                "default_model": None,
+                "authorized_projected_usd": projected,
+            }
+            try:
+                from . import agent_catalog
+                catalog = agent_catalog.load_catalog(data_dir=data_dir)
+                found = catalog.find_account(attempt["account_id"])
+            except Exception as e:
+                raise RuntimeError(
+                    f"attempt {attempt['attempt_id']}: catalog launch "
+                    f"metadata unavailable for {attempt['account_id']}: {e}"
+                ) from e
+            if found is not None:
+                agent, _acct = found
+                launch_meta["agent_id"] = agent.agent_id
+                launch_meta["provider"] = agent.provider
+                launch_meta["default_model"] = agent.default_model
+                for mid, spec in agent.models.items():
+                    launch_meta["models"][mid] = {
+                        "paid": bool(spec.paid), "tier": spec.tier,
+                        "status": "available", "roles": list(spec.roles),
+                    }
+            for mid, mrow in accounts.get_account_models(
+                    conn, attempt["account_id"]).items():
+                # A live-only row is deliberately retained even when it is
+                # uncatalogued: discovery marks it unknown/paid, and the
+                # runner fails it closed. Stale catalog rows for models the
+                # current catalog no longer offers are not revived.
+                if mid in launch_meta["models"] or mrow.get("source") == "live":
+                    launch_meta["models"][mid] = {
+                        "paid": bool(mrow.get("paid")),
+                        "tier": mrow.get("tier"),
+                        "status": mrow.get("status"),
+                        "roles": list(mrow.get("roles") or []),
+                    }
+            packet["catalog"] = launch_meta
+        elif ((attempt["runner"] or attempt["backend"]) == "local"
+              and packet.get("inbox")):
+            inbox_home = os.path.join(packet["inbox"], "home")
+            packet["catalog"] = {
+                "agent_id": None,
+                "manual": True,
+                "account_id": attempt["account_id"],
+                "home_dir": inbox_home,
+                "env": {"HOME": inbox_home},
+                "sandbox_rw_paths": [],
+                "signed_out": False,
+                "live_models": None,
+                "models": {},
+                "default_model": None,
+                "authorized_model": auth_model,
+                "authorized_projected_usd": projected,
+            }
     return packet
 
 
