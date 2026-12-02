@@ -31,7 +31,7 @@ def _run_cli(*args, extra_env=None):
     if extra_env:
         command_env.update(extra_env)
     return subprocess.run(
-        [sys.executable, "-m", "scopepilot", *args],
+        [sys.executable, str(ROOT / "tests/m21_fake_cli.py"), *args],
         cwd=ROOT, env=command_env, text=True, capture_output=True, timeout=20)
 
 
@@ -193,7 +193,8 @@ def test_ac_d1_f3_r2_cli_stop_supplies_non_ao_runner_diagnostics(
     last_out = env.clock.now() - 2
     state = cli_fake._load()
     state["handles"][fake_handle].update(
-        status="finished", exit_code=7, last_output_at=last_out, log_bytes=37)
+        status="finished", exit_code=7, last_output_at=last_out, log_bytes=37,
+        collect_evidence={"last_output_at": last_out, "log_bytes": 37})
     cli_fake._save(state)
 
     res_fake = _run_cli(

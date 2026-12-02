@@ -436,6 +436,17 @@ def test_ac_d1_f3_r3_integration_running_stop_revoke_handoff_and_backfill(
     running_at_terminal_record; (d) still-running reconcile never invents
     exit/signal; (b) after exit, reconcile backfills NULLs + records event;
     (c) pre-existing non-NULL values are never overwritten."""
+    original_collect = env.runner.collect
+
+    def collect_with_terminal_logs(handle):
+        result = original_collect(handle)
+        observation = env.runner.inspect(handle)
+        if observation.get("status") in ("finished", "cancelled"):
+            result.update({k: observation[k] for k in ("last_output_at", "log_bytes")
+                           if k in observation})
+        return result
+
+    env.runner.collect = collect_with_terminal_logs
     scheduler.ensure_worker_slots(env.conn, 4)
     for aid in ("a-stop", "a-rev", "a-ho", "a-keep"):
         make_account(env, aid, grants=[FAKE_GRANT])

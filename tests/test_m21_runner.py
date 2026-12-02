@@ -483,10 +483,12 @@ def test_m21_f1_integration_fake_provider_runs_inside_bwrap_and_sees_account_env
     runner = LocalRunner(str(tmp_path / "local.json"))
     handle = runner.start(packet)
     deadline = time.time() + 5
-    while time.time() < deadline and not env_capture.exists():
+    while time.time() < deadline and runner.inspect(handle)["status"] != "exited":
         time.sleep(0.05)
 
+    assert runner.inspect(handle)["status"] == "exited", "fake provider did not finish"
     assert env_capture.exists(), "fake provider did not write inside its rw account home"
+    assert secret_capture.exists(), "fake provider did not finish its capture"
     env_lines = env_capture.read_text().splitlines()
     assert f"HOME={account_home}" in env_lines
     assert f"CODEX_HOME={codex_home}" in env_lines

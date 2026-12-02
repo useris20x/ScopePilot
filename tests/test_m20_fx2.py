@@ -24,7 +24,7 @@ def _run_cli(*args):
     command_env["PYTHONPATH"] = (
         str(ROOT) + os.pathsep + command_env.get("PYTHONPATH", ""))
     return subprocess.run(
-        [sys.executable, "-m", "scopepilot", *args],
+        [sys.executable, str(ROOT / "tests/m21_fake_cli.py"), *args],
         cwd=ROOT, env=command_env, text=True, capture_output=True, timeout=20)
 
 
@@ -46,6 +46,9 @@ def _persist_fake_handle_state(runner, env, attempt_id, **fields):
         (attempt_id,)).fetchone()
     handle = row["external_handle"]
     state = runner._load()
+    if fields.get("status") in ("finished", "cancelled"):
+        fields["collect_evidence"] = {
+            key: fields[key] for key in ("last_output_at", "log_bytes") if key in fields}
     state["handles"][handle].update(fields)
     runner._save(state)
     return handle
@@ -221,6 +224,24 @@ def test_ac_d1_f3_cli_revoke_records_runner_diagnostics(env):
     assert ev["diagnostics"]["exit_code"] == 9
     assert ev["null_reasons"]["exit_signal"] == (
         "process ended with an exit code")
+
+
+@pytest.mark.integration
+def test_m21_f7_cli_revoke_does_not_finalize_inspect_only_logs(env):
+    runner = _cli_runner(env)
+    attempt_id = _launch(env, runner=runner)
+    handle = _persist_fake_handle_state(
+        runner, env, attempt_id, status="finished", exit_code=0,
+        last_output_at=1, log_bytes=3)
+    state = runner._load()
+    state["handles"][handle]["collect_evidence"] = {}
+    runner._save(state)
+    result = _run_cli("--data-dir", env.data_dir, "account", "revoke", "--id", "a1")
+    assert result.returncode == 0, result.stderr
+    row = env.conn.execute(
+        "SELECT exit_code, last_output_at, log_bytes FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    assert tuple(row) == (0, None, None)
 
 
 @pytest.mark.integration
