@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import sandbox
+from . import quota, sandbox
 from .db import record_event
 
 OUTCOMES = ("completed", "needs_decision", "retryable_failure",
@@ -644,14 +644,151 @@ class FakeRunner:
             raise
 
 
+# LocalRunner provider-diagnostic capture contract. The trusted supervisor
+# writes this file outside the worker-writable inbox/worktree; readers still
+# re-bind and re-sanitize it because diagnostics are evidence, not authority.
+LOCAL_PROVIDER_DIAG_SCHEMA = "scopepilot.local-provider-diagnostic/v1"
+LOCAL_PROVIDER_DIAG_MAX_BYTES = 64 * 1024
+LOCAL_PROVIDER_DIAG_TAIL_LINES = 20
+LOCAL_PROVIDER_DIAG_LINE_CHARS = 2000
+
+_LOCAL_DIAG_STATES = frozenset({
+    "supervisor-started", "launch-authorized", "cancelled-before-launch",
+    "spawn-failed", "supervisor-error", "running", "worker-exited",
+    "exited",
+})
+_LOCAL_DIAG_STARTUPS = frozenset({
+    "not-launched", "cancelled-before-launch", "starting", "spawn-failed",
+    "started", "exited-success", "exited-error", "exited-signal", "unknown",
+})
+_LOCAL_DIAG_OUTCOMES = frozenset({"available", "quota", "auth", "unknown"})
+_LOCAL_DIAG_AUTH = frozenset({"auth", "no-auth-evidence", "unknown"})
+
+
+def _local_diag_unavailable(attempt_id, path, error):
+    return {
+        "schema": LOCAL_PROVIDER_DIAG_SCHEMA,
+        "attempt_id": attempt_id,
+        "available": False,
+        "state": "unavailable",
+        "provider_exit_code": None,
+        "provider_exit_code_status": "not-exited-or-unavailable",
+        "quota_classifier": {
+            "classifier": "capture-time bounded provider stderr",
+            "outcome": "unknown",
+            "rate_limited": False,
+            "input_source": "unavailable",
+        },
+        "auth_classification": "unknown",
+        "startup_classification": "unknown",
+        "stderr_tail_sanitized": [],
+        "capture": {
+            "max_tail_lines": LOCAL_PROVIDER_DIAG_TAIL_LINES,
+            "max_line_bytes": LOCAL_PROVIDER_DIAG_LINE_CHARS,
+            "stderr_truncated": False,
+            "stderr_lines_seen": 0,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_eof": False,
+            "stderr_eof": False,
+        },
+        "secrecy": {
+            "raw_stderr_persisted": False,
+            "sanitizer": "existing classification-token allowlist",
+        },
+        "diagnostic_path": path,
+        "error": error,
+    }
+
+
+def _normalize_local_provider_diag(diag, *, attempt_id, path):
+    """Bound and re-sanitize a diagnostic object before coordinator use.
+
+    The file is written by the trusted supervisor outside worker-writable
+    mounts, but it is still operational input rather than termination or
+    quota authority. This normalization is deliberately total: malformed or
+    hostile content degrades to unknown/unavailable instead of propagating
+    raw text, oversized lines or attacker-chosen classification values."""
+    if not isinstance(diag, dict):
+        raise ValueError("diagnostic is not an object")
+    if diag.get("schema") != LOCAL_PROVIDER_DIAG_SCHEMA:
+        raise ValueError("diagnostic schema mismatch")
+    if diag.get("attempt_id") != attempt_id:
+        raise ValueError("diagnostic attempt mismatch")
+
+    out = _local_diag_unavailable(attempt_id, path, None)
+    out.pop("error", None)
+    out["available"] = True
+    state = diag.get("state")
+    out["state"] = state if state in _LOCAL_DIAG_STATES else "supervisor-error"
+
+    exit_code = diag.get("provider_exit_code")
+    if (isinstance(exit_code, int) and not isinstance(exit_code, bool)
+            and -128 <= exit_code <= 255):
+        out["provider_exit_code"] = exit_code
+        out["provider_exit_code_status"] = "observed"
+    else:
+        out["provider_exit_code"] = None
+        out["provider_exit_code_status"] = "not-exited-or-unavailable"
+
+    qc = diag.get("quota_classifier")
+    outcome = qc.get("outcome") if isinstance(qc, dict) else None
+    if outcome not in _LOCAL_DIAG_OUTCOMES:
+        outcome = "unknown"
+    input_source = qc.get("input_source") if isinstance(qc, dict) else None
+    if input_source not in ("capture-time bounded provider stderr", "unavailable"):
+        input_source = "unavailable"
+    out["quota_classifier"] = {
+        "classifier": "capture-time bounded provider stderr",
+        "outcome": outcome,
+        "rate_limited": outcome == "quota",
+        "input_source": input_source,
+    }
+
+    auth = diag.get("auth_classification")
+    out["auth_classification"] = auth if auth in _LOCAL_DIAG_AUTH else "unknown"
+    startup = diag.get("startup_classification")
+    out["startup_classification"] = (
+        startup if startup in _LOCAL_DIAG_STARTUPS else "unknown")
+
+    raw_lines = diag.get("stderr_tail_sanitized")
+    lines = []
+    if isinstance(raw_lines, list):
+        for item in raw_lines[-LOCAL_PROVIDER_DIAG_TAIL_LINES:]:
+            if not isinstance(item, str):
+                continue
+            bounded = item[:LOCAL_PROVIDER_DIAG_LINE_CHARS]
+            lines.append(
+                _sanitize_err_line(bounded)[:LOCAL_PROVIDER_DIAG_LINE_CHARS])
+    out["stderr_tail_sanitized"] = lines
+
+    cap = diag.get("capture") if isinstance(diag.get("capture"), dict) else {}
+    def nonneg_int(name):
+        value = cap.get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return min(value, 10**15)
+        return 0
+    out["capture"] = {
+        "max_tail_lines": LOCAL_PROVIDER_DIAG_TAIL_LINES,
+        "max_line_bytes": LOCAL_PROVIDER_DIAG_LINE_CHARS,
+        "stderr_truncated": cap.get("stderr_truncated") is True,
+        "stderr_lines_seen": nonneg_int("stderr_lines_seen"),
+        "stdout_bytes": nonneg_int("stdout_bytes"),
+        "stderr_bytes": nonneg_int("stderr_bytes"),
+        "stdout_eof": cap.get("stdout_eof") is True,
+        "stderr_eof": cap.get("stderr_eof") is True,
+    }
+    return out
+
 # LocalRunner's detached parent. bwrap keeps --die-with-parent, but the
 # parent that must not die is this long-lived supervisor rather than the
 # short-lived coordinator/CLI process. It owns its own session, ignores
 # SIGHUP, forwards termination to the bwrap child, and exits with the
-# child's status. stderr is the already-open attempt log fd, and the
-# worker shares it for stdout/stderr.
+# child's status. stderr is the already-open attempt log fd. Worker stdout
+# and stderr are forwarded byte-for-byte to that fd while a bounded,
+# sanitized, structured diagnostic is captured in parallel.
 _LOCAL_SUPERVISOR_SCRIPT = r"""
-import ctypes, json, os, select, signal, subprocess, sys, time
+import ctypes, json, os, re, select, signal, subprocess, sys, time
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 subreaper = False
 try:
@@ -664,6 +801,232 @@ proof_path = sys.argv[2]
 proof_fd = int(sys.argv[3])
 launch_fd = int(sys.argv[4])
 cancel_path = sys.argv[5]
+attempt_id = sys.argv[6]
+diag_path = sys.argv[7]
+class_subs = json.loads(sys.argv[8])
+quota_patterns = json.loads(sys.argv[9])
+auth_patterns = json.loads(sys.argv[10])
+child_argv = sys.argv[11:]
+
+DIAG_SCHEMA = "scopepilot.local-provider-diagnostic/v1"
+TAIL_LINES = 20
+LINE_BYTES = 2000
+READ_CHUNK = 65536
+CHUNKS_PER_LOOP = 4
+FINAL_DRAIN_ROUNDS = 16
+
+quota_res = [re.compile(p, re.I) for p in quota_patterns]
+auth_res = [re.compile(p, re.I) for p in auth_patterns]
+class_seen = {"quota": False, "auth": False}
+classifier_tail = b""
+CLASSIFIER_OVERLAP_BYTES = 256
+
+def matched_subs(low):
+    matched, rem = [], low
+    for sub in class_subs:
+        if sub in rem:
+            matched.append(sub)
+            rem = rem.replace(sub, " ")
+    return matched, rem
+
+def sanitize_err_line(line):
+    matched, _ = matched_subs(line.lower())
+    return ((" ".join(matched) + " " if matched else "") + "<redacted>")[:LINE_BYTES]
+
+def observe_classification(line):
+    if not class_seen["quota"] and any(p.search(line) for p in quota_res):
+        class_seen["quota"] = True
+    if not class_seen["auth"] and any(p.search(line) for p in auth_res):
+        class_seen["auth"] = True
+
+def observe_classification_bytes(data):
+    # Scan the bounded read chunk even when the current logical line is being
+    # discarded for length. A small overlap preserves matches split across
+    # reads; no raw scan text survives this function.
+    global classifier_tail
+    scan = classifier_tail + data
+    observe_classification(scan.decode("utf-8", "replace"))
+    classifier_tail = scan[-CLASSIFIER_OVERLAP_BYTES:]
+
+class BoundedStderrCapture:
+    # At most LINE_BYTES of the current line plus twenty finished lines are
+    # held. Raw bytes exist only transiently in memory; the persisted tail is
+    # sanitized before the write. Long hostile lines are discarded after the
+    # cap rather than accumulated.
+    def __init__(self):
+        self.current = bytearray()
+        self.discarding = False
+        self.truncated = False
+        self.lines_seen = 0
+        self.raw_lines = []
+        self.clean_lines = []
+
+    def finish_line(self):
+        raw = bytes(self.current).decode("utf-8", "replace")
+        observe_classification(raw)
+        self.raw_lines.append(raw)
+        self.clean_lines.append(sanitize_err_line(raw))
+        if len(self.raw_lines) > TAIL_LINES:
+            self.raw_lines.pop(0)
+        if len(self.clean_lines) > TAIL_LINES:
+            self.clean_lines.pop(0)
+        self.lines_seen += 1
+        self.current.clear()
+
+    def feed(self, data):
+        observe_classification_bytes(data)
+        pos = 0
+        size = len(data)
+        while pos < size:
+            if self.discarding:
+                nl = data.find(b"\n", pos)
+                if nl < 0:
+                    return
+                self.finish_line()
+                pos = nl + 1
+                self.discarding = False
+                continue
+            nl = data.find(b"\n", pos)
+            end = size if nl < 0 else nl
+            avail = LINE_BYTES - len(self.current)
+            seg_len = end - pos
+            if seg_len <= avail:
+                if seg_len:
+                    self.current.extend(data[pos:end])
+            else:
+                if avail > 0:
+                    self.current.extend(data[pos:pos + avail])
+                self.truncated = True
+            if nl >= 0:
+                self.finish_line()
+                pos = nl + 1
+            else:
+                if seg_len > avail:
+                    self.discarding = True
+                pos = end
+
+    def finish_eof(self):
+        if self.current or self.discarding:
+            self.finish_line()
+
+stderr_capture = BoundedStderrCapture()
+stream_stats = {"stdout_bytes": 0, "stderr_bytes": 0,
+                "stdout_eof": False, "stderr_eof": False}
+diag_state = {
+    "state": "supervisor-started",
+    "startup": "not-launched",
+    "exit_code": None,
+    "exit_observed": False,
+}
+
+def quota_outcome():
+    if class_seen["quota"]:
+        return "quota"
+    if class_seen["auth"]:
+        return "auth"
+    if diag_state["exit_code"] == 0 and diag_state["exit_observed"]:
+        return "available"
+    return "unknown"
+
+def auth_classification():
+    if class_seen["auth"]:
+        return "auth"
+    if (stderr_capture.lines_seen or stderr_capture.current
+            or diag_state["exit_observed"]):
+        return "no-auth-evidence"
+    return "unknown"
+
+def diagnostic_object():
+    outcome = quota_outcome()
+    return {
+        "schema": DIAG_SCHEMA,
+        "attempt_id": attempt_id,
+        "state": diag_state["state"],
+        "provider_exit_code": (diag_state["exit_code"]
+                               if diag_state["exit_observed"] else None),
+        "provider_exit_code_status": ("observed" if diag_state["exit_observed"]
+                                      else "not-exited-or-unavailable"),
+        "quota_classifier": {
+            "classifier": "capture-time bounded provider stderr",
+            "outcome": outcome,
+            "rate_limited": outcome == "quota",
+            "input_source": ("capture-time bounded provider stderr"
+                             if diag_state["state"] in
+                             ("running", "worker-exited", "exited")
+                             else "unavailable"),
+        },
+        "auth_classification": auth_classification(),
+        "startup_classification": diag_state["startup"],
+        "stderr_tail_sanitized": list(stderr_capture.clean_lines),
+        "capture": {
+            "max_tail_lines": TAIL_LINES,
+            "max_line_bytes": LINE_BYTES,
+            "stderr_truncated": stderr_capture.truncated,
+            "stderr_lines_seen": stderr_capture.lines_seen,
+            "stdout_bytes": stream_stats["stdout_bytes"],
+            "stderr_bytes": stream_stats["stderr_bytes"],
+            "stdout_eof": stream_stats["stdout_eof"],
+            "stderr_eof": stream_stats["stderr_eof"],
+        },
+        "secrecy": {
+            "raw_stderr_persisted": False,
+            "sanitizer": "existing classification-token allowlist",
+        },
+        "updated_at": time.time(),
+    }
+
+def write_diag(state=None, startup=None, exit_code=None, exit_observed=None):
+    if state is not None:
+        diag_state["state"] = state
+    if startup is not None:
+        diag_state["startup"] = startup
+    if exit_code is not None:
+        diag_state["exit_code"] = exit_code
+    if exit_observed is not None:
+        diag_state["exit_observed"] = bool(exit_observed)
+    tmp = diag_path + ".tmp"
+    try:
+        diag_dir = os.path.dirname(diag_path)
+        os.makedirs(diag_dir, exist_ok=True)
+        try:
+            os.chmod(diag_dir, 0o700)
+        except OSError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            payload = json.dumps(diagnostic_object(), sort_keys=True,
+                                 separators=(",", ":")).encode("utf-8")
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload + b"\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, diag_path)
+            try:
+                dfd = os.open(diag_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            raise
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+
+write_diag()
+
 # The nonce reaches only this supervisor through an inherited fd. It is
 # read and closed before the worker is spawned, so the worker cannot
 # inherit it or learn it from the supervisor command line.
@@ -735,6 +1098,7 @@ try:
 except OSError:
     pass
 if not authorized:
+    write_diag("cancelled-before-launch", "cancelled-before-launch")
     write_exit_proof("prelaunch-no-popen-v1")
     sys.exit(91)
 # Closing the race as far as userland can: a cancellation observed after
@@ -742,15 +1106,122 @@ if not authorized:
 # landing after this final check is handled only through subreaper/ECHILD
 # termination proof, never through a possibly-empty scan.
 if cancel_requested or os.path.exists(cancel_path):
+    write_diag("cancelled-before-launch", "cancelled-before-launch")
     write_exit_proof("prelaunch-no-popen-v1")
     sys.exit(91)
 
+write_diag("launch-authorized", "starting")
 worker_env = {k: os.environ[k]
               for k in ("PATH", "HOME", "TERM", "SCOPEPILOT_PACKET")
               if k in os.environ}
-proc = subprocess.Popen(sys.argv[6:], cwd=json.loads(sys.argv[1]),
-                        env=worker_env, stdin=subprocess.DEVNULL,
-                        stdout=2, stderr=2, close_fds=True)
+out_r = out_w = err_r = err_w = None
+try:
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    proc = subprocess.Popen(child_argv, cwd=json.loads(sys.argv[1]),
+                            env=worker_env, stdin=subprocess.DEVNULL,
+                            stdout=out_w, stderr=err_w, close_fds=True)
+except OSError:
+    for fd in (out_r, out_w, err_r, err_w):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    write_diag("spawn-failed", "spawn-failed")
+    sys.exit(92)
+except Exception:
+    for fd in (out_r, out_w, err_r, err_w):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    write_diag("supervisor-error", "unknown")
+    raise
+for fd in (out_w, err_w):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+os.set_blocking(out_r, False)
+os.set_blocking(err_r, False)
+pipes = {out_r: "stdout", err_r: "stderr"}
+write_diag("running", "started")
+
+def forward_to_log(data):
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(2, view)
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        view = view[written:]
+
+def drain_output():
+    # Nonblocking bounded draining prevents a hostile output flood from
+    # starving cancellation. Returns the number of chunks consumed.
+    progress = 0
+    for fd in list(pipes):
+        chunks = 0
+        while chunks < CHUNKS_PER_LOOP:
+            try:
+                chunk = os.read(fd, READ_CHUNK)
+            except BlockingIOError:
+                break
+            except InterruptedError:
+                continue
+            except OSError:
+                chunk = b""
+            if not chunk:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                stream_stats[pipes[fd] + "_eof"] = True
+                pipes.pop(fd, None)
+                break
+            forward_to_log(chunk)
+            if pipes.get(fd) == "stderr":
+                stream_stats["stderr_bytes"] += len(chunk)
+                stderr_capture.feed(chunk)
+            else:
+                stream_stats["stdout_bytes"] += len(chunk)
+            chunks += 1
+            progress += 1
+    return progress
+
+def finish_capture():
+    # ECHILD proves that no worker descendant remains, but not that every
+    # pipe write end is closed: a hostile worker may have passed one over a
+    # unix socket before dying. Drain only bounded rounds of already-buffered
+    # data, then close our read ends. EOF bits are therefore evidence, while
+    # capture completion never depends on a foreign fd holder.
+    for _ in range(FINAL_DRAIN_ROUNDS):
+        if not pipes or drain_output() == 0:
+            break
+    for fd in list(pipes):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        pipes.pop(fd, None)
+    stderr_capture.finish_eof()
+
+def final_startup_classification():
+    if not worker_exited:
+        return "unknown"
+    if worker_rc == 0:
+        return "exited-success"
+    if worker_rc < 0:
+        return "exited-signal"
+    return "exited-error"
+
+def write_exit_diag():
+    write_diag("exited", final_startup_classification(),
+               exit_code=worker_rc, exit_observed=worker_exited)
 
 def read_start(pid):
     try:
@@ -835,11 +1306,14 @@ def reap_children():
         if pid == 0:
             return False            # children exist, none currently reaped
         if pid == proc.pid:
-            worker_exited = True
             try:
                 worker_rc = os.waitstatus_to_exitcode(status)
             except Exception:
                 worker_rc = 1
+            if not worker_exited:
+                worker_exited = True
+                write_diag("worker-exited", final_startup_classification(),
+                           exit_code=worker_rc, exit_observed=True)
 
 # Main termination loop. Scans may miss a fork racing an ancestor's death,
 # but containment means that fork remains in this supervisor's waitable
@@ -851,6 +1325,7 @@ terminate_started = None
 natural_exit_cleanup = False
 last_signal = 0.0
 while True:
+    drain_output()
     now = time.monotonic()
     if terminate_started is None:
         if cancel_requested or os.path.exists(cancel_path):
@@ -859,6 +1334,8 @@ while True:
             terminate_started = now
             natural_exit_cleanup = True
     if reap_children():
+        finish_capture()
+        write_exit_diag()
         write_exit_proof()
         break
     if terminate_started is not None:
@@ -1438,6 +1915,45 @@ class LocalRunner:
             raise
         return fd
 
+    def provider_diagnostic_path(self, attempt_id):
+        """Coordinator-owned structured diagnostic path for one attempt.
+
+        The file is written atomically by the trusted local supervisor and
+        is the supported no-log interface for harnesses. It contains only
+        bounded sanitized output plus classification labels — never raw
+        provider output or auth-file contents."""
+        if not _IDENT.match(str(attempt_id)):
+            raise RuntimeError(
+                f"local packet: unsafe attempt_id for diagnostic path: "
+                f"{attempt_id!r}")
+        return os.path.join(self.data_dir, "local-diagnostics",
+                            f"{attempt_id}.json")
+
+    def read_provider_diagnostic(self, attempt_id):
+        """Read the bounded provider diagnostic without touching worker logs.
+
+        Missing, oversized, malformed or mismatched input fails closed to an
+        unavailable/unknown object with the same schema. Valid input is
+        re-bounded and every stderr line is passed through the production
+        allowlist sanitizer again before it is returned."""
+        path = self.provider_diagnostic_path(attempt_id)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(LOCAL_PROVIDER_DIAG_MAX_BYTES + 1)
+        except FileNotFoundError:
+            return _local_diag_unavailable(attempt_id, path, "missing")
+        except OSError:
+            return _local_diag_unavailable(attempt_id, path, "unreadable")
+        if len(raw) > LOCAL_PROVIDER_DIAG_MAX_BYTES:
+            return _local_diag_unavailable(attempt_id, path, "oversized")
+        try:
+            diag = json.loads(raw.decode("utf-8", "replace"))
+            return _normalize_local_provider_diag(
+                diag, attempt_id=attempt_id, path=path)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError,
+                TypeError):
+            return _local_diag_unavailable(attempt_id, path, "malformed")
+
     @staticmethod
     def _covered(path, bound):
         return any(path == b or path.startswith(b + os.sep) for b in bound)
@@ -1735,6 +2251,13 @@ class LocalRunner:
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
                 if key in os.environ:
                     systemd_env[key] = os.environ[key]
+            diag_path = self.provider_diagnostic_path(attempt_id)
+            diag_dir = os.path.dirname(diag_path)
+            _makedirs_durable(diag_dir)
+            try:
+                os.chmod(diag_dir, 0o700)
+            except OSError:
+                pass
             log_fd = self._open_log(attempt_id)
             proof_dir = os.path.join(self.data_dir, "local-exit")
             # Crash loss of this post-exit evidence is fail-closed ambiguity;
@@ -1791,7 +2314,11 @@ class LocalRunner:
             sys.executable, "-I", "-S", "-c",
             _LOCAL_SUPERVISOR_SCRIPT,
             json.dumps(cwd if cwd_present else None), proof_path,
-            str(proof_r), str(launch_r), cancel_path] + argv
+            str(proof_r), str(launch_r), cancel_path,
+            attempt_id, diag_path,
+            json.dumps(list(_CLASS_SUBS)),
+            json.dumps(list(quota._QUOTA_PATTERNS)),
+            json.dumps(list(quota._AUTH_PATTERNS))] + argv
         cmd = [
             systemd_run, "--user", "--scope", "--quiet",
             "--unit", scope_unit_arg, "--"] + sup_argv
@@ -1870,6 +2397,7 @@ class LocalRunner:
                         extra={
                             **partial, "pid": proc.pid,
                             "cancel_path": cancel_path,
+                            "diagnostic_path": diag_path,
                             "exit_proof_path": proof_path,
                             "exit_proof_nonce_sha256": proof_nonce_sha256})
                 except Exception:
@@ -1906,6 +2434,7 @@ class LocalRunner:
                 "cgroup_inode": scope_meta["cgroup_inode"],
                 "scope_invocation_id": scope_meta.get("scope_invocation_id"),
                 "cancel_path": cancel_path,
+                "diagnostic_path": diag_path,
                 "exit_proof_path": proof_path,
                 "exit_proof_nonce_sha256": proof_nonce_sha256})
         self._procs[handle] = proc
@@ -1932,6 +2461,7 @@ class LocalRunner:
                 "exit_proof_path": proof_path,
                 "exit_proof_nonce_sha256": proof_nonce_sha256,
                 "cancel_path": cancel_path,
+                "diagnostic_path": diag_path,
                 "launch_authorized": False,
                 "status": "starting"}
             self._save(state)
@@ -2186,11 +2716,16 @@ class LocalRunner:
                 out["scope_unit"] = h.get("scope_unit")
             if h.get("cgroup_path") is not None:
                 out["cgroup_path"] = h.get("cgroup_path")
+            if h.get("diagnostic_path") is not None:
+                out["diagnostic_path"] = h.get("diagnostic_path")
             return out
         # Legacy pre-cgroup row: even a persisted 'cancelled' terminal
         # marker is revalidated after restart via M19-F5 rules.
         status = self._tree_status(h)
-        return {"status": status, "pid": h["pid"]}
+        out = {"status": status, "pid": h["pid"]}
+        if h.get("diagnostic_path") is not None:
+            out["diagnostic_path"] = h.get("diagnostic_path")
+        return out
 
     def send_answer(self, handle: str, decision: str) -> None:
         with self._state_lock():
@@ -2595,7 +3130,10 @@ class LocalRunner:
         info = self.inspect(handle)
         outcome = {"running": "unknown", "exited": "completed",
                    "gone": "unknown"}.get(info["status"], "unknown")
-        return {"outcome": outcome, "handle": handle}
+        out = {"outcome": outcome, "handle": handle}
+        if info.get("diagnostic_path") is not None:
+            out["diagnostic_path"] = info["diagnostic_path"]
+        return out
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.

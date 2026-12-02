@@ -33,6 +33,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -40,12 +41,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from scopepilot import accounts, gates, gitops, promotion, scheduler, verifier
+from scopepilot import accounts, gates, gitops, promotion, quota, scheduler, verifier
 from scopepilot.cli import main as cli_main
 from scopepilot.clock import FakeClock
 from scopepilot.db import connect, migrate, tx
 from scopepilot.errors import Conflict, FenceError, NotFound
-from scopepilot.runners import LocalRunner
+from scopepilot.runners import (
+    LOCAL_PROVIDER_DIAG_SCHEMA,
+    LocalRunner,
+    _LOCAL_DIAG_AUTH,
+    _LOCAL_DIAG_OUTCOMES,
+    _LOCAL_DIAG_STARTUPS,
+    _LOCAL_DIAG_STATES,
+    _redact,
+    _sanitize_err_line,
+)
 from helpers import (
     attempt_row,
     exact,
@@ -72,6 +82,10 @@ _SCOPE_UNIT_RE = re.compile(r"^sp-att-[A-Za-z0-9_.-]+(?:\.scope)?\Z")
 _PROVIDER_BINARIES = frozenset({
     "devin", "acpx", "claude", "codex", "opencode", "agy", "copilot", "kiro", "kiro-cli",
 })
+_LIVE_OUTCOME_SCHEMA = "scopepilot.live-outcome/v1"
+_LIVE_OUTCOME_NAME = "live-outcome.json"
+_OUTCOME_STAGE_ORDER = ("launch", "candidate", "submission", "check", "verdict", "stop")
+_CAPTURE_CLASSIFIER = "capture-time bounded provider stderr"
 
 _W3_TASK_GOAL = (
     "Add canary.py containing def add(a, b) that returns a + b, "
@@ -86,8 +100,16 @@ _W3_TASK_GOAL = (
 def _is_provider_launcher(launcher):
     if not isinstance(launcher, str) or not launcher.strip():
         return False
-    exe = os.path.basename(shlex.split(launcher)[0])
-    return exe in _PROVIDER_BINARIES
+    try:
+        tokens = shlex.split(launcher)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe = os.path.basename(tokens[0])
+    if exe in _PROVIDER_BINARIES:
+        return True
+    return False
 
 
 class _ProviderLaunchBudget:
@@ -310,6 +332,272 @@ def _install_no_secret_read_guard(monkeypatch, forbidden_roots):
     monkeypatch.setattr(os, "open", guarded_os_open)
     monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
     return real_open
+
+
+def _outcome_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_outcome_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _outcome_safe(v) for k, v in value.items()}
+    return str(value)
+
+
+class _LiveOutcomeRecorder:
+    """Atomic, secret-safe structured outcome for one live/fake W3 run.
+
+    Provider facts come only from LocalRunner.read_provider_diagnostic(), the
+    coordinator-owned structured capture interface. Raw worker logs and auth
+    files are never opened; absent or malformed diagnostics remain UNKNOWN.
+    """
+
+    def __init__(self, path, *, provider_account_id, provider_name, harness):
+        self.path = Path(path) if path is not None else None
+        self._runner = None
+        self._diag_loaded = False
+        self._active_stage = None
+        self._scope_observed = False
+        self.data = {
+            "schema": _LIVE_OUTCOME_SCHEMA,
+            "created_at": time.time(),
+            "provider": {
+                "account_id": provider_account_id,
+                "name": provider_name,
+                "harness": harness,
+            },
+            "attempt_id": None,
+            "provider_diagnostic_schema": LOCAL_PROVIDER_DIAG_SCHEMA,
+            "provider_diagnostic_available": False,
+            "provider_diagnostic_state": "unavailable",
+            "provider_diagnostic_error": None,
+            "provider_diagnostic_path": None,
+            "provider_exit_code": None,
+            "provider_exit_code_status": "not-exited-or-unavailable",
+            "quota_classifier": {
+                "classifier": _CAPTURE_CLASSIFIER,
+                "outcome": quota.UNKNOWN,
+                "rate_limited": False,
+                "input_source": "unavailable",
+            },
+            "auth_classification": "unknown",
+            "startup_classification": "unknown",
+            "stages": {
+                stage: {"reached": False} for stage in _OUTCOME_STAGE_ORDER
+            },
+            "stage_reached": "none",
+            "failure_stage": None,
+            "terminal_result": "incomplete",
+            "stderr_tail_sanitized": [],
+            "capture": {},
+            "limitations": [],
+            "secrecy": {
+                "raw_worker_log_read": False,
+                "auth_files_read": False,
+                "provider_output_source": "LocalRunner.read_provider_diagnostic",
+                "stderr_tail": "at most 20 lines; host-side re-sanitized",
+            },
+        }
+
+    def _add_limitation(self, text):
+        if text not in self.data["limitations"]:
+            self.data["limitations"].append(text)
+
+    def begin(self, stage):
+        self._active_stage = stage
+
+    def mark(self, stage, **details):
+        if stage not in self.data["stages"]:
+            return
+        entry = self.data["stages"][stage]
+        entry["reached"] = True
+        for key, value in details.items():
+            entry[key] = _outcome_safe(value)
+        reached = [s for s in _OUTCOME_STAGE_ORDER if self.data["stages"][s]["reached"]]
+        self.data["stage_reached"] = reached[-1] if reached else "none"
+        if self._active_stage == stage:
+            self._active_stage = None
+
+    def set_attempt(self, attempt_id, runner=None):
+        self.data["attempt_id"] = attempt_id
+        self._runner = runner
+
+    def set_scope_observed(self, observed, unit=None):
+        self._scope_observed = bool(observed)
+        launch = self.data["stages"]["launch"]
+        launch["scope_observed"] = bool(observed)
+        if unit:
+            launch["scope_unit"] = unit
+
+    def note_exception(self, exc):
+        self.data["error_type"] = type(exc).__name__
+        detail = _redact(str(exc)[:500])
+        self.data["error_detail_sanitized"] = detail[:1000]
+        self.data["failure_stage"] = (
+            self._active_stage
+            or (self.data["stage_reached"] if self.data["stage_reached"] != "none" else "setup")
+        )
+
+    @staticmethod
+    def _diag_error(value):
+        if value in (None, "missing", "unreadable", "oversized", "malformed"):
+            return value
+        return "unknown"
+
+    def _load_provider_diag(self):
+        if self._diag_loaded:
+            return
+        self._diag_loaded = True
+        attempt_id = self.data["attempt_id"]
+        if attempt_id is None:
+            return
+        reader = (getattr(self._runner, "read_provider_diagnostic", None)
+                  if self._runner is not None else None)
+        if not callable(reader):
+            self._add_limitation(
+                "LocalRunner structured provider diagnostic interface is unavailable; "
+                "provider output cannot be classified without reading forbidden raw worker logs"
+            )
+            return
+        try:
+            diag = reader(attempt_id)
+        except Exception as exc:
+            self._add_limitation(
+                "provider diagnostic read failed with "
+                f"{type(exc).__name__}; classification fails closed without raw worker logs"
+            )
+            return
+        if (not isinstance(diag, dict)
+                or diag.get("schema") != LOCAL_PROVIDER_DIAG_SCHEMA
+                or diag.get("attempt_id") != attempt_id):
+            self._add_limitation(
+                "provider diagnostic was missing, malformed, or bound to the wrong attempt; "
+                "classification fails closed without raw worker logs"
+            )
+            return
+
+        available = diag.get("available") is True
+        error = self._diag_error(diag.get("error"))
+        state = diag.get("state")
+        if state not in (_LOCAL_DIAG_STATES | {"unavailable"}):
+            self._add_limitation(
+                "provider diagnostic state was absent or untrusted and was ignored"
+            )
+            state = "unavailable" if not available else "supervisor-error"
+
+        exit_code = diag.get("provider_exit_code")
+        if (not isinstance(exit_code, int) or isinstance(exit_code, bool)
+                or not -128 <= exit_code <= 255):
+            exit_code = None
+
+        qc = diag.get("quota_classifier") if isinstance(diag.get("quota_classifier"), dict) else {}
+        outcome = qc.get("outcome")
+        if outcome not in _LOCAL_DIAG_OUTCOMES:
+            outcome = quota.UNKNOWN
+        input_source = qc.get("input_source")
+        if input_source not in (_CAPTURE_CLASSIFIER, "unavailable"):
+            input_source = "unavailable"
+        if input_source != _CAPTURE_CLASSIFIER and outcome != quota.UNKNOWN:
+            outcome = quota.UNKNOWN
+
+        auth = diag.get("auth_classification")
+        if auth not in _LOCAL_DIAG_AUTH:
+            auth = "unknown"
+        startup = diag.get("startup_classification")
+        if startup not in _LOCAL_DIAG_STARTUPS:
+            startup = "unknown"
+
+        raw_lines = diag.get("stderr_tail_sanitized")
+        if not isinstance(raw_lines, list):
+            raw_lines = []
+        lines = [
+            _sanitize_err_line(str(line)[:2000])[:2000]
+            for line in raw_lines[-20:]
+        ]
+
+        cap = diag.get("capture") if isinstance(diag.get("capture"), dict) else {}
+        def nonneg_int(name):
+            value = cap.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return min(value, 10**15)
+            return 0
+        capture = {
+            "max_tail_lines": 20,
+            "max_line_bytes": 2000,
+            "stderr_truncated": cap.get("stderr_truncated") is True,
+            "stderr_lines_seen": nonneg_int("stderr_lines_seen"),
+            "stdout_bytes": nonneg_int("stdout_bytes"),
+            "stderr_bytes": nonneg_int("stderr_bytes"),
+            "stdout_eof": cap.get("stdout_eof") is True,
+            "stderr_eof": cap.get("stderr_eof") is True,
+        }
+
+        diag_path = diag.get("diagnostic_path")
+        self.data.update({
+            "provider_diagnostic_available": available,
+            "provider_diagnostic_state": state,
+            "provider_diagnostic_error": error,
+            "provider_diagnostic_path": diag_path if isinstance(diag_path, str) else None,
+            "provider_exit_code": exit_code,
+            "provider_exit_code_status": (
+                "observed" if exit_code is not None else "not-exited-or-unavailable"),
+            "quota_classifier": {
+                "classifier": _CAPTURE_CLASSIFIER,
+                "outcome": outcome,
+                "rate_limited": outcome == quota.QUOTA,
+                "input_source": input_source,
+            },
+            "auth_classification": auth,
+            "startup_classification": startup,
+            "stderr_tail_sanitized": lines,
+            "capture": capture,
+        })
+        if not available or error is not None:
+            self._add_limitation(
+                f"structured provider diagnostic unavailable ({error or 'unknown'}); "
+                "provider output cannot be classified without reading forbidden raw worker logs"
+            )
+        self._add_limitation(
+            "provider diagnostics are bounded operational evidence, not trusted "
+            "termination or quota authority"
+        )
+
+    def _finalize_classification(self):
+        error_type = self.data.get("error_type")
+        if error_type == "Skipped":
+            result = "skipped"
+        elif error_type:
+            result = "failed"
+        elif self.data["stages"]["stop"]["reached"]:
+            result = "passed"
+        else:
+            result = "incomplete"
+        self.data["terminal_result"] = result
+
+    def write(self):
+        if self.path is None:
+            return
+        self._load_provider_diag()
+        self._finalize_classification()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent),
+            prefix=self.path.name + ".", suffix=".tmp",
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.data, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def _rate_limit_without_logs(runner, attempt_id, *, db_path=None, conn=None):
@@ -896,13 +1184,38 @@ def _wait_scope_drained(unit, cgroup_fs, tracked_pids, *, timeout=5.0):
         time.sleep(0.05)
 
 
-def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
-                      provider_account_id, provider_name, harness,
-                      provider_launcher, is_provider_run=True,
-                      candidate_timeout=1200.0, candidate_poll=5.0,
-                      scope_timeout=45.0,
-                      on_candidate_scope_observed=None,
-                      on_pre_stop=None, monkeypatch=None):
+def _run_d233_w3_flow(*, data, provider_account_id, provider_name, harness,
+                      outcome_path=None, **kwargs):
+    """Run the W3 flow and always write one bounded structured outcome file."""
+    if outcome_path is None:
+        outcome_path = Path(data) / _LIVE_OUTCOME_NAME
+    recorder = _LiveOutcomeRecorder(
+        outcome_path, provider_account_id=provider_account_id,
+        provider_name=provider_name, harness=harness,
+    )
+    try:
+        summary = _run_d233_w3_flow_impl(
+            data=data, provider_account_id=provider_account_id,
+            provider_name=provider_name, harness=harness,
+            outcome=recorder, **kwargs,
+        )
+        if isinstance(summary, dict):
+            summary["outcome_file"] = str(outcome_path)
+        return summary
+    except BaseException as exc:
+        recorder.note_exception(exc)
+        raise
+    finally:
+        recorder.write()
+
+
+def _run_d233_w3_flow_impl(*, data, seed, cli, d201_ro, d201_rw, home,
+                           provider_account_id, provider_name, harness,
+                           provider_launcher, is_provider_run=True,
+                           candidate_timeout=1200.0, candidate_poll=5.0,
+                           scope_timeout=45.0,
+                           on_candidate_scope_observed=None,
+                           on_pre_stop=None, monkeypatch=None, outcome=None):
     """Shared D-233 + M22-SUBMISSION-SCOPE single-provider W3 canary driver.
 
     Executes at most ONE provider ``run start`` with ``_W3_TASK_GOAL``
@@ -918,6 +1231,16 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
     never fakes it with a second attempt.
     """
     budget = _ProviderLaunchBudget(max_launches=1)
+
+    def outcome_begin(stage):
+        if outcome is not None:
+            outcome.begin(stage)
+
+    def outcome_mark(stage, **details):
+        if outcome is not None:
+            outcome.mark(stage, **details)
+
+    outcome_begin("setup")
 
     cli("project", "create", "--id", "canary", "--owner", "operator",
         "--goal-rev", "G1", "--outcome", _W3_TASK_GOAL)
@@ -964,9 +1287,11 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
     try:
         if is_provider_run:
             budget.claim_provider_launch(provider_account_id, provider_launcher)
+        outcome_begin("launch")
         launch = cli("run", "start", "--project", "canary", "--worker-slots", "1")
         assert len(launch["launched"]) == 1, launch
         attempt = launch["launched"][0]
+        outcome_mark("launch", attempt=attempt)
         with contextlib.closing(_open_db_ro(db_path)) as db:
             arow = db.execute(
                 "SELECT account_id FROM attempts WHERE attempt_id=?", (attempt,)
@@ -974,11 +1299,16 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
         assert arow is not None and arow[0] == provider_account_id
 
         inbox = data / "inbox" / f"{attempt}.git"
+        if outcome is not None:
+            outcome.set_attempt(attempt, runner)
         ref = gitops.attempt_ref(attempt)
+        outcome_begin("candidate")
         scope_meta, minfo, tracked, fast_sha = _wait_for_live_scope_or_candidate(
             runner, attempt, db_path=db_path, data_dir=str(data), home=home,
             canon=canon, inbox=inbox, ref=ref, timeout=scope_timeout,
         )
+        if outcome is not None:
+            outcome.set_scope_observed(minfo is not None, scope_meta.get("unit"))
         if minfo is not None:
             assert scope_meta["scoped"] is True
             assert scope_meta["unit"] == f"sp-att-{attempt}.scope"
@@ -996,13 +1326,17 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
             cli, runner, attempt, canon=canon, inbox=inbox, db_path=db_path,
             project="canary", timeout=candidate_timeout, poll=candidate_poll,
         )
+        outcome_mark("candidate", sha=sha)
+        outcome_begin("submission")
         sub = cli("attempt", "submit", "--id", attempt, "--candidate", sha,
                   "--idempotency-key", "canary-submission")
         assert sub["submission_id"] == f"sub-{attempt}"
+        outcome_mark("submission", submission_id=sub["submission_id"])
         post_submit_slots = _read_slots_ro(db_path, attempt)
         assert post_submit_slots["attempt_state"] == "submitted"
         released_at_submit = post_submit_slots["slots_released"]
 
+        outcome_begin("check")
         verification = cli("submission", "verify", "--attempt", attempt, "--project", "canary")
         assert verification["problems"] == [], verification
         assert len(verification["check_results"]) == 1
@@ -1013,6 +1347,8 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
                 (result_id,),
             ).fetchone()
         assert row is not None and tuple(row) == (sha, 0)
+        outcome_mark("check", result_id=result_id, sha=sha, exit_status=0)
+        outcome_begin("verdict")
         verdict = cli(
             "gate", "verdict", "--review-job", "canary-review",
             "--gate", "task", "--project", "canary", "--subject", "canary-task-r1",
@@ -1020,6 +1356,7 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
             "--evidence", json.dumps({"AC-add": verification["check_results"]}),
         )
         assert verdict["verdict_id"]
+        outcome_mark("verdict", verdict_id=verdict["verdict_id"], verdict="PASS")
 
         with contextlib.closing(_open_db_ro(db_path)) as db:
             snap_before = {
@@ -1046,6 +1383,7 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
         if on_pre_stop is not None and not released_at_submit:
             on_pre_stop(attempt, str(data / "workdirs" / attempt), runner, scope_meta)
 
+        outcome_begin("stop")
         if scope_meta.get("scoped"):
             scope_meta, latest_tracked = _collect_scope_host_pids(
                 runner, attempt, scope_meta=scope_meta,
@@ -1121,6 +1459,7 @@ def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
         assert post_slots["acct_held"] == 0 and post_slots["worker_held"] == 0
         assert post_slots["attempt_state"] == "submitted"
         assert post_slots["worker_slots_free"] == 1
+        outcome_mark("stop", state=post_slots["attempt_state"], slots_released=True)
 
         with contextlib.closing(_open_db_ro(db_path)) as db:
             snap_after = {
@@ -1371,6 +1710,203 @@ def test_ac_live_unit_single_provider_launch_budget_and_d201_contract(env, tmp_p
         "candidate_ref": "refs/scopepilot/attempts/att-1/candidate",
     })
     assert _W3_TASK_GOAL in prompt_text
+
+
+def _fake_provider_diag(attempt_id, *, exit_code=1, outcome=quota.UNKNOWN,
+                        auth="unknown", startup="exited-error", lines=None,
+                        state="exited", error=None, available=True):
+    input_source = _CAPTURE_CLASSIFIER if outcome != quota.UNKNOWN else "unavailable"
+    return {
+        "schema": LOCAL_PROVIDER_DIAG_SCHEMA,
+        "attempt_id": attempt_id,
+        "available": available,
+        "state": state,
+        "provider_exit_code": exit_code,
+        "provider_exit_code_status": "observed" if exit_code is not None else "not-exited-or-unavailable",
+        "quota_classifier": {
+            "classifier": _CAPTURE_CLASSIFIER,
+            "outcome": outcome,
+            "rate_limited": outcome == quota.QUOTA,
+            "input_source": input_source,
+        },
+        "auth_classification": auth,
+        "startup_classification": startup,
+        "stderr_tail_sanitized": list(lines or []),
+        "capture": {
+            "max_tail_lines": 20,
+            "max_line_bytes": 2000,
+            "stderr_truncated": False,
+            "stderr_lines_seen": len(lines or []),
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_eof": True,
+            "stderr_eof": True,
+        },
+        "diagnostic_path": f"/data/local-diagnostics/{attempt_id}.json",
+        **({"error": error} if error is not None else {}),
+    }
+
+
+class _FakeProviderDiagnosticRunner:
+    def __init__(self, diag):
+        self.diag = diag
+        self.read_attempts = []
+
+    def read_provider_diagnostic(self, attempt_id):
+        self.read_attempts.append(attempt_id)
+        return self.diag
+
+
+@pytest.mark.unit
+def test_d243_unit_fake_provider_diag_redaction_tail_and_quota(tmp_path):
+    """D-243 fake-provider diagnostics: the outcome uses the shared structured
+    LocalRunner interface, re-bounds/re-redacts even valid-shaped input, keeps
+    the capture-time quota result, and records the exact W3 failure stage."""
+    first_secret = "FIRST_AUTH_SECRET_D243"
+    noise_secret = "NOISE_SECRET_D243"
+    tail_secret = "TAIL_SECRET_D243"
+    hostile_secret = "HOSTILE_DIAG_SECRET_D243"
+    lines = [f"authentication failed {first_secret}"]
+    lines.extend(f"noise {noise_secret}" for _ in range(19))
+    lines.append(f"HTTP 429 Too Many Requests {tail_secret}")
+    assert len(lines) == 21
+    lines[1] = f"{hostile_secret} HTTP 429"
+    diag = _fake_provider_diag(
+        "att-d243", exit_code=17, outcome=quota.QUOTA,
+        auth="no-auth-evidence", startup="exited-error", lines=lines)
+    diag["state"] = f"exfiltrate {hostile_secret}"
+    runner = _FakeProviderDiagnosticRunner(diag)
+
+    outcome_path = tmp_path / "outcome" / _LIVE_OUTCOME_NAME
+    recorder = _LiveOutcomeRecorder(
+        outcome_path, provider_account_id="fake-acct",
+        provider_name="fake", harness="local")
+    recorder.begin("launch")
+    recorder.mark("launch", attempt="att-d243")
+    recorder.set_attempt("att-d243", runner)
+    recorder.begin("candidate")
+    recorder.note_exception(RuntimeError(f"boom {hostile_secret}"))
+    recorder.write()
+
+    assert runner.read_attempts == ["att-d243"]
+    outcome_text = outcome_path.read_text()
+    for secret in (first_secret, noise_secret, tail_secret, hostile_secret):
+        assert secret not in outcome_text
+    outcome = json.loads(outcome_text)
+    assert outcome["schema"] == _LIVE_OUTCOME_SCHEMA
+    assert outcome["provider_diagnostic_available"] is True
+    assert outcome["provider_diagnostic_state"] == "supervisor-error"
+    assert outcome["provider_diagnostic_path"] == "/data/local-diagnostics/att-d243.json"
+    assert outcome["provider_exit_code"] == 17
+    assert outcome["provider_exit_code_status"] == "observed"
+    assert outcome["quota_classifier"] == {
+        "classifier": _CAPTURE_CLASSIFIER,
+        "outcome": quota.QUOTA,
+        "rate_limited": True,
+        "input_source": _CAPTURE_CLASSIFIER,
+    }
+    assert outcome["auth_classification"] == "no-auth-evidence"
+    assert outcome["startup_classification"] == "exited-error"
+    assert outcome["stage_reached"] == "launch"
+    assert outcome["failure_stage"] == "candidate"
+    assert outcome["terminal_result"] == "failed"
+    assert len(outcome["stderr_tail_sanitized"]) == 20
+    assert not any("authentication failed" in line
+                   for line in outcome["stderr_tail_sanitized"]), (
+        "host-side bounding must drop the first of 21 diagnostic lines")
+    assert outcome["stderr_tail_sanitized"][0] == "http 429 <redacted>"
+    assert outcome["capture"]["max_tail_lines"] == 20
+    assert any("state was absent or untrusted" in item for item in outcome["limitations"])
+    assert oct(outcome_path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("completed", "failing"), [
+    ("launch", "candidate"),
+    ("candidate", "submission"),
+    ("submission", "check"),
+    ("check", "verdict"),
+    ("verdict", "stop"),
+])
+def test_d243_unit_outcome_failure_stage_matrix(tmp_path, completed, failing):
+    """D-243 failure-stage matrix: every partial W3 stage chain is explicit in
+    the outcome file, with auth/startup classification but no raw secret."""
+    secret = f"STAGE_SECRET_{completed.upper()}"
+    diag = _fake_provider_diag(
+        "att-d243-stage", exit_code=1, outcome=quota.AUTH,
+        auth="auth", startup="exited-error",
+        lines=[f"authentication failed {secret}"])
+    runner = _FakeProviderDiagnosticRunner(diag)
+    outcome_path = tmp_path / f"outcome-{completed}.json"
+    recorder = _LiveOutcomeRecorder(
+        outcome_path, provider_account_id="fake-acct",
+        provider_name="fake", harness="local")
+    for stage in _OUTCOME_STAGE_ORDER:
+        recorder.begin(stage)
+        recorder.mark(stage)
+        if stage == completed:
+            break
+    recorder.set_attempt("att-d243-stage", runner)
+    recorder.begin(failing)
+    recorder.note_exception(RuntimeError(f"boom {secret}"))
+    recorder.write()
+
+    outcome_text = outcome_path.read_text()
+    assert secret not in outcome_text
+    outcome = json.loads(outcome_text)
+    assert outcome["stage_reached"] == completed
+    assert outcome["failure_stage"] == failing
+    assert outcome["terminal_result"] == "failed"
+    assert outcome["stages"][completed]["reached"] is True
+    assert outcome["stages"][failing]["reached"] is False
+    assert outcome["auth_classification"] == "auth"
+    assert outcome["startup_classification"] == "exited-error"
+    assert outcome["quota_classifier"]["outcome"] == quota.AUTH
+    assert outcome["quota_classifier"]["rate_limited"] is False
+    assert outcome["stderr_tail_sanitized"] == ["authentication failed <redacted>"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interface", ["missing-diag", "missing-interface"])
+def test_d243_unit_outcome_missing_diag_fails_closed_with_limitation(tmp_path, interface):
+    """D-243 fail-closed path: without safe diagnostics the outcome is UNKNOWN,
+    never an invented provider status, and carries the exact log-free limitation."""
+    if interface == "missing-diag":
+        runner = _FakeProviderDiagnosticRunner(_fake_provider_diag(
+            "att-missing-diag", exit_code=None, outcome=quota.UNKNOWN,
+            auth="unknown", startup="unknown", state="unavailable",
+            error="missing", available=False))
+    else:
+        runner = object()
+    outcome_path = tmp_path / f"outcome-{interface}.json"
+    recorder = _LiveOutcomeRecorder(
+        outcome_path, provider_account_id="fake-acct",
+        provider_name="fake", harness="local")
+    recorder.begin("launch")
+    recorder.mark("launch", attempt="att-missing-diag")
+    recorder.set_attempt("att-missing-diag", runner)
+    recorder.begin("candidate")
+    recorder.note_exception(RuntimeError("candidate timeout"))
+    recorder.write()
+
+    outcome = json.loads(outcome_path.read_text())
+    assert outcome["provider_exit_code"] is None
+    assert outcome["provider_exit_code_status"] == "not-exited-or-unavailable"
+    assert outcome["provider_diagnostic_state"] == "unavailable"
+    assert outcome["quota_classifier"]["outcome"] == quota.UNKNOWN
+    assert outcome["quota_classifier"]["rate_limited"] is False
+    assert outcome["quota_classifier"]["input_source"] == "unavailable"
+    assert outcome["auth_classification"] == "unknown"
+    assert outcome["startup_classification"] == "unknown"
+    assert outcome["terminal_result"] == "failed"
+    assert outcome["failure_stage"] == "candidate"
+    assert any("forbidden raw worker logs" in item for item in outcome["limitations"])
+    if interface == "missing-diag":
+        assert any("structured provider diagnostic unavailable (missing)" in item
+                   for item in outcome["limitations"])
+    else:
+        assert any("diagnostic interface is unavailable" in item
+                   for item in outcome["limitations"])
 
 
 @pytest.mark.unit
@@ -2314,6 +2850,18 @@ def test_ac_live_integration_w3_full_flow_candidate_submit_verify_verdict_and_sc
     assert summary["pre_stop_pids"] >= 3
     assert summary["attempt_state_after_stop"] == "submitted"
     assert summary["total_attempts"] == 1
+    outcome = json.loads((data / _LIVE_OUTCOME_NAME).read_text())
+    assert outcome["schema"] == _LIVE_OUTCOME_SCHEMA
+    assert outcome["terminal_result"] == "passed"
+    assert outcome["stage_reached"] == "stop"
+    assert outcome["provider_diagnostic_available"] is True
+    assert outcome["provider_exit_code_status"] in {"observed", "not-exited-or-unavailable"}
+    assert outcome["quota_classifier"]["outcome"] in {
+        quota.AVAILABLE, quota.QUOTA, quota.AUTH, quota.UNKNOWN}
+    assert outcome["auth_classification"] in {"auth", "no-auth-evidence", "unknown"}
+    assert len(outcome["stderr_tail_sanitized"]) <= 20
+    assert outcome["secrecy"]["raw_worker_log_read"] is False
+    assert outcome["secrecy"]["auth_files_read"] is False
 
     # Idempotent repeat attempt stop preserves submitted/approved artifacts.
     assert cli("attempt", "stop", "--id", summary["attempt"]) == {
@@ -2425,6 +2973,15 @@ def test_ac_live_integration_w3_early_provider_exit_fails_closed(
         verdicts = db.execute("SELECT verdict FROM verdicts WHERE project_id='canary'").fetchall()
     assert total_attempts == 1
     assert [v[0] for v in verdicts] == ["PASS"]
+    outcome = json.loads((data / _LIVE_OUTCOME_NAME).read_text())
+    assert outcome["schema"] == _LIVE_OUTCOME_SCHEMA
+    assert outcome["terminal_result"] == "failed"
+    assert outcome["stage_reached"] == "verdict"
+    assert outcome["failure_stage"] == "stop"
+    assert outcome["provider_diagnostic_available"] is True
+    assert outcome["provider_exit_code"] == 0
+    assert outcome["startup_classification"] == "exited-success"
+    assert len(outcome["stderr_tail_sanitized"]) <= 20
 
 
 # ---------------------------------------------------------------------------
@@ -2453,18 +3010,39 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path, monkeypat
         assert proc.returncode == 0, f"{args}: {proc.stderr}\n{proc.stdout}"
         return json.loads(proc.stdout)
 
+    real_devin = shutil.which("devin")
+    if real_devin is None:
+        pytest.skip("devin CLI not found")
+    provider_launcher = (
+        f"{shlex.quote(real_devin)} --model swe-2-1-high --permission-mode dangerous "
+        "--respect-workspace-trust false --print {packet}"
+    )
     summary = _run_d233_w3_flow(
         data=data, seed=tmp_path / "seed", cli=cli,
         d201_ro=d201_ro, d201_rw=d201_rw, home=os.path.expanduser("~"),
         provider_account_id="devin-canary", provider_name="cognition",
         harness="devin",
-        provider_launcher="devin --model swe-2-1-high --permission-mode dangerous --respect-workspace-trust false --print {packet}",
+        provider_launcher=provider_launcher,
         is_provider_run=True, candidate_timeout=1200.0, candidate_poll=5.0,
         scope_timeout=45.0,
     )
     assert summary["mountinfo_d201"] is True
     assert summary["total_attempts"] == 1
     assert summary["attempt_state_after_stop"] == "submitted"
+    outcome = json.loads((data / _LIVE_OUTCOME_NAME).read_text())
+    assert outcome["schema"] == _LIVE_OUTCOME_SCHEMA
+    assert outcome["terminal_result"] == "passed"
+    assert outcome["stage_reached"] == "stop"
+    assert outcome["stages"]["stop"]["reached"] is True
+    assert outcome["provider_diagnostic_schema"] == LOCAL_PROVIDER_DIAG_SCHEMA
+    assert outcome["provider_exit_code_status"] in {"observed", "not-exited-or-unavailable"}
+    assert outcome["quota_classifier"]["outcome"] in {
+        quota.AVAILABLE, quota.QUOTA, quota.AUTH, quota.UNKNOWN}
+    assert outcome["auth_classification"] in {"auth", "no-auth-evidence", "unknown"}
+    assert len(outcome["stderr_tail_sanitized"]) <= 20
+    assert outcome["secrecy"]["provider_output_source"] == "LocalRunner.read_provider_diagnostic"
+    assert outcome["secrecy"]["raw_worker_log_read"] is False
+    assert outcome["secrecy"]["auth_files_read"] is False
     print(
         f"attempt={summary['attempt']} scope_unit={summary['scope_unit']} "
         f"candidate={summary['candidate_sha']} trusted_check=passed "
@@ -2472,5 +3050,6 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path, monkeypat
         f"pre_stop_pids={summary['pre_stop_pids']} "
         f"mountinfo_d201={summary['mountinfo_d201']} "
         f"attempt_state_after_stop={summary['attempt_state_after_stop']} "
+        f"outcome_file={summary['outcome_file']} "
         f"same_attempt_stop_empty_before_slot_release=True slots_free=1"
     )

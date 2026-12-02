@@ -8,6 +8,12 @@ init's /proc/1 identity.
 AC-NS-2: host systemd/dbus AF_UNIX path sockets are masked inside real
 bwrap and every host-listed systemd/dbus path/abstract socket refuses a
 connect, while loopback TCP remains shared.
+AC-NS-2 abstract regression (D-243): every abstract AF_UNIX systemd/dbus
+socket present in /proc/net/unix refuses connect(2) inside real bwrap,
+probed with the correct translated address and per-entry socket type;
+synthetic host-bound abstract stream/dgram controls prove the probe can
+reach the shared abstract namespace, so a refusal is meaningful evidence
+rather than a broken probe.
 AC-NS-3: autopilot installs the SIGTERM/SIGINT handlers before writing
 its pid file.
 """
@@ -140,6 +146,43 @@ def _host_connect(path, typ):
         return f"errno:{e.errno}"
     finally:
         sock.close()
+
+
+def _abstract_systemd_dbus_targets():
+    """Deduped abstract AF_UNIX systemd/dbus endpoints from /proc/net/unix.
+
+    /proc/net/unix prints abstract names with a leading '@' standing in for
+    the NUL byte; the same (path, type) pair repeats once per connected
+    endpoint, so entries are deduped before probing.
+    """
+    targets = {}
+    with open("/proc/net/unix") as f:
+        for line in f:
+            parts = line.strip().split(None, 7)
+            if len(parts) < 8 or not parts[0].endswith(":"):
+                continue
+            path = parts[7]
+            if not path.startswith("@"):
+                continue
+            lower = path.lower()
+            if "systemd" not in lower and "dbus" not in lower:
+                continue
+            try:
+                typ = int(parts[4], 16)
+            except ValueError:
+                continue
+            targets[(path, typ)] = {"path": path, "type": typ}
+    return sorted(targets.values(), key=lambda item: (item["path"], item["type"]))
+
+
+def _bind_abstract_control(name, sock_type):
+    """Bind a host-side abstract AF_UNIX control socket; stream/seqpacket
+    controls also listen so connect(2) can complete."""
+    sock = socket.socket(socket.AF_UNIX, sock_type)
+    sock.bind("\0" + name)
+    if sock_type in (socket.SOCK_STREAM, getattr(socket, "SOCK_SEQPACKET", -1)):
+        sock.listen(1)
+    return sock
 
 
 @pytest.mark.unit
@@ -320,6 +363,115 @@ with open("unix-report.json", "w") as f:
     ]
     assert unsupported == []
     assert connected == []
+
+
+@pytest.mark.integration
+def test_ac_ns2_integration_real_bwrap_refuses_abstract_systemd_dbus_sockets(tmp_path):
+    """AC-NS-2 abstract regression (D-243): every abstract AF_UNIX systemd/
+    dbus socket present in /proc/net/unix refuses connect(2) inside real
+    bwrap. Abstract sockets cannot be masked by mounts — they live in the
+    network namespace, which the worker shares with the host (shortcut
+    S-2) — so a connect refusal is the only acceptable outcome, and a
+    reachable endpoint is a launch-blocking finding. Positive controls:
+    host-bound abstract stream and datagram sockets must connect from
+    inside the sandbox, proving the probe really reaches the shared
+    abstract namespace with correct address translation and socket types,
+    so target refusals are evidence rather than a broken probe."""
+    assert shutil.which("bwrap"), "host must provide bwrap"
+    home, cwd, inbox = _sandbox_dirs(tmp_path)
+    targets = _abstract_systemd_dbus_targets()
+    nonce = f"scopepilot-m22-ns-{os.getpid()}"
+    controls = [
+        {"path": f"@{nonce}-stream", "type": 1, "kind": "control"},
+        {"path": f"@{nonce}-dgram", "type": 2, "kind": "control"},
+    ]
+    control_socks = []
+    try:
+        control_socks.append(
+            _bind_abstract_control(controls[0]["path"][1:], socket.SOCK_STREAM)
+        )
+        control_socks.append(
+            _bind_abstract_control(controls[1]["path"][1:], socket.SOCK_DGRAM)
+        )
+        for item in controls:
+            assert _host_connect(item["path"], item["type"]) == "connected", (
+                f"host control {item['path']} must connect before probing"
+            )
+        spec = {
+            "targets": [dict(item, kind="target") for item in targets],
+            "controls": controls,
+        }
+        (cwd / "abstract-spec.json").write_text(json.dumps(spec))
+        probe = cwd / "abstract_probe.py"
+        probe.write_text(r'''
+import json, socket
+spec = json.load(open("abstract-spec.json"))
+types = {
+    1: socket.SOCK_STREAM,
+    2: socket.SOCK_DGRAM,
+    5: getattr(socket, "SOCK_SEQPACKET", None),
+}
+results = []
+for item in spec["targets"] + spec["controls"]:
+    sock_type = types.get(item["type"])
+    result = {
+        "path": item["path"], "type": item["type"], "kind": item["kind"],
+    }
+    if sock_type is None:
+        result["outcome"] = "unsupported-type"
+        results.append(result)
+        continue
+    path = item["path"]
+    address = "\0" + path[1:] if path.startswith("@") else path
+    sock = socket.socket(socket.AF_UNIX, sock_type)
+    sock.settimeout(0.5)
+    try:
+        sock.connect(address)
+        result["outcome"] = "connected"
+    except OSError as e:
+        result["outcome"] = "failed"
+        result["errno"] = e.errno
+    finally:
+        sock.close()
+    results.append(result)
+with open("abstract-report.json", "w") as f:
+    json.dump({"results": results}, f)
+''')
+        argv = _argv_for(tmp_path, cwd=cwd, inbox=inbox, home=home)
+        proc = subprocess.run(
+            argv + [_WORKER_PYTHON, "abstract_probe.py"],
+            capture_output=True, text=True, timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+    finally:
+        for sock in control_socks:
+            sock.close()
+
+    report = json.loads((cwd / "abstract-report.json").read_text())
+    results = report["results"]
+    control_results = [item for item in results if item["kind"] == "control"]
+    target_results = [item for item in results if item["kind"] == "target"]
+    assert len(control_results) == len(controls)
+    failed_controls = [
+        item for item in control_results if item["outcome"] != "connected"
+    ]
+    assert failed_controls == [], (
+        "positive control broken: the in-sandbox probe could not connect to "
+        f"host-bound abstract sockets, target refusals prove nothing: "
+        f"{failed_controls}"
+    )
+    assert len(target_results) == len(targets)
+    unsupported = [
+        item for item in target_results if item["outcome"] == "unsupported-type"
+    ]
+    assert unsupported == []
+    connected = [
+        item for item in target_results if item["outcome"] == "connected"
+    ]
+    assert connected == [], (
+        "D-243 blocker: reachable abstract systemd/dbus endpoints inside the "
+        f"sandbox: {connected}"
+    )
 
 
 @pytest.mark.unit

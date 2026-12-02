@@ -91,3 +91,7 @@ Test layout mirrors spec §9: `smoke`, `unit`, `integration`, `live`.
   (enforced by the canonical repo's update hook).
 - Verifier shortcut (recorded): checks run as the current uid with a
   scrubbed env, no uid/netns isolation — upgrade before live release.
+- Sandbox shortcut S-2 (recorded, D-243): the worker shares the host
+  network namespace at the same uid — loopback TCP and host abstract
+  AF_UNIX endpoints stay reachable and cannot be masked by mounts;
+  upgrade to uid/netns isolation before live release. Carried to P-5.

@@ -612,6 +612,10 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
   with `ao spawn-worker`.
 - Verifier executes checks as the current uid with a scrubbed env
   (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
+- The worker sandbox shares the host network namespace at the same uid
+  (recorded shortcut S-2, carried to P-5) — loopback TCP and host
+  abstract AF_UNIX endpoints stay reachable and cannot be masked by
+  mounts; needs uid/netns isolation before live release.
 - Live release evidence (real accounts, second-workstation AO handoff,
   canaries, provider-verified assurance) is pending by design — it needs
   credentials, not more code.
