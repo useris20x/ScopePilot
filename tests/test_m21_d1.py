@@ -396,7 +396,8 @@ def test_m21_f4_integration_backfill_skips_unconfirmed_fills_once_and_never_over
     runner.modes[rows["t-fin"]["external_handle"]] = {
         "inspect": {"status": "finished", "exit_code": 5,
                     "last_output_at": t0 + 1, "log_bytes": 77},
-        "collect": {"outcome": "permanent_failure", "status": "finished"},
+        "collect": {"outcome": "permanent_failure", "status": "finished",
+                    "last_output_at": t0 + 1, "log_bytes": 77},
     }
 
     env.clock.advance(5)
@@ -1018,3 +1019,77 @@ def test_ac_d1_a1_integration_evidence_package_crosschecks_repo_and_terminal_val
     assert provisional
     assert all(obs["status"] == "provisional" for obs in provisional)
     assert any(obs["subject"] == "ledger.json sha256" for obs in provisional)
+
+
+@pytest.mark.unit
+def test_m21_f6_unit_terminal_inspect_stats_excluded_when_collect_lacks_logs():
+    """M21-F6: even when inspect itself is terminal, a terminal collect can
+    finalize only log statistics supplied by that collect operation."""
+    att = {"external_handle": "h1", "backend": "fake"}
+
+    class TerminalInspectNoCollectLogs:
+        def inspect(self, _h):
+            return {"status": "exited", "last_output_at": 1.0, "log_bytes": 3}
+
+        def collect(self, _h):
+            return {"status": "exited", "exit_code": 0}
+
+    runner = TerminalInspectNoCollectLogs()
+    (values, reasons, errors, observed, confirmed, contradictory) = \
+        scheduler._collect_runner_diagnostics("h1", runner)
+    assert (confirmed, contradictory, errors, observed) == (True, False, [], "exited")
+    assert values == {"exit_code": 0}
+    assert reasons == {}
+    diag = scheduler._attempt_end_diagnostics(
+        att, runner, unavailable_reason="runner did not provide terminal diagnostics")
+    assert diag["exit_code"] == 0
+    assert diag.get("last_output_at") is None
+    assert diag.get("log_bytes") is None
+    assert "provisional_diagnostics" not in diag
+
+    class TerminalInspectCollectLogs:
+        def inspect(self, _h):
+            return {"status": "exited", "last_output_at": 1.0, "log_bytes": 3}
+
+        def collect(self, _h):
+            return {"status": "exited", "exit_code": 0,
+                    "last_output_at": 2.0, "log_bytes": 9}
+
+    values, *_ = scheduler._collect_runner_diagnostics(
+        "h1", TerminalInspectCollectLogs())
+    assert values == {"exit_code": 0, "last_output_at": 2.0, "log_bytes": 9}
+
+
+@pytest.mark.integration
+def test_m21_f6_integration_terminal_inspect_stats_stay_null_through_stop(env):
+    """M21-F6 integration: the critic probe shape persists only collect-owned
+    log statistics as terminal diagnostics through real scheduler stop."""
+    class TransitionRunner:
+        def __init__(self, inner):
+            self._inner = inner
+            self.mode = None
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+        def inspect(self, handle):
+            return dict(self.mode["inspect"]) if self.mode else self._inner.inspect(handle)
+        def collect(self, handle):
+            return dict(self.mode["collect"]) if self.mode else self._inner.collect(handle)
+
+    runner = TransitionRunner(env.runner)
+    make_account(env, "a-f6", grants=[("p1", "worker", "fake")])
+    make_task(env, "t-f6", selector=exact("a-f6"))
+    out = scheduler.dispatch_pass(env.conn, "p1", {"fake": runner}, now=env.clock.now())
+    att = attempt_row(env, out["launched"][0])
+    runner.mode = {
+        "inspect": {"status": "exited", "last_output_at": 1.0, "log_bytes": 3},
+        "collect": {"status": "exited", "exit_code": 0},
+    }
+    env.clock.advance(5)
+    scheduler.stop_attempt(env.conn, att["attempt_id"], now=env.clock.now(), runner=runner)
+    row = attempt_row(env, att["attempt_id"])
+    assert row["exit_code"] == 0
+    assert row["last_output_at"] is None
+    assert row["log_bytes"] is None
+    ev = _end_event(env.conn, att["attempt_id"])
+    assert ev["diagnostics"]["last_output_at"] is None
+    assert ev["diagnostics"]["log_bytes"] is None

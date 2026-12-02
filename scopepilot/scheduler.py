@@ -237,8 +237,7 @@ def _collect_runner_diagnostics(handle, runner):
     # a non-terminal inspect (e.g. inspect=running followed by collect=exited
     # without replacement log fields).
     if (confirmed_terminal
-            and collect_status in _TERMINAL_STATUSES
-            and inspect_status not in _TERMINAL_STATUSES):
+            and collect_status in _TERMINAL_STATUSES):
         collect_values = op_values.get("collect", {})
         collect_reasons = op_reasons.get("collect", {})
         for key in ("last_output_at", "log_bytes"):
