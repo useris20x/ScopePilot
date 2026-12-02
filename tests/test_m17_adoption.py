@@ -8,6 +8,7 @@ from scopepilot.cli import main
 from scopepilot.db import connect, migrate
 
 from helpers import exact
+from test_m25_shadow import cutover_project_live, write_empty_teamrun_ledger
 
 
 def _make_source_repo(root):
@@ -120,6 +121,16 @@ def test_ac_r1_seed_repo_reaches_fake_runner_workdir_at_recorded_sha(
     canon = data / "repos" / "adopt.git"
     assert out["base_sha"] == head
     assert gitops.git("rev-parse", "refs/heads/staging", cwd=canon) == head
+
+    def cli(*args):
+        rc = main(["--data-dir", str(data), *args])
+        captured = capsys.readouterr()
+        assert rc == 0, f"{args}: rc={rc}\n{captured.err}\n{captured.out}"
+        return json.loads(captured.out)
+
+    ledger = write_empty_teamrun_ledger(
+        tmp_path / "shadow-cutover-ledger.json")
+    cutover_project_live(cli, "adopt", ledger)
 
     conn = connect(str(data))
     accounts.enroll(conn, account_id="w1", provider="test", harness="fake",

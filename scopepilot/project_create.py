@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import stat
@@ -156,9 +157,10 @@ def create_project(conn, data_dir: str, *, project_id: str, owner: str,
         conn.execute(
             "INSERT INTO projects (project_id, owner, goal_revision,"
             " outcome, journey, sot_path, template_digest, sot_base_sha,"
-            " base_sha, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " base_sha, policy, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (project_id, owner, goal_revision, outcome, journey, sot,
-             digest, sot_base_sha, project_base_sha, str(now)))
+             digest, sot_base_sha, project_base_sha,
+             json.dumps({"mode": "shadow"}, sort_keys=True), str(now)))
     except BaseException:
         if sot_stat is not None:
             _remove_owned_tree(sot, sot_stat)

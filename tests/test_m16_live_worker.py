@@ -65,6 +65,7 @@ from helpers import (
     make_task,
     task_row,
 )
+from test_m25_shadow import cutover_project_live, write_empty_teamrun_ledger
 
 
 CANARY_CHECK = ["python3", "-c",
@@ -1245,6 +1246,9 @@ def _run_d233_w3_flow_impl(*, data, seed, cli, d201_ro, d201_rw, home,
 
     cli("project", "create", "--id", "canary", "--owner", "operator",
         "--goal-rev", "G1", "--outcome", _W3_TASK_GOAL)
+    ledger = write_empty_teamrun_ledger(
+        Path(data) / "shadow-cutover-ledger.json")
+    cutover_project_live(cli, "canary", ledger)
     canon = data / "repos" / "canary.git"
     subprocess.run(["git", "clone", str(canon), str(seed)], check=True, capture_output=True)
     subprocess.run(["git", "-c", "user.name=Canary", "-c", "user.email=canary@example.invalid",

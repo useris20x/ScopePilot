@@ -43,8 +43,9 @@ def test_project_create_records_template(tmp_path, capsys):
     assert len(out["template_digest"]) == 64
     conn = connect(d)
     row = dict(conn.execute(
-        "SELECT sot_path, template_digest, sot_base_sha FROM projects"
+        "SELECT sot_path, template_digest, sot_base_sha, policy FROM projects"
         " WHERE project_id='tpl-p'").fetchone())
     assert row["sot_path"] == out["sot"]
     assert row["template_digest"] == out["template_digest"]
     assert row["sot_base_sha"] == out["sot_base_sha"]
+    assert json.loads(row["policy"]) == {"mode": "shadow"}

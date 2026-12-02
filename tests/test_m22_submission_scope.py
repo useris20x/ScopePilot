@@ -58,6 +58,7 @@ from helpers import (
     push_candidate,
     task_row,
 )
+from test_m25_shadow import cutover_project_live, write_empty_teamrun_ledger
 
 _BWRAP = shutil.which("bwrap")
 _SYSTEMD_RUN = shutil.which("systemd-run")
@@ -795,6 +796,9 @@ def test_ac_sub2_integration_real_scope_live_child_submit_verify_verdict_then_st
 
     cli("project", "create", "--id", "p1", "--owner", "operator",
         "--goal-rev", "G1", "--outcome", "real scope submission lifetime")
+    ledger = write_empty_teamrun_ledger(
+        data / "shadow-cutover-ledger.json")
+    cutover_project_live(cli, "p1", ledger)
     canon = data / "repos" / "p1.git"
     subprocess.run(["git", "clone", str(canon), str(seed)], check=True, capture_output=True)
     subprocess.run(

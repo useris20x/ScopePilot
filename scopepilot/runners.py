@@ -2380,6 +2380,11 @@ class LocalRunner:
         # escape the attempt's cgroup v2 scope (D-228 / AC-S1 / D-233).
         for runtime_dir in runtime_socket_masks:
             argv += ["--tmpfs", runtime_dir]
+        resolv_real = os.path.realpath("/etc/resolv.conf")
+        if os.path.isfile(resolv_real) and self._covered(
+                resolv_real, runtime_socket_masks):
+            # systemd-resolved keeps the real file beneath a masked runtime dir.
+            argv += ["--ro-bind", resolv_real, resolv_real]
         home_tmpfs = os.path.realpath(home) != os.path.realpath("/tmp")
         if home_tmpfs:
             argv += ["--tmpfs", home]
