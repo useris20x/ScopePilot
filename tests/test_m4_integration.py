@@ -1,12 +1,13 @@
 """M4 AC-5: policy-as-data -> routing -> quota probe -> pool failover,
 end to end against a real SQLite DB and a real (fake) probe executable.
 
-The default packaged policy routes the worker role to the "workers"
-pool. A fake provider probe script is written into tmp_path and run for
-real by quota.probe (shell=False, once); its stdout/stderr decides the
-classified outcome, which sets account health and drives
-accounts.next_pool_member / select_account failover. Nothing in
-policy.py, quota.py or accounts.py is stubbed.
+The default packaged policy routes the worker role to the catalog-backed
+"pool:worker" pool; the legacy "workers" pool name remains an alias. A
+fake provider probe script is written into tmp_path and run for real by
+quota.probe (shell=False, once); its stdout/stderr decides the classified
+outcome, which sets account health and drives accounts.next_pool_member /
+select_account failover. Nothing in policy.py, quota.py or accounts.py is
+stubbed.
 """
 
 import pytest
@@ -47,11 +48,11 @@ def probe_script(tmp_path):
 
 
 def workers_pool(env):
-    """Default policy + two verified members of the workers pool."""
+    """Default policy + two verified members of the pool:worker pool."""
     policy = load_policy()                          # AC-1: packaged default
     assert policy.spend_limit_usd == 0
     sel = route(policy, "worker")                   # AC-2: role -> selector
-    assert sel == {"mode": "pool", "name": "workers"}
+    assert sel == {"mode": "pool", "name": "pool:worker"}
     make_project(env, "p1")
     for aid in ("member-1", "member-2"):
         make_account(env, aid, pools=(sel["name"],), grants=(GRANT,))
@@ -77,8 +78,15 @@ def failover(env, sel, failed, tried):
 def test_ac5_policy_probe_failover_and_spend_guard(env, probe_script):
     policy, sel = workers_pool(env)
 
-    # lowest-loaded member, account_id order: member-1
+    # lowest-loaded member, account_id order: member-1. No account is
+    # enrolled in the legacy pool directly, so a legacy "workers" selection
+    # can succeed only through the alias in scopepilot/accounts.py.
+    legacy_sel = {"mode": "pool", "name": "workers"}
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM pools WHERE pool_name='workers'"
+    ).fetchone()[0] == 0
     assert select(env, sel) == ("member-1", None)
+    assert select(env, legacy_sel) == ("member-1", None)
 
     # AC-4: probe reports quota on member-1 with a parseable reset
     now = env.clock.now()
@@ -93,7 +101,10 @@ def test_ac5_policy_probe_failover_and_spend_guard(env, probe_script):
     # AC-5 failover: member-2 is the pick however the pool is asked
     assert failover(env, sel, "member-1", tried={"member-1"}) == "member-2"
     assert failover(env, sel, "member-1", tried=set()) == "member-2"
+    assert failover(env, legacy_sel, "member-1",
+                    tried={"member-1"}) == "member-2"
     assert select(env, sel) == ("member-2", None)
+    assert select(env, legacy_sel) == ("member-2", None)
 
     # AC-3: fail closed — free model passes, paid and unlisted refused
     assert check_spend(policy, "swe-2-high") is None
@@ -155,17 +166,17 @@ def test_auth_unknown_and_cooldown_recovery(env, probe_script):
 # consumed by select_account; deadline_hours returns per-kind defaults.
 def test_critic_tiers_and_deadlines(env):
     policy = load_policy()
-    assert critic_pool(policy, "A") == "critics-a"
-    assert critic_pool(policy, "B") == "critics"
+    assert critic_pool(policy, "A") == "pool:critic"
+    assert critic_pool(policy, "B") == "pool:critic"
     assert critic_pool(policy, "C") is None         # 'none': no critic
 
     make_project(env, "p1")
-    make_account(env, "critic-a1", pools=("critics-a",),
+    make_account(env, "critic-a1", pools=("pool:critic",),
                  grants=(("p1", "critic", "fake"),))
     make_account(env, "critic-b1", pools=("critics",),
                  grants=(("p1", "critic", "fake"),))
 
-    for tier, expected in (("A", "critic-a1"), ("B", "critic-b1")):
+    for tier, expected in (("A", "critic-a1"), ("B", "critic-a1")):
         sel = {"mode": "pool", "name": critic_pool(policy, tier)}
         aid, reason = accounts.select_account(
             env.conn, sel, project_id="p1", role="critic",
