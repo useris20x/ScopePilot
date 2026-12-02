@@ -2107,7 +2107,8 @@ def _observe_scope_state(h: dict):
                              "sub_state": sub}
         if ac in ("active", "activating", "deactivating", "reloading"):
             return "ambiguous", {
-                "reason": f"unit {ac}/{sub} while cgroup missing"}
+                "reason": f"unit {ac}/{sub} while cgroup missing",
+                "provisional": ac == "activating"}
     if ls == "not-found" and ac == "inactive" and not live_cg:
         return "gone", {"load_state": ls, "active_state": ac,
                         "sub_state": sub}
@@ -2117,7 +2118,8 @@ def _observe_scope_state(h: dict):
                         "sub_state": sub}
     return "ambiguous", {
         "reason": f"unexpected systemd state LoadState={ls!r} "
-                  f"ActiveState={ac!r} SubState={sub!r}"}
+                  f"ActiveState={ac!r} SubState={sub!r}",
+        "provisional": ac == "activating" or ls == "not-found"}
 
 
 class LocalRunner:
@@ -3431,7 +3433,7 @@ class LocalRunner:
         if not h:
             return {"status": "gone"}
         if _has_scope_identity(h):
-            obs, _info = _observe_scope_state(h)
+            obs, info = _observe_scope_state(h)
             if obs == "live":
                 status = "running"
             elif obs in ("empty", "gone"):
@@ -3443,6 +3445,7 @@ class LocalRunner:
                         "status": "unknown",
                         "pid": h.get("pid"),
                         "provisional": True,
+                        "reason": "scope empty or gone; exit code not yet available",
                     }
                     if h.get("scope_unit") is not None:
                         out["scope_unit"] = h.get("scope_unit")
@@ -3455,6 +3458,10 @@ class LocalRunner:
             else:
                 status = "unknown"
             out = {"status": status, "pid": h.get("pid")}
+            if status == "unknown":
+                out["reason"] = info.get("reason") or "scope observation ambiguous"
+                if info.get("provisional") is True:
+                    out["provisional"] = True
             if h.get("scope_unit") is not None:
                 out["scope_unit"] = h.get("scope_unit")
             if h.get("cgroup_path") is not None:
@@ -3475,12 +3482,15 @@ class LocalRunner:
                     "status": "unknown",
                     "pid": h.get("pid"),
                     "provisional": True,
+                    "reason": "exit code not yet available",
                 }
             return {"status": "exited", "pid": h.get("pid")}
         # Legacy pre-cgroup row: even a persisted 'cancelled' terminal
         # marker is revalidated after restart via M19-F5 rules.
         status = self._tree_status(h)
         out = {"status": status, "pid": h["pid"]}
+        if status == "unknown":
+            out["reason"] = "legacy process tree termination cannot be verified"
         if h.get("diagnostic_path") is not None:
             out["diagnostic_path"] = h.get("diagnostic_path")
         return out

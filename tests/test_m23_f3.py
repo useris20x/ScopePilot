@@ -103,6 +103,7 @@ def _cleanup_attempt(runner, handle):
      {"status": "exited"}],
     [{"status": "unknown", "provisional": True},
      {"status": "unknown", "reason": "ambiguous scope"}],
+    [{"status": "unknown"}],
 ])
 def test_wait_terminal_distinguishes_provisional_unknown(observations):
     class Runner:
