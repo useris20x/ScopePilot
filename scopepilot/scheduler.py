@@ -233,11 +233,9 @@ def _collect_runner_diagnostics(handle, runner):
         confirmed_terminal = inspect_status in _TERMINAL_STATUSES
     else:
         confirmed_terminal = False
-    # M21-F5: a terminal collect must not finalize log stats observed only by
-    # a non-terminal inspect (e.g. inspect=running followed by collect=exited
-    # without replacement log fields).
-    if (confirmed_terminal
-            and collect_status in _TERMINAL_STATUSES):
+    # M21-F7: only collect observations can supply final log statistics,
+    # including when collect omits a status and inspect confirms termination.
+    if confirmed_terminal:
         collect_values = op_values.get("collect", {})
         collect_reasons = op_reasons.get("collect", {})
         for key in ("last_output_at", "log_bytes"):

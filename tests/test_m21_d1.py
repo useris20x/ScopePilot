@@ -730,6 +730,17 @@ def test_ac_d1_f9_integration_provisional_stop_then_final_reconcile(env):
     """AC-D1-F9: a stop while running stores live log stats only as
     provisional event evidence; reconcile fills final values after exit,
     while values recorded after terminal exit are never overwritten."""
+    original_collect = env.runner.collect
+
+    def collect_with_terminal_logs(handle):
+        result = original_collect(handle)
+        observation = env.runner.inspect(handle)
+        if observation.get("status") == "finished":
+            result.update({k: observation[k] for k in ("last_output_at", "log_bytes")
+                           if k in observation})
+        return result
+
+    env.runner.collect = collect_with_terminal_logs
     for aid in ("a-provisional", "a-final"):
         make_account(env, aid, grants=[("p1", "worker", "fake")])
     make_task(env, "t-provisional", selector=exact("a-provisional"))
@@ -1093,3 +1104,55 @@ def test_m21_f6_integration_terminal_inspect_stats_stay_null_through_stop(env):
     ev = _end_event(env.conn, att["attempt_id"])
     assert ev["diagnostics"]["last_output_at"] is None
     assert ev["diagnostics"]["log_bytes"] is None
+
+
+@pytest.mark.unit
+def test_m21_f7_unit_terminal_inspect_collect_without_status():
+    class Runner:
+        def inspect(self, handle):
+            return {"status": "exited", "log_bytes": 3, "last_output_at": 1}
+
+        def collect(self, handle):
+            return {"exit_code": 0}
+
+    values, reasons, errors, observed, confirmed, contradictory = (
+        scheduler._collect_runner_diagnostics("h", Runner()))
+    assert (values, reasons, errors, observed, confirmed, contradictory) == (
+        {"exit_code": 0}, {}, [], "exited", True, False)
+
+
+@pytest.mark.integration
+def test_m21_f7_integration_collect_without_status_does_not_finalize_inspect_logs(env):
+    class Runner:
+        def __init__(self, inner):
+            self.inner = inner
+            self.terminal = False
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def inspect(self, handle):
+            if self.terminal:
+                return {"status": "exited", "log_bytes": 3, "last_output_at": 1}
+            return self.inner.inspect(handle)
+
+        def collect(self, handle):
+            if self.terminal:
+                return {"exit_code": 0}
+            return self.inner.collect(handle)
+
+    runner = Runner(env.runner)
+    make_account(env, "a-f7", grants=[("p1", "worker", "fake")])
+    make_task(env, "t-f7", selector=exact("a-f7"))
+    out = scheduler.dispatch_pass(env.conn, "p1", {"fake": runner}, now=env.clock.now())
+    att = attempt_row(env, out["launched"][0])
+    runner.terminal = True
+    env.clock.advance(5)
+    scheduler.stop_attempt(env.conn, att["attempt_id"], now=env.clock.now(), runner=runner)
+    row = attempt_row(env, att["attempt_id"])
+    assert row["exit_code"] == 0
+    assert row["last_output_at"] is None
+    assert row["log_bytes"] is None
+    diagnostics = _end_event(env.conn, att["attempt_id"])["diagnostics"]
+    assert diagnostics["last_output_at"] is None
+    assert diagnostics["log_bytes"] is None
