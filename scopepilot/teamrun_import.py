@@ -75,6 +75,8 @@ _STATUS = {
     "failed": "deferred",
     "abandoned": "deferred",
     "timed_out": "deferred",
+    "quota": "deferred",
+    "interrupted": "deferred",
 }
 _TIERS = {"A", "B", "C"}
 

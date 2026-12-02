@@ -111,19 +111,26 @@ def test_ac_i1_import_maps_teams_and_task_fields(env):
 
 
 @pytest.mark.unit
-def test_ac_i1_statuses_map_within_contracts(env):
+def test_ac_1_team_run_statuses_map_and_invented_refuses(env):
     make_project(env, "p1")
     cases = {"pending": "proposed", "running": "in_progress",
              "needs_review": "verified", "accepted": "delivered",
              "closed": "closed", "rejected": "deferred",
              "failed": "deferred", "abandoned": "deferred",
-             "timed_out": "deferred"}
+             "timed_out": "deferred", "quota": "deferred",
+             "interrupted": "deferred"}
     tasks = {f"T-{s}": _task(status=s) for s in cases}
     teamrun_import.import_ledger(
         env.conn, _ledger(env.tmp_path, tasks), project_id="p1",
         now=env.clock.now())
     for tr, sp in cases.items():
         assert _latest(env.conn, f"T-{tr}")["status"] == sp
+
+    invented = _ledger(env.tmp_path, {"T-invented": _task(status="invented")},
+                       name="invented.json")
+    with pytest.raises(Conflict, match="unknown task status"):
+        teamrun_import.import_ledger(
+            env.conn, invented, project_id="p1", now=env.clock.now())
 
 
 @pytest.mark.unit
@@ -428,6 +435,28 @@ def test_ac_i1_cli_import_end_to_end(env, capsys):
     assert rc == 0
     assert env.conn.execute(
         "SELECT COUNT(*) FROM events").fetchone()[0] == events_before + 1
+
+
+@pytest.mark.integration
+def test_ac_1_cli_imports_quota_interrupted_and_preserves_ledger(env, capsys):
+    make_project(env, "p1")
+    ledger = _ledger(env.tmp_path, {
+        "T-quota": _task(status="quota"),
+        "T-interrupted": _task(status="interrupted")},
+        name="quota-interrupted.json")
+    before_bytes = open(ledger, "rb").read()
+    before_mtime = os.stat(ledger).st_mtime_ns
+
+    rc = cli.main(["--data-dir", env.data_dir, "import", "team-run",
+                   ledger, "--project", "p1"])
+
+    assert rc == 0
+    capsys.readouterr()
+    rows = {r["task_id"]: r["status"] for r in env.conn.execute(
+        "SELECT task_id, status FROM tasks WHERE project_id='p1'")}
+    assert rows == {"T-quota": "deferred", "T-interrupted": "deferred"}
+    assert open(ledger, "rb").read() == before_bytes
+    assert os.stat(ledger).st_mtime_ns == before_mtime
 
 
 @pytest.mark.integration
