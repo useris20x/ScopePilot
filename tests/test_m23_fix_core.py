@@ -1,4 +1,4 @@
-"""M23 correction: scoped runner interface and streamed classification."""
+"""M23 correction: scoped runner interface and bounded classification."""
 import inspect
 import re
 
@@ -12,11 +12,16 @@ from helpers import exact, make_account, make_task
 
 @pytest.mark.unit
 @pytest.mark.parametrize("chunks, expected", [
-    ([b'authentication failed after 429', b'ms'], (False, True)),
-    ([b'429'], (True, False)),
-    ([b'rate-', b'limit'], (True, False)),
+    ([b'authentication failed after 429\x1b', b'[31mms\n'], 'auth'),
+    ([b'authentication failed after 429'], 'auth'),
+    ([b'429\x1b', b'[31mms\n'], 'unknown'),
+    ([b'HTTP429 status_429'], 'unknown'),
+    ([b'429'], 'quota'),
+    ([b'rate-', b'limit'], 'quota'),
+    ([b'quota exceeded'], 'quota'),
+    ([b'too many requests'], 'quota'),
 ])
-def test_embedded_streaming_classifier(chunks, expected):
+def test_embedded_bounded_classifier(chunks, expected):
     section = _LOCAL_SUPERVISOR_SCRIPT.split('quota_res =', 1)[1].split('stderr_capture = BoundedStderrCapture()', 1)[0]
     namespace = {'re': re, 'quota_patterns': _LOCAL_CAPTURE_QUOTA_PATTERNS,
                  'auth_patterns': quota._AUTH_PATTERNS, 'class_subs': [],
@@ -25,9 +30,13 @@ def test_embedded_streaming_classifier(chunks, expected):
     capture = namespace['BoundedStderrCapture']()
     for chunk in chunks:
         capture.feed(chunk)
+    assert namespace['class_seen'] == {'quota': False, 'auth': False}
     capture.finish_eof()
-    seen = namespace['class_seen']
-    assert (seen['quota'], seen['auth']) == expected
+    outcome = _LOCAL_SUPERVISOR_SCRIPT.split('def quota_outcome():', 1)[1].split('def auth_classification():', 1)[0]
+    exec('def quota_outcome():' + outcome, namespace)
+    namespace['diag_state'] = {'exit_code': 1, 'exit_observed': True}
+    assert namespace['quota_outcome']() == expected
+    assert not capture.classifier_capture
 
 
 @pytest.mark.unit
@@ -38,7 +47,10 @@ def test_scheduler_has_no_fake_runner_dispatch():
 
 
 @pytest.mark.integration
-def test_fake_local_scope_observation_and_release(env):
+def test_fake_local_scope_observation_and_release(env, monkeypatch):
+    observation = {'state': 'live'}
+    monkeypatch.setattr(scheduler, '_observe_scope_state',
+                        lambda record: (observation['state'], {}))
     make_account(env, 'scope-double', grants=[('p1', 'worker', 'local')])
     make_task(env, 'scope-task', selector=exact('scope-double'), backend='local')
     aid = scheduler.dispatch_pass(env.conn, 'p1', {'local': env.runner}, now=env.clock.now())['launched'][0]
@@ -47,6 +59,7 @@ def test_fake_local_scope_observation_and_release(env):
     assert scan['classification'] == 'live'
     assert env.conn.execute('SELECT count(*) FROM account_slots WHERE attempt_id=?', (aid,)).fetchone()[0] == 1
     env.runner.cancel(att['external_handle'])
+    observation['state'] = 'gone'
     scan = scheduler._classify_legacy_local_attempt(env.runner, att, conn=env.conn)
     assert scan['classification'] == 'modern'
     assert scheduler._local_attempt_termination_proven(env.conn, att, runner=env.runner) == (True, None)

@@ -76,20 +76,56 @@ def _packet(tmp_path, attempt_id, launcher):
 
 def _wait_terminal(runner, handle, timeout=15.0):
     deadline = time.monotonic() + timeout
+    observations = []
     while time.monotonic() < deadline:
-        status = runner.inspect(handle)["status"]
-        if status != "running":
-            return status
+        observation = runner.inspect(handle)
+        observations.append(observation)
+        status = observation["status"]
+        if status != "running" and not (
+                status == "unknown" and observation.get("provisional") is True):
+            return observation, observations
         time.sleep(0.03)
-    return "running"
+    pytest.fail(f"timed out waiting for terminal observation: {observations!r}")
 
 
 def _cleanup_attempt(runner, handle):
     try:
-        if runner.inspect(handle)["status"] == "running":
+        observation = runner.inspect(handle)
+        if observation["status"] == "running" or observation.get("provisional") is True:
             runner.cancel(handle)
     except Exception:
         pass
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("observations", [
+    [{"status": "running"}, {"status": "unknown", "provisional": True},
+     {"status": "exited"}],
+    [{"status": "unknown", "provisional": True},
+     {"status": "unknown", "reason": "ambiguous scope"}],
+])
+def test_wait_terminal_distinguishes_provisional_unknown(observations):
+    class Runner:
+        def inspect(self, handle):
+            return next(results)
+
+    results = iter(observations)
+    result, history = _wait_terminal(Runner(), "handle")
+    assert result == observations[-1]
+    assert history == observations
+
+
+@pytest.mark.unit
+def test_wait_terminal_times_out_with_provisional_evidence(monkeypatch):
+    class Runner:
+        def inspect(self, handle):
+            return {"status": "unknown", "provisional": True}
+
+    ticks = iter([0.0, 0.0, 1.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(pytest.fail.Exception, match="provisional.*True"):
+        _wait_terminal(Runner(), "handle", timeout=1.0)
 
 
 @pytest.mark.unit
@@ -106,13 +142,6 @@ def _cleanup_attempt(runner, handle):
     "429",
     "HTTP 429",
     "http/429 error",
-    "HTTP429",
-    "status_429",
-    "error_429",
-    "err429",
-    "code429",
-    "429_error",
-    "429error",
     "429 Too Many Requests",
     "quota exceeded",
     "Quota Exceeded",
@@ -157,6 +186,13 @@ def test_ac_f3_unit_capture_classifier_recognizes_rate_limit_variants(stderr_tex
     ("authentication failed after 429ms", 1, "auth", "auth"),
     ("model unavailable", 1, "unknown", "no-auth-evidence"),
     ("exit status 14290", 1, "unknown", "no-auth-evidence"),
+    ("HTTP429", 1, "unknown", "no-auth-evidence"),
+    ("status_429", 1, "unknown", "no-auth-evidence"),
+    ("error_429", 1, "unknown", "no-auth-evidence"),
+    ("err429", 1, "unknown", "no-auth-evidence"),
+    ("code429", 1, "unknown", "no-auth-evidence"),
+    ("429_error", 1, "unknown", "no-auth-evidence"),
+    ("429error", 1, "unknown", "no-auth-evidence"),
     ("", 0, "available", "no-auth-evidence"),
 ])
 def test_ac_f3_unit_capture_classifier_does_not_broaden_to_auth_or_unrelated_errors(
@@ -222,7 +258,7 @@ def test_ac_f3_unit_secrecy_and_normalization_fail_closed(tmp_path):
         ("rate-space", "print('RATE LIMIT HIT ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
         ("rate-hyphen", "print('Provider Rate-Limit ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
         ("ratelimit", "print('RateLimitError ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
-        ("code-429", "print('HTTP429 status_429 ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
+        ("code-429", "print('HTTP 429 ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
         ("quota-exceeded", "print('Quota Exceeded ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
         ("too-many-req", "print('Too Many Requests ' + secret, file=sys.stderr)", 1, "quota", True, "no-auth-evidence"),
         ("long-line-quota", "sys.stderr.write('X' * 4096 + ' QUOTA EXCEEDED ' + secret + '\\n')", 1, "quota", True, "no-auth-evidence"),
@@ -254,7 +290,8 @@ def test_ac_f3_integration_local_runner_capture_variants_and_auth_boundary(
     handle = runner.start(_packet(
         tmp_path, attempt_id, f"{_WORKER_PYTHON} fake_provider.py"))
     try:
-        assert _wait_terminal(runner, handle, timeout=15) == "exited"
+        observation, history = _wait_terminal(runner, handle, timeout=15)
+        assert observation["status"] == "exited", f"observations: {history!r}"
     finally:
         _cleanup_attempt(runner, handle)
 

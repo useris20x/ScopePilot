@@ -803,9 +803,6 @@ _LOCAL_CAPTURE_QUOTA_PATTERNS = tuple(dict.fromkeys((
     *quota._QUOTA_PATTERNS,
     r"rate[-_ \t]*limit",
     r"\b429\b",
-    r"(?<![0-9A-Fa-f])429(?=$|[^0-9A-Za-z])",
-    r"(?:_|http|err|error|code|status)429(?=$|[^0-9A-Za-z])",
-    r"(?:^|[^0-9A-Za-z])429(?:_|err|error|rate|limit|too)",
     r"quota[-_ \t]*exceeded",
     r"quota\s+exceeded",
     r"exceeded[-_ \t]+quota",
@@ -829,13 +826,13 @@ def _classify_local_capture_stderr(
 
     Mirrors `_LOCAL_SUPERVISOR_SCRIPT` quota/auth precedence without
     reading logs or exposing unredacted stderr."""
-    scan = _LOCAL_CAPTURE_ANSI_RE.sub("", text) if "\x1b" in text else text
+    scan = " ".join(_LOCAL_CAPTURE_ANSI_RE.sub("", text).split())
     seen_quota = any(p.search(scan) for p in _LOCAL_CAPTURE_QUOTA_RES)
     seen_auth = any(p.search(scan) for p in _LOCAL_CAPTURE_AUTH_RES)
-    if seen_quota:
-        outcome = "quota"
-    elif seen_auth:
+    if seen_auth:
         outcome = "auth"
+    elif seen_quota:
+        outcome = "quota"
     elif exit_observed and exit_code == 0:
         outcome = "available"
     else:
@@ -1133,8 +1130,7 @@ quota_res = [re.compile(p, re.I) for p in quota_patterns]
 auth_res = [re.compile(p, re.I) for p in auth_patterns]
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 class_seen = {"quota": False, "auth": False}
-classifier_tail = b""
-CLASSIFIER_OVERLAP_BYTES = 256
+CLASSIFIER_CAPTURE_BYTES = 65536
 
 def matched_subs(low):
     matched, rem = [], low
@@ -1148,28 +1144,9 @@ def sanitize_err_line(line):
     matched, _ = matched_subs(line.lower())
     return ((" ".join(matched) + " " if matched else "") + "<redacted>")[:LINE_BYTES]
 
-def observe_classification(line):
-    if "\x1b" in line:
-        line = ansi_re.sub("", line)
-    if not class_seen["quota"] and any(p.search(line) for p in quota_res):
-        class_seen["quota"] = True
-    if not class_seen["auth"] and any(p.search(line) for p in auth_res):
-        class_seen["auth"] = True
-
-def observe_classification_bytes(data):
-    # Scan the bounded read chunk even when the current logical line is being
-    # discarded for length. A small overlap preserves matches split across
-    # reads; no raw scan text survives this function.
-    global classifier_tail
-    scan = classifier_tail + data
-    observe_classification(scan.decode("utf-8", "replace") + "a")
-    classifier_tail = scan[-CLASSIFIER_OVERLAP_BYTES:]
-
 class BoundedStderrCapture:
-    # At most LINE_BYTES of the current line plus twenty finished lines are
-    # held. Raw bytes exist only transiently in memory; the persisted tail is
-    # sanitized before the write. Long hostile lines are discarded after the
-    # cap rather than accumulated.
+    # Keep a bounded raw classifier tail in memory and a separately bounded
+    # sanitized line tail for persistence. Long diagnostic lines are capped.
     def __init__(self):
         self.current = bytearray()
         self.discarding = False
@@ -1177,6 +1154,8 @@ class BoundedStderrCapture:
         self.lines_seen = 0
         self.raw_lines = []
         self.clean_lines = []
+        self.classifier_capture = bytearray()
+        self.classified = False
 
     def finish_line(self):
         raw = bytes(self.current).decode("utf-8", "replace")
@@ -1190,7 +1169,9 @@ class BoundedStderrCapture:
         self.current.clear()
 
     def feed(self, data):
-        observe_classification_bytes(data)
+        self.classifier_capture.extend(data)
+        if len(self.classifier_capture) > CLASSIFIER_CAPTURE_BYTES:
+            del self.classifier_capture[:-CLASSIFIER_CAPTURE_BYTES]
         pos = 0
         size = len(data)
         while pos < size:
@@ -1222,7 +1203,13 @@ class BoundedStderrCapture:
                 pos = end
 
     def finish_eof(self):
-        observe_classification(classifier_tail.decode("utf-8", "replace"))
+        if not self.classified:
+            scan = self.classifier_capture.decode("utf-8", "replace")
+            scan = " ".join(ansi_re.sub("", scan).split())
+            class_seen["auth"] = any(p.search(scan) for p in auth_res)
+            class_seen["quota"] = any(p.search(scan) for p in quota_res)
+            self.classifier_capture.clear()
+            self.classified = True
         if self.current or self.discarding:
             self.finish_line()
 
@@ -1237,10 +1224,10 @@ diag_state = {
 }
 
 def quota_outcome():
-    if class_seen["quota"]:
-        return "quota"
     if class_seen["auth"]:
         return "auth"
+    if class_seen["quota"]:
+        return "quota"
     if diag_state["exit_code"] == 0 and diag_state["exit_observed"]:
         return "available"
     return "unknown"

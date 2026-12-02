@@ -2147,6 +2147,11 @@ def test_ac_s1_unit_pre_submit_fence_and_same_submitted_attempt_stop(
     shutil.copytree(canon, canon_dir)
 
     local_runner = FakeRunner(os.path.join(env.data_dir, "local-runner.json"))
+    monkeypatch.setattr(
+        scheduler, "_observe_scope_state",
+        lambda rec: ({"running": "live", "cancelled": "gone"}.get(
+            rec.get("status"), "ambiguous"), {}),
+    )
     events_order = []
     orig_cancel = local_runner.cancel
 

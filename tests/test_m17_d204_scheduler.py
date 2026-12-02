@@ -11,7 +11,7 @@ import pytest
 from scopepilot import accounts, gitops, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.db import tx
-from scopepilot.runners import LocalRunner
+from scopepilot.runners import FakeRunner, LocalRunner
 
 from helpers import (attempt_row, exact, free_account_slots, make_account,
                      make_task, task_row)
@@ -164,7 +164,7 @@ def test_ac_h2_integration_host_prereceive_bridge_accepts_existing_object_refs(
 
 
 @pytest.mark.unit
-def test_ac_s1_unit_local_cancel_observes_slots_before_release(env):
+def test_ac_s1_unit_local_cancel_observes_slots_before_release(env, monkeypatch):
     """AC-S1 ordering: LocalRunner.cancel runs while the attempt still
     owns both reservation slot rows; only afterwards may stop release them."""
     make_account(env, "acct-stop-order",
@@ -181,9 +181,14 @@ def test_ac_s1_unit_local_cancel_observes_slots_before_release(env):
         " WHERE attempt_id=?", ("local-handle", attempt_id))
     seen = []
 
-    class OrderedRunner:
+    class OrderedRunner(FakeRunner):
         def __init__(self):
+            super().__init__(os.path.join(env.data_dir, "ordered-runner.json"))
             self.dead = False
+            self._save({"handles": {"local-handle": {
+                "attempt_id": attempt_id, "scope_unit": f"sp-att-{attempt_id}.scope",
+                "status": "running",
+            }}})
 
         def _slots_bound(self):
             account_bound = env.conn.execute(
@@ -199,17 +204,31 @@ def test_ac_s1_unit_local_cancel_observes_slots_before_release(env):
             seen.append(("cancel", handle))
             self._slots_bound()
             self.dead = True
+            super().cancel(handle)
 
         def inspect(self, handle):
             seen.append(("inspect", handle))
             self._slots_bound()
             return {"status": "exited" if self.dead else "running"}
 
+    runner = OrderedRunner()
+    observations = []
+
+    def observe_scope(record):
+        runner._slots_bound()
+        assert record["attempt_id"] == attempt_id
+        state = "gone" if runner.dead else "live"
+        observations.append(state)
+        return state, {}
+
+    monkeypatch.setattr(scheduler, "_observe_scope_state", observe_scope)
     scheduler.stop_attempt(env.conn, attempt_id, now=env.clock.now(),
-                           runner=OrderedRunner())
+                           runner=runner)
 
     assert seen == [("cancel", "local-handle"),
+                    ("inspect", "local-handle"),
                     ("inspect", "local-handle")]
+    assert observations and all(state == "gone" for state in observations)
     assert attempt_row(env, attempt_id)["state"] == "stopped"
     assert free_account_slots(env, "acct-stop-order") == 1
     assert env.conn.execute(

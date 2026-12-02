@@ -1370,7 +1370,7 @@ def _launch_completion_ambiguity(conn, evidence_records, attempt_id,
 
 
 def _scope_observation(scope_item, attempt_id, runner=None):
-    """Revalidate a recorded scope through the runner's D-228 interface.
+    """Revalidate a recorded scope through the system observer.
     Missing proof is recoverable when the kernel/systemd state itself is
     empty or gone; an invalid proof label remains corrupt evidence and is
     never upgraded by that observation."""
@@ -1388,11 +1388,7 @@ def _scope_observation(scope_item, attempt_id, runner=None):
             ambiguous.append(
                 f"{scope_item['source']}: invalid scope proof {key}={value!r}")
     try:
-        observer = getattr(runner, "observe_scope_state", _observe_scope_state)
-        if isinstance(runner, LocalRunner):
-            obs, info = observer(rec, kernel_observer=_observe_scope_state)
-        else:
-            obs, info = observer(rec)
+        obs, info = _observe_scope_state(rec)
     except Exception as e:
         obs, info = "ambiguous", {"reason": f"scope observation error: {e}"}
     if obs == "live":
@@ -3888,7 +3884,7 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
 
     Returns (True, None) only when the attempt has a handle, no start is
     in flight or unsettled, runner inspection reports a terminal status
-    (never 'running', 'gone', or 'unknown'), and for LocalRunner durable
+    (never 'running', 'gone', or 'unknown'), and durable
     evidence binds a scope whose cgroup/systemd state is 'empty' or 'gone'.
     Pre-cgroup legacy rows without scope identity never satisfy this check."""
     attempt_id = att["attempt_id"]
@@ -3974,6 +3970,8 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
                 return False, reason
         else:
             return False, "local scope identity missing"
+    else:
+        return False, "local runner scope evidence unavailable"
     intent_after = _launch_intent_sample(conn, attempt_id)
     activity_after = _start_activity(attempt_id)
     if (intent_after != intent_before

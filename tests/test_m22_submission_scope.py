@@ -397,6 +397,7 @@ def test_ac_sub1_unit_submit_live_or_ambiguous_local_holds_slots_and_idempotency
               base_sha=head)
 
     fake_runner = FakeRunner(str(tmp_path / "fake-local.json"))
+    monkeypatch.setattr(scheduler, "_observe_scope_state", lambda rec: ("live", {}))
     [att_live] = scheduler.dispatch_pass(
         env.conn, "p1", {"local": fake_runner}, now=env.clock.now()
     )["launched"]
@@ -552,6 +553,11 @@ def test_ac_sub2_unit_stop_submitted_local_kills_and_proves_before_release_prese
 
     events_order = []
     fake_runner = FakeRunner(str(tmp_path / "runner-sub2.json"))
+    monkeypatch.setattr(
+        scheduler, "_observe_scope_state",
+        lambda rec: ({"running": "live", "cancelled": "gone"}.get(
+            rec.get("status"), "ambiguous"), {}),
+    )
     orig_cancel = fake_runner.cancel
     orig_inspect = fake_runner.inspect
 
