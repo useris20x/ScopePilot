@@ -16,7 +16,7 @@ from . import accounts, gitops, lessons, notify, threats
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
-from .runners import (FakeRunner, LocalRunner, _SCOPE_PROOFS,
+from .runners import (LocalRunner, _SCOPE_PROOFS,
                       _observe_scope_state, _read_proc_table,
                       _write_durable)
 
@@ -1369,7 +1369,7 @@ def _launch_completion_ambiguity(conn, evidence_records, attempt_id,
     return reasons
 
 
-def _scope_observation(scope_item, attempt_id):
+def _scope_observation(scope_item, attempt_id, runner=None):
     """Revalidate a recorded scope through the runner's D-228 interface.
     Missing proof is recoverable when the kernel/systemd state itself is
     empty or gone; an invalid proof label remains corrupt evidence and is
@@ -1388,7 +1388,11 @@ def _scope_observation(scope_item, attempt_id):
             ambiguous.append(
                 f"{scope_item['source']}: invalid scope proof {key}={value!r}")
     try:
-        obs, info = _observe_scope_state(rec)
+        observer = getattr(runner, "observe_scope_state", _observe_scope_state)
+        if isinstance(runner, LocalRunner):
+            obs, info = observer(rec, kernel_observer=_observe_scope_state)
+        else:
+            obs, info = observer(rec)
     except Exception as e:
         obs, info = "ambiguous", {"reason": f"scope observation error: {e}"}
     if obs == "live":
@@ -1406,69 +1410,7 @@ def _scope_observation(scope_item, attempt_id):
             "observation": obs}
 
 
-def _classify_fake_local_attempt(runner, att, *, conn=None):
-    """Classify FakeRunner-backed unit-test local rows without misreading
-    FakeRunner handles as corrupt pre-cgroup LocalRunner evidence."""
-    attempt_id = att["attempt_id"]
-    handle = att["external_handle"]
-    scan = {"live": [], "ambiguous": [], "classification": "ambiguous"}
-    launch_before = _launch_evidence_sample(conn, runner, attempt_id)
-    try:
-        data = runner._load()
-    except Exception as e:
-        scan["ambiguous"].append(f"fake-runner-state-{e}")
-        return scan
-    handles = data.get("handles") if isinstance(data, dict) else None
-    rec = handles.get(handle) if isinstance(handles, dict) else None
-    if not isinstance(rec, dict) or rec.get("attempt_id") != attempt_id:
-        scan["ambiguous"].append("fake-runner-handle-missing")
-        return scan
-    status = rec.get("status")
-    scope_death_observation = False
-    if status == "running":
-        scan["live"].append("fake-runner-running")
-    elif _scope_material_present(rec):
-        if not _scope_identity_present(rec, attempt_id):
-            scan["ambiguous"].append("fake-runner-scope-identity-missing")
-        else:
-            scope = _scope_observation(
-                {"source": f"handle:{handle}", "record": rec}, attempt_id)
-            scan["live"].extend(scope["live"])
-            scan["ambiguous"].extend(scope["ambiguous"])
-            scope_death_observation = scope["death_proven"]
-    elif status in _TERMINAL_STATUSES:
-        scope_death_observation = True
-    else:
-        scan["ambiguous"].append(f"fake-runner-status-{status!r}")
-    launch_after = _launch_evidence_sample(conn, runner, attempt_id)
-    launch_ambiguity = _launch_completion_ambiguity(
-        conn, [], attempt_id, launch_before, launch_after)
-    scan["ambiguous"].extend(launch_ambiguity)
-    if scan["live"]:
-        scan["classification"] = "live"
-    elif scan["ambiguous"]:
-        scan["classification"] = "ambiguous"
-    elif scope_death_observation:
-        scan["classification"] = "modern"
-    return scan
-
-
 def _classify_legacy_local_attempt(runner, att, *, conn=None):
-    data_dir = _recovery_data_dir(conn) if conn is not None else None
-    local_state_path = (os.path.join(data_dir, "local-runner.json")
-                        if data_dir else None)
-    runner_state_path = getattr(runner, "state_path", None)
-    same_state_file = (
-        local_state_path is not None
-        and isinstance(runner_state_path, (str, os.PathLike))
-        and os.path.realpath(os.fspath(runner_state_path))
-        == os.path.realpath(local_state_path))
-    if (isinstance(runner, FakeRunner)
-            and getattr(runner, "name", None) == "fake"
-            and att["external_handle"] == f"fake-{att['attempt_id']}"
-            and (conn is None or not _local_runner_state_exists(conn)
-                 or same_state_file)):
-        return _classify_fake_local_attempt(runner, att, conn=conn)
     launch_before = _launch_evidence_sample(conn, runner, att["attempt_id"])
     handle_records, evidence_records, errors = \
         _legacy_runner_evidence(runner, att)
@@ -1487,7 +1429,7 @@ def _classify_legacy_local_attempt(runner, att, *, conn=None):
 
     scope_death_observation = False
     if scope_item is not None:
-        scope = _scope_observation(scope_item, att["attempt_id"])
+        scope = _scope_observation(scope_item, att["attempt_id"], runner)
         scan["live"].extend(scope["live"])
         scan["ambiguous"].extend(scope["ambiguous"])
         scope_death_observation = scope["death_proven"]
@@ -3993,7 +3935,7 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
             return False, f"local scope identity error: {scope_errors[0]}"
         if scope_item is None:
             return False, "local scope identity missing"
-        scope = _scope_observation(scope_item, attempt_id)
+        scope = _scope_observation(scope_item, attempt_id, local_runner)
         if (scope["live"] or scope["ambiguous"]
                 or not scope["death_proven"]):
             reason = (scope["live"][0] if scope["live"]
@@ -4023,16 +3965,14 @@ def _local_attempt_termination_proven(conn, att, *, runner=None,
             if not _scope_identity_present(rec, attempt_id):
                 return False, "unbound or malformed scope identity"
             scope = _scope_observation(
-                {"source": f"handle:{handle}", "record": rec}, attempt_id)
+                {"source": f"handle:{handle}", "record": rec}, attempt_id, local_runner)
             if (scope["live"] or scope["ambiguous"]
                     or not scope["death_proven"]):
                 reason = (scope["live"][0] if scope["live"]
                           else scope["ambiguous"][0] if scope["ambiguous"]
                           else f"scope observation {scope['observation']!r}")
                 return False, reason
-        elif any(rec.get(k) is not None for k in (
-                "exit_proof_path", "exit_proof_nonce_sha256",
-                "tree_exit_proof")):
+        else:
             return False, "local scope identity missing"
     intent_after = _launch_intent_sample(conn, attempt_id)
     activity_after = _start_activity(attempt_id)

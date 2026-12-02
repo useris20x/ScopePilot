@@ -688,6 +688,7 @@ class FakeRunner:
         state = self._load()
         state["handles"][handle] = {
             "attempt_id": attempt_id, "status": "running",
+            "scope_unit": f"sp-att-{attempt_id}.scope",
             "packet_digest": packet.get("packet_digest"),
         }
         self._save(state)
@@ -696,6 +697,21 @@ class FakeRunner:
 
     def inspect(self, handle: str) -> dict:
         return self._load()["handles"].get(handle, {"status": "gone"})
+
+    def observe_scope_state(self, record: dict):
+        """Simulate scope observation from coordinator-owned double state."""
+        if not isinstance(record, dict):
+            return "ambiguous", {"reason": "malformed simulated scope record"}
+        attempt = record.get("attempt_id")
+        if (not isinstance(attempt, str) or not attempt
+                or record.get("scope_unit") != f"sp-att-{attempt}.scope"):
+            return "ambiguous", {"reason": "unbound simulated scope"}
+        status = record.get("status")
+        if status == "running":
+            return "live", {}
+        if status in ("finished", "cancelled", "exited", "failed", "stopped"):
+            return "gone", {}
+        return "ambiguous", {"reason": "unknown simulated scope status"}
 
     def send_answer(self, handle: str, decision: str) -> None:
         state = self._load()
@@ -1146,7 +1162,7 @@ def observe_classification_bytes(data):
     # reads; no raw scan text survives this function.
     global classifier_tail
     scan = classifier_tail + data
-    observe_classification(scan.decode("utf-8", "replace"))
+    observe_classification(scan.decode("utf-8", "replace") + "a")
     classifier_tail = scan[-CLASSIFIER_OVERLAP_BYTES:]
 
 class BoundedStderrCapture:
@@ -1164,7 +1180,6 @@ class BoundedStderrCapture:
 
     def finish_line(self):
         raw = bytes(self.current).decode("utf-8", "replace")
-        observe_classification(raw)
         self.raw_lines.append(raw)
         self.clean_lines.append(sanitize_err_line(raw))
         if len(self.raw_lines) > TAIL_LINES:
@@ -1207,6 +1222,7 @@ class BoundedStderrCapture:
                 pos = end
 
     def finish_eof(self):
+        observe_classification(classifier_tail.decode("utf-8", "replace"))
         if self.current or self.discarding:
             self.finish_line()
 
@@ -2150,6 +2166,9 @@ class LocalRunner:
     tree_stable_grace = 0.05
     scope_kill_timeout = 4.0
     scope_start_timeout = 10.0
+
+    def observe_scope_state(self, record: dict, *, kernel_observer=None):
+        return (kernel_observer or _observe_scope_state)(record)
 
     def __init__(self, state_path: str, *, term_grace: float | None = None):
         self.state_path = state_path

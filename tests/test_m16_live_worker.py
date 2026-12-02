@@ -1185,7 +1185,7 @@ def _wait_scope_drained(unit, cgroup_fs, tracked_pids, *, timeout=5.0):
 
 
 def _run_d233_w3_flow(*, data, provider_account_id, provider_name, harness,
-                      outcome_path=None, **kwargs):
+                      outcome_path=None, selector_model=None, **kwargs):
     """Run the W3 flow and always write one bounded structured outcome file."""
     if outcome_path is None:
         outcome_path = Path(data) / _LIVE_OUTCOME_NAME
@@ -1197,7 +1197,7 @@ def _run_d233_w3_flow(*, data, provider_account_id, provider_name, harness,
         summary = _run_d233_w3_flow_impl(
             data=data, provider_account_id=provider_account_id,
             provider_name=provider_name, harness=harness,
-            outcome=recorder, **kwargs,
+            outcome=recorder, selector_model=selector_model, **kwargs,
         )
         if isinstance(summary, dict):
             summary["outcome_file"] = str(outcome_path)
@@ -1215,7 +1215,8 @@ def _run_d233_w3_flow_impl(*, data, seed, cli, d201_ro, d201_rw, home,
                            candidate_timeout=1200.0, candidate_poll=5.0,
                            scope_timeout=45.0,
                            on_candidate_scope_observed=None,
-                           on_pre_stop=None, monkeypatch=None, outcome=None):
+                           on_pre_stop=None, monkeypatch=None, outcome=None,
+                           selector_model=None):
     """Shared D-233 + M22-SUBMISSION-SCOPE single-provider W3 canary driver.
 
     Executes at most ONE provider ``run start`` with ``_W3_TASK_GOAL``
@@ -1265,10 +1266,13 @@ def _run_d233_w3_flow_impl(*, data, seed, cli, d201_ro, d201_rw, home,
     cli("account", "verify", "--id", provider_account_id, "--assurance", "operator-attested")
     cli("check", "define", "--id", "pytest-canary", "--project", "canary",
         "--argv", json.dumps(CANARY_CHECK))
+    selector = {"mode": "exact", "id": provider_account_id}
+    if selector_model is not None:
+        selector["model"] = selector_model
     cli("task", "add", "--id", "canary-task", "--project", "canary",
         "--goal-rev", "G1", "--milestone-rev", "M1", "--outcome-id", "O1",
         "--role", "worker", "--backend", "local", "--selector",
-        json.dumps({"mode": "exact", "id": provider_account_id}), "--base-sha", base,
+        json.dumps(selector), "--base-sha", base,
         "--allowed-paths", json.dumps(["canary.py", "tests/test_canary.py"]),
         "--checks", '["pytest-canary@1"]', "--criteria", '["AC-add"]')
     cli("plan", "approve", "--project", "canary", "--milestone-rev", "M1")
@@ -2840,6 +2844,7 @@ def test_ac_live_integration_w3_full_flow_candidate_submit_verify_verdict_and_sc
         d201_ro=d201_ro, d201_rw=d201_rw, home=str(home),
         provider_account_id="stub-canary", provider_name="local",
         harness="local", provider_launcher=stub_launcher,
+        selector_model="swe-2-1-high",
         is_provider_run=False, candidate_timeout=20.0, candidate_poll=0.05,
         scope_timeout=15.0, on_candidate_scope_observed=release_stub_push,
         on_pre_stop=verify_double_fork_pre_stop, monkeypatch=monkeypatch,
@@ -2870,6 +2875,10 @@ def test_ac_live_integration_w3_full_flow_candidate_submit_verify_verdict_and_sc
     }
     conn = connect(str(data))
     try:
+        authorized = conn.execute(
+            "SELECT payload FROM events WHERE kind='dispatch.authorized' AND attempt_id=?",
+            (summary["attempt"],)).fetchone()
+        assert json.loads(authorized[0])["model"] == "swe-2-1-high"
         assert conn.execute(
             "SELECT status FROM tasks WHERE task_id='canary-task' AND task_revision=1"
         ).fetchone()[0] == "approved"
@@ -3024,6 +3033,7 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path, monkeypat
         provider_account_id="devin-canary", provider_name="cognition",
         harness="devin",
         provider_launcher=provider_launcher,
+        selector_model="swe-2-1-high",
         is_provider_run=True, candidate_timeout=1200.0, candidate_poll=5.0,
         scope_timeout=45.0,
     )

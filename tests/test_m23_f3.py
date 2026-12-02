@@ -228,6 +228,7 @@ def test_ac_f3_unit_secrecy_and_normalization_fail_closed(tmp_path):
         ("long-line-quota", "sys.stderr.write('X' * 4096 + ' QUOTA EXCEEDED ' + secret + '\\n')", 1, "quota", True, "no-auth-evidence"),
         ("chunk-split-quota", "sys.stderr.write('A' * 65532 + 'RATE-LIMIT ' + secret + '\\n')", 1, "quota", True, "no-auth-evidence"),
         ("auth-401-hex", "print('401 Unauthorized request_id=388a429f4fa7 ' + secret, file=sys.stderr)", 3, "auth", False, "auth"),
+        ("auth-split-429ms", "sys.stderr.write('authentication failed ' + secret + ' after 429'); sys.stderr.flush(); __import__('time').sleep(0.3); sys.stderr.write('ms\\n')", 1, "auth", False, "auth"),
         ("plain-unavail", "print('unavailable ' + secret, file=sys.stderr)", 1, "unknown", False, "no-auth-evidence"),
     ],
 )
