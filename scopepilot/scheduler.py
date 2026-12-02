@@ -176,6 +176,8 @@ def _collect_runner_diagnostics(handle, runner):
     reasons = {}
     errors = []
     statuses = {}
+    op_values = {}
+    op_reasons = {}
     provisional_flagged = False
     for operation in ("inspect", "collect"):
         method = getattr(runner, operation, None)
@@ -192,6 +194,7 @@ def _collect_runner_diagnostics(handle, runner):
                 statuses[operation] = status
             if evidence.get("provisional"):
                 provisional_flagged = True
+            cur_values = op_values.setdefault(operation, {})
             for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
                 if evidence.get(key) is None:
                     continue
@@ -199,11 +202,14 @@ def _collect_runner_diagnostics(handle, runner):
                         and status is not None
                         and status not in _TERMINAL_STATUSES):
                     continue
+                cur_values[key] = evidence[key]
                 values[key] = evidence[key]
             ev_reasons = evidence.get("unknown_reasons")
             if isinstance(ev_reasons, dict):
+                cur_reasons = op_reasons.setdefault(operation, {})
                 for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
                     if ev_reasons.get(key):
+                        cur_reasons[key] = ev_reasons[key]
                         reasons[key] = ev_reasons[key]
     inspect_status = statuses.get("inspect")
     collect_status = statuses.get("collect")
@@ -227,6 +233,24 @@ def _collect_runner_diagnostics(handle, runner):
         confirmed_terminal = inspect_status in _TERMINAL_STATUSES
     else:
         confirmed_terminal = False
+    # M21-F5: a terminal collect must not finalize log stats observed only by
+    # a non-terminal inspect (e.g. inspect=running followed by collect=exited
+    # without replacement log fields).
+    if (confirmed_terminal
+            and collect_status in _TERMINAL_STATUSES
+            and inspect_status not in _TERMINAL_STATUSES):
+        collect_values = op_values.get("collect", {})
+        collect_reasons = op_reasons.get("collect", {})
+        for key in ("last_output_at", "log_bytes"):
+            if key in collect_values:
+                values[key] = collect_values[key]
+            else:
+                values.pop(key, None)
+        for key in _ATTEMPT_DIAGNOSTIC_FIELDS:
+            if key in collect_reasons:
+                reasons[key] = collect_reasons[key]
+            else:
+                reasons.pop(key, None)
     if not confirmed_terminal and (
             errors or contradictory or provisional_flagged
             or observed_status is not None):

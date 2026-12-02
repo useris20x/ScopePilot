@@ -236,6 +236,95 @@ def test_m21_f4_unit_unknown_gone_missing_exception_and_contradictory_are_provis
         assert "provisional_diagnostics" not in fin
 
 
+@pytest.mark.unit
+def test_m21_f5_unit_running_inspect_stats_excluded_when_collect_exits_without_logs():
+    """M21-F5 unit: when inspect observes running log stats and collect later
+    reports a terminal status without replacement log stats, the running-state
+    log stats are never finalized; confirmed terminal exit_code and collect-
+    observed log stats are preserved."""
+    att = {"external_handle": "h1", "backend": "fake"}
+
+    for term_status in ("exited", "cancelled", "finished"):
+        class RunningThenTerminalNoLogsRunner:
+            def inspect(self, _h):
+                return {"status": "running", "exit_code": 99,
+                        "last_output_at": 1.0, "log_bytes": 3}
+
+            def collect(self, _h, st=term_status):
+                return {"status": st, "exit_code": 0}
+
+        runner = RunningThenTerminalNoLogsRunner()
+        (values, reasons, errors, observed_status,
+         confirmed_terminal, contradictory) = \
+            scheduler._collect_runner_diagnostics("h1", runner)
+        assert confirmed_terminal is True
+        assert contradictory is False
+        assert errors == []
+        assert observed_status == term_status
+        assert values == {"exit_code": 0}
+        assert reasons == {}
+
+        diag = scheduler._attempt_end_diagnostics(
+            att, runner,
+            unavailable_reason="runner did not provide terminal diagnostics")
+        assert diag["exit_code"] == 0
+        assert diag.get("last_output_at") is None
+        assert diag.get("log_bytes") is None
+        assert "provisional_diagnostics" not in diag
+        assert diag["unknown_reasons"]["last_output_at"] == (
+            "runner did not provide terminal diagnostics")
+        assert diag["unknown_reasons"]["log_bytes"] == (
+            "runner did not provide terminal diagnostics")
+
+    class PartialCollectLogRunner:
+        def inspect(self, _h):
+            return {"status": "running", "last_output_at": 1.0, "log_bytes": 3,
+                    "unknown_reasons": {"log_bytes": "stale_running_reason"}}
+
+        def collect(self, _h):
+            return {"status": "exited", "exit_code": 5, "log_bytes": 42}
+
+    values, reasons, _errs, _st, confirmed, _contra = \
+        scheduler._collect_runner_diagnostics("h1", PartialCollectLogRunner())
+    assert confirmed is True
+    assert values == {"exit_code": 5, "log_bytes": 42}
+    assert reasons == {}
+
+    diag_partial = scheduler._attempt_end_diagnostics(
+        att, PartialCollectLogRunner(),
+        unavailable_reason="runner did not provide terminal diagnostics")
+    assert diag_partial["exit_code"] == 5
+    assert diag_partial["log_bytes"] == 42
+    assert diag_partial.get("last_output_at") is None
+    assert diag_partial["unknown_reasons"] == {
+        "last_output_at": "runner did not provide terminal diagnostics",
+    }
+
+    class ExplicitUnavailableCollectRunner:
+        def inspect(self, _h):
+            return {"status": "running", "last_output_at": 1.0, "log_bytes": 3}
+
+        def collect(self, _h):
+            return {
+                "status": "exited", "exit_code": 0,
+                "last_output_at": None, "log_bytes": None,
+                "unknown_reasons": {
+                    "last_output_at": "log_unavailable",
+                    "log_bytes": "log_unavailable",
+                },
+            }
+
+    values, reasons, _errs, _st, confirmed, _contra = \
+        scheduler._collect_runner_diagnostics(
+            "h1", ExplicitUnavailableCollectRunner())
+    assert confirmed is True
+    assert values == {"exit_code": 0}
+    assert reasons == {
+        "last_output_at": "log_unavailable",
+        "log_bytes": "log_unavailable",
+    }
+
+
 @pytest.mark.integration
 def test_m21_f4_integration_backfill_skips_unconfirmed_fills_once_and_never_overwrites(
         env):
@@ -410,6 +499,171 @@ def test_m21_f4_integration_backfill_skips_unconfirmed_fills_once_and_never_over
     assert attempt_row(env, rows["t-unk"]["attempt_id"])["log_bytes"] == 120
     assert attempt_row(env, rows["t-miss"]["attempt_id"])["exit_signal"] == "SIGTERM"
     assert attempt_row(env, rows["t-err"]["attempt_id"])["exit_code"] == 0
+
+
+@pytest.mark.integration
+def test_m21_f5_integration_running_inspect_then_exited_collect_no_stats_and_backfill(
+        env):
+    """M21-F5 integration: inspect={running, log_bytes, last_output_at}
+    followed by collect={exited, exit_code only} persists exit_code as final
+    while leaving log_bytes/last_output_at NULL across stop and reconcile;
+    confirmed collect log stats backfill once and are never overwritten."""
+
+    class TransitionRunner:
+        def __init__(self, inner):
+            self._inner = inner
+            self.modes = {}
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def start(self, packet):
+            return self._inner.start(packet)
+
+        def cancel(self, handle):
+            return self._inner.cancel(handle)
+
+        def inspect(self, handle):
+            mode = self.modes.get(handle)
+            if mode is None:
+                return self._inner.inspect(handle)
+            return dict(mode["inspect"])
+
+        def collect(self, handle):
+            mode = self.modes.get(handle)
+            if mode is None:
+                return self._inner.collect(handle)
+            return dict(mode["collect"])
+
+    runner = TransitionRunner(env.runner)
+    scheduler.ensure_worker_slots(env.conn, 2)
+    for aid in ("a-f5-stop", "a-f5-prov"):
+        make_account(env, aid, grants=[("p1", "worker", "fake")])
+    make_task(env, "t-f5-stop", selector=exact("a-f5-stop"))
+    make_task(env, "t-f5-prov", selector=exact("a-f5-prov"))
+
+    launched = scheduler.dispatch_pass(
+        env.conn, "p1", {"fake": runner}, now=env.clock.now())
+    rows = {
+        r["task_id"]: r for r in env.conn.execute(
+            "SELECT * FROM attempts WHERE attempt_id IN (?, ?)",
+            tuple(launched["launched"])).fetchall()
+    }
+    att_stop = rows["t-f5-stop"]["attempt_id"]
+    att_prov = rows["t-f5-prov"]["attempt_id"]
+    h_stop = rows["t-f5-stop"]["external_handle"]
+    h_prov = rows["t-f5-prov"]["external_handle"]
+
+    t0 = env.clock.now()
+    runner.modes[h_stop] = {
+        "inspect": {"status": "running", "exit_code": 99,
+                    "last_output_at": t0 - 1, "log_bytes": 3},
+        "collect": {"status": "exited", "exit_code": 0},
+    }
+    runner.modes[h_prov] = {
+        "inspect": {"status": "running", "exit_code": 88,
+                    "last_output_at": t0 - 2, "log_bytes": 7},
+        "collect": {"status": "running"},
+    }
+
+    env.clock.advance(5)
+    t_stop = env.clock.now()
+    scheduler.stop_attempt(env.conn, att_stop, now=t_stop, runner=runner)
+    scheduler.stop_attempt(env.conn, att_prov, now=t_stop, runner=runner)
+
+    # t-f5-stop finalized exit_code=0 from collect, but dropped inspect's
+    # running-state log stats.
+    r_stop = attempt_row(env, att_stop)
+    assert r_stop["exit_code"] == 0
+    assert r_stop["exit_signal"] is None
+    assert r_stop["last_output_at"] is None
+    assert r_stop["log_bytes"] is None
+    ev_stop = _end_event(env.conn, att_stop)
+    assert ev_stop["diagnostics"]["exit_code"] == 0
+    assert ev_stop["diagnostics"]["last_output_at"] is None
+    assert ev_stop["diagnostics"]["log_bytes"] is None
+    assert ev_stop["null_reasons"]["last_output_at"] == (
+        "runner did not provide terminal diagnostics")
+    assert ev_stop["null_reasons"]["log_bytes"] == (
+        "runner did not provide terminal diagnostics")
+
+    # t-f5-prov stopped while running kept everything NULL and provisional.
+    r_prov = attempt_row(env, att_prov)
+    assert r_prov["exit_code"] is None
+    assert r_prov["last_output_at"] is None
+    assert r_prov["log_bytes"] is None
+    assert _end_event(env.conn, att_prov)["provisional_diagnostics"] == {
+        "last_output_at": t0 - 2,
+        "log_bytes": 7,
+    }
+
+    # Reconcile when t-f5-prov transitions to inspect={running, logs} +
+    # collect={exited, exit_code only}: only exit_code backfills; log stats
+    # stay NULL on both attempts.
+    env.clock.advance(5)
+    t_r1 = env.clock.now()
+    runner.modes[h_prov] = {
+        "inspect": {"status": "running", "last_output_at": t0 - 2,
+                    "log_bytes": 7},
+        "collect": {"status": "exited", "exit_code": 4},
+    }
+    rep1 = scheduler.reconcile(env.conn, {"fake": runner}, now=t_r1)
+    assert rep1["backfilled"] == [att_prov]
+
+    r_prov_r1 = attempt_row(env, att_prov)
+    assert r_prov_r1["exit_code"] == 4
+    assert r_prov_r1["last_output_at"] is None
+    assert r_prov_r1["log_bytes"] is None
+    r_stop_r1 = attempt_row(env, att_stop)
+    assert r_stop_r1["exit_code"] == 0
+    assert r_stop_r1["last_output_at"] is None
+    assert r_stop_r1["log_bytes"] is None
+
+    # Repeat reconcile with no new collect log stats -> no backfill.
+    rep2 = scheduler.reconcile(env.conn, {"fake": runner}, now=t_r1 + 1)
+    assert rep2["backfilled"] == []
+
+    # When terminal collect supplies log stats, backfill fills NULLs once
+    # and never overwrites already-confirmed exit_code.
+    env.clock.advance(5)
+    t_r2 = env.clock.now()
+    runner.modes[h_stop] = {
+        "inspect": {"status": "running", "last_output_at": t0 - 1,
+                    "log_bytes": 3},
+        "collect": {"status": "exited", "exit_code": 88,
+                    "last_output_at": t_r2 - 1, "log_bytes": 150},
+    }
+    runner.modes[h_prov] = {
+        "inspect": {"status": "exited"},
+        "collect": {"status": "exited", "exit_code": 99,
+                    "last_output_at": t_r2 - 2, "log_bytes": 200},
+    }
+    rep3 = scheduler.reconcile(env.conn, {"fake": runner}, now=t_r2)
+    assert set(rep3["backfilled"]) == {att_stop, att_prov}
+
+    r_stop_r2 = attempt_row(env, att_stop)
+    assert (r_stop_r2["exit_code"], r_stop_r2["last_output_at"],
+            r_stop_r2["log_bytes"]) == (0, t_r2 - 1, 150)
+    r_prov_r2 = attempt_row(env, att_prov)
+    assert (r_prov_r2["exit_code"], r_prov_r2["last_output_at"],
+            r_prov_r2["log_bytes"]) == (4, t_r2 - 2, 200)
+
+    # Subsequent mutations in collect never overwrite final values.
+    for h in (h_stop, h_prov):
+        runner.modes[h] = {
+            "inspect": {"status": "exited", "exit_code": 77,
+                        "last_output_at": 9999.0, "log_bytes": 9999},
+            "collect": {"status": "exited", "exit_code": 77,
+                        "last_output_at": 9999.0, "log_bytes": 9999},
+        }
+    rep4 = scheduler.reconcile(env.conn, {"fake": runner}, now=t_r2 + 5)
+    assert rep4["backfilled"] == []
+    assert (attempt_row(env, att_stop)["exit_code"],
+            attempt_row(env, att_stop)["last_output_at"],
+            attempt_row(env, att_stop)["log_bytes"]) == (0, t_r2 - 1, 150)
+    assert (attempt_row(env, att_prov)["exit_code"],
+            attempt_row(env, att_prov)["last_output_at"],
+            attempt_row(env, att_prov)["log_bytes"]) == (4, t_r2 - 2, 200)
 
 
 @pytest.mark.integration
