@@ -1281,9 +1281,9 @@ class LocalRunner:
 
     M17/M22: local workers run in a bubblewrap mount sandbox inside a
     dedicated transient cgroup v2 user scope (`sp-att-<attempt-id>.scope`).
-    The host root is read-only, /tmp, /run/user, HOME, and repos are
-    masked with tmpfses, and only the account's declared paths plus the
-    attempt workdir/inbox are re-exposed from the host. Worker output is
+    The host root is read-only, /tmp, runtime socket directories, HOME,
+    and repos are masked with tmpfses, and only the account's declared
+    paths plus the attempt workdir/inbox are re-exposed from the host. Worker output is
     appended to <data>/logs/<attempt>.log. Cancellation writes 1 to
     <cgroup>/cgroup.kill (fallback systemctl --user kill) and verifies
     termination solely via empty cgroup.procs or unit gone.
@@ -1444,8 +1444,8 @@ class LocalRunner:
 
     def _sandbox_argv(self, *, bwrap, cwd, cwd_present, inbox, env,
                       packet_file, sandbox_ro, sandbox_rw):
-        """Build the local-worker mount namespace. Broad masks come first
-        and specific re-exposures after them; rw workdir/inbox mounts come
+        """Build the local-worker mount/pid/ipc namespaces. Broad masks come
+        first and specific re-exposures after them; rw workdir/inbox mounts come
         last so an account-declared ro ancestor cannot make the attempt's
         required outputs read-only. The canonical repos root is masked so
         the inbox pre-receive hook takes its sandboxed no-op path and the
@@ -1456,17 +1456,20 @@ class LocalRunner:
             raise RuntimeError(
                 f"local sandbox: HOME must be an absolute non-root path, "
                 f"got {home!r}")
-        argv = [bwrap, "--ro-bind", "/", "/",
+        argv = [bwrap, "--unshare-pid", "--unshare-ipc",
+                "--ro-bind", "/", "/",
                 "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc"]
         repos = os.path.join(self.data_dir, "repos")
         if os.path.isdir(repos):
             argv += ["--tmpfs", repos]
-        run_user_tmpfs = os.path.isdir("/run/user")
-        if run_user_tmpfs:
-            # Hide host user runtime sockets (/run/user/<uid>/bus, systemd,
-            # keyring) so AF_UNIX connect() cannot reach systemd --user to
-            # escape the attempt's cgroup v2 scope (D-228 / AC-S1).
-            argv += ["--tmpfs", "/run/user"]
+        runtime_socket_masks = [
+            path for path in ("/run/user", "/run/dbus", "/run/systemd")
+            if os.path.isdir(path)]
+        # Hide host runtime sockets (/run/user/<uid>/bus, systemd, dbus,
+        # keyring) so AF_UNIX connect() cannot reach systemd or D-Bus to
+        # escape the attempt's cgroup v2 scope (D-228 / AC-S1 / D-233).
+        for runtime_dir in runtime_socket_masks:
+            argv += ["--tmpfs", runtime_dir]
         home_tmpfs = os.path.realpath(home) != os.path.realpath("/tmp")
         if home_tmpfs:
             argv += ["--tmpfs", home]
@@ -1513,8 +1516,9 @@ class LocalRunner:
             # itself is read-only, while the non-recursive remount leaves
             # declared rw children and the attempt mounts writable.
             argv += ["--remount-ro", home]
-        if run_user_tmpfs and not self._covered("/run/user", bound_rw):
-            argv += ["--remount-ro", "/run/user"]
+        for runtime_dir in runtime_socket_masks:
+            if not self._covered(runtime_dir, bound_rw):
+                argv += ["--remount-ro", runtime_dir]
         argv += ["--die-with-parent", "--new-session"]
         if cwd_present:
             argv += ["--chdir", os.path.realpath(cwd)]

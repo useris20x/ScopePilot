@@ -547,18 +547,206 @@ def _write_tree_launcher(path, *, wait=True, ignore_term=False):
     path.write_text(
         "#!/bin/sh\n"
         + trap_line
-        + "sleep 300 & echo $! > child.pid\n"
+        + "sleep 300 & printf '%s\\n' \"$!\" > child.pid.tmp"
+        + " && mv child.pid.tmp child.pid\n"
         + wait_line)
     path.chmod(stat.S_IRWXU)
 
 
-def _wait_for(path, timeout=10):
+def _wait_for(path, timeout=10, poll=0.01):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if os.path.exists(path):
             return
-        time.sleep(0.03)
+        time.sleep(poll)
     raise AssertionError(f"timed out waiting for {path}")
+
+
+def _read_int_file(path, timeout=10, poll=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    raw = f.read().strip()
+                if raw:
+                    val = int(raw)
+                    if val > 0:
+                        return val
+            except (OSError, ValueError):
+                pass
+        time.sleep(poll)
+    raise AssertionError(f"timed out waiting for integer in {path}")
+
+
+def _proc_stat_entry(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            parts = f.read().rsplit(")", 1)[1].split()
+        return {"ppid": int(parts[1]), "state": parts[0]}
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _proc_nspids(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    return tuple(int(tok) for tok in line.split()[1:]
+                                 if tok.isdigit())
+    except OSError:
+        pass
+    return ()
+
+
+def _proc_pid_ns(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/ns/pid")
+    except OSError:
+        return None
+
+
+def _has_ancestor(pid, ancestor_pid, stat_cache):
+    cur = pid
+    seen = set()
+    while isinstance(cur, int) and cur > 1 and cur not in seen:
+        if cur == ancestor_pid:
+            return True
+        seen.add(cur)
+        st = stat_cache.get(cur)
+        if st is None:
+            st = _proc_stat_entry(cur)
+            if st is None:
+                return False
+            stat_cache[cur] = st
+        cur = st["ppid"]
+    return cur == ancestor_pid
+
+
+def _resolve_scope_ns_pids(row, expected_ns_pids, *, expect_child_ns,
+                           timeout=5.0):
+    """Map namespace (or host) PIDs to host PIDs inside the attempt's verified
+    cgroup scope and supervisor lineage using kernel cgroup.procs, NSpid,
+    and /proc/<pid>/ns/pid observations."""
+    supervisor_pid = row["pid"]
+    supervisor_ident = tuple(row["proc_identity"])
+    cg_fs = row.get("cgroup_path")
+    expected_inode = row.get("cgroup_inode")
+    assert cg_fs, f"handle missing cgroup_path: {row}"
+    self_nspids = _proc_nspids(os.getpid())
+    self_pid_ns = _proc_pid_ns(os.getpid())
+    assert self_nspids and self_pid_ns
+    expected = list(expected_ns_pids)
+
+    deadline = time.monotonic() + timeout
+    last_diag = None
+    while True:
+        assert _owned_pid(supervisor_pid, supervisor_ident) == "ours", (
+            f"supervisor {supervisor_pid} not alive while resolving {expected}")
+        cg = runners._read_cgroup_dir_state(
+            cg_fs, expected_inode=expected_inode)
+        assert cg.get("exists") is True and not cg.get("error") and not cg.get(
+            "inode_mismatch"), f"untrusted cgroup state for {cg_fs}: {cg}"
+        stat_cache = {}
+        live_info = {}
+        for hpid in cg["pids"]:
+            st = _proc_stat_entry(hpid)
+            if st is None or st["state"] == "Z":
+                continue
+            stat_cache[hpid] = st
+            nsp = _proc_nspids(hpid)
+            pns = _proc_pid_ns(hpid)
+            if not nsp or nsp[0] != hpid or pns is None:
+                continue
+            if _has_ancestor(hpid, supervisor_pid, stat_cache):
+                live_info[hpid] = {
+                    "ppid": st["ppid"], "nspids": nsp, "pid_ns": pns}
+        last_diag = {"cg_pids": cg["pids"], "live_info": live_info}
+
+        if expect_child_ns:
+            expected_depth = len(self_nspids) + 1
+            ns_inits = [
+                p for p, inf in live_info.items()
+                if inf["pid_ns"] != self_pid_ns
+                and len(inf["nspids"]) == expected_depth
+                and inf["nspids"][-1] == 1
+            ]
+            assert len(ns_inits) <= 1, (
+                f"ambiguous child PID namespace inits in {cg_fs}: {ns_inits}")
+            if len(ns_inits) == 1:
+                ns_init_pid = ns_inits[0]
+                worker_pid_ns = live_info[ns_init_pid]["pid_ns"]
+                mapping = {}
+                ok = True
+                for ns_pid in expected:
+                    matches = [
+                        p for p, inf in live_info.items()
+                        if inf["pid_ns"] == worker_pid_ns
+                        and len(inf["nspids"]) == expected_depth
+                        and inf["nspids"][-1] == ns_pid
+                    ]
+                    assert len(matches) <= 1, (
+                        f"duplicate ns_pid {ns_pid} in {worker_pid_ns}: "
+                        f"{matches}")
+                    if not matches:
+                        ok = False
+                        break
+                    mapping[ns_pid] = matches[0]
+                if ok:
+                    scope_pids = {}
+                    for hpid in live_info:
+                        ident = _proc_identity(hpid)
+                        if ident is not None:
+                            scope_pids[hpid] = ident
+                    ns_init_ident = scope_pids.get(ns_init_pid)
+                    if ns_init_ident is not None and all(
+                            mapping[ns_pid] in scope_pids
+                            for ns_pid in expected):
+                        return {
+                            "ns_init_pid": ns_init_pid,
+                            "ns_init_ident": ns_init_ident,
+                            "worker_pid_ns": worker_pid_ns,
+                            "mapping": mapping,
+                            "scope_pids": scope_pids,
+                        }
+        else:
+            expected_depth = len(self_nspids)
+            mapping = {}
+            ok = True
+            for ns_pid in expected:
+                matches = [
+                    p for p, inf in live_info.items()
+                    if inf["pid_ns"] == self_pid_ns
+                    and len(inf["nspids"]) == expected_depth
+                    and inf["nspids"][-1] == ns_pid
+                ]
+                assert len(matches) <= 1, (
+                    f"duplicate host pid {ns_pid} in {cg_fs}: {matches}")
+                if not matches:
+                    ok = False
+                    break
+                mapping[ns_pid] = matches[0]
+            if ok:
+                scope_pids = {}
+                for hpid in live_info:
+                    ident = _proc_identity(hpid)
+                    if ident is not None:
+                        scope_pids[hpid] = ident
+                if all(mapping[ns_pid] in scope_pids for ns_pid in expected):
+                    return {
+                        "ns_init_pid": None,
+                        "ns_init_ident": None,
+                        "worker_pid_ns": self_pid_ns,
+                        "mapping": mapping,
+                        "scope_pids": scope_pids,
+                    }
+
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"failed to resolve ns pids {expected} "
+                f"(expect_child_ns={expect_child_ns}) in {cg_fs}: {last_diag}")
+        time.sleep(0.02)
 
 
 def _start_sleeping_tree(env, tmp_path, account_id, *, wait=True,
@@ -583,16 +771,29 @@ def _start_sleeping_tree(env, tmp_path, account_id, *, wait=True,
     attempt_id = out["launched"][0]
     handle = f"local-{attempt_id}"
     workdir = os.path.join(env.data_dir, "workdirs", attempt_id)
-    child_file = os.path.join(workdir, "child.pid")
-    _wait_for(child_file)
-    child_pid = int(open(child_file).read().strip())
-    supervisor_pid = runner.inspect(handle)["pid"]
     row = runner._load()["handles"][handle]
-    stored_supervisor_ident = tuple(row["proc_identity"])
-    child_ident = _proc_identity(child_pid)
-    supervisor_ident = _proc_identity(supervisor_pid)
-    assert stored_supervisor_ident
-    assert child_ident is not None
+    try:
+        child_file = os.path.join(workdir, "child.pid")
+        child_ns_pid = _read_int_file(child_file)
+        supervisor_pid = runner.inspect(handle)["pid"]
+        stored_supervisor_ident = tuple(row["proc_identity"])
+        assert stored_supervisor_ident
+        sandbox_off = os.environ.get("SCOPEPILOT_WORKER_SANDBOX") == "off"
+        if not wait and sandbox_off:
+            child_pid = child_ns_pid
+            child_ident = _proc_identity(child_pid)
+        else:
+            supervisor_ident = _proc_identity(supervisor_pid)
+            assert supervisor_ident == stored_supervisor_ident
+            resolved = _resolve_scope_ns_pids(
+                row, [child_ns_pid], expect_child_ns=not sandbox_off)
+            child_pid = resolved["mapping"][child_ns_pid]
+            child_ident = resolved["scope_pids"][child_pid]
+        assert child_ident is not None
+    except Exception:
+        _cleanup_scope(row.get("scope_unit"), row.get("cgroup_path"))
+        runner._reap_handle_proc(handle)
+        raise
     return (runner, attempt_id, handle, supervisor_pid, child_pid,
             stored_supervisor_ident, child_ident)
 
@@ -685,38 +886,65 @@ def _assert_stop_released_tree(env, runner, attempt_id, handle,
 @pytest.mark.integration
 @requires_bwrap
 def test_ac_s2_integration_real_bwrap_attempt_stop_kills_whole_tree(
-        env, tmp_path, capsys):
+        env, tmp_path, monkeypatch, capsys):
     """AC-S2 real-bwrap integration: a sandboxed launcher runs
-    `sleep 300 & echo $! > child.pid; wait`; CLI `attempt stop` returns
-    only after both the detached supervisor and the background child are
-    dead, and only then are the reservation slots released."""
+    `sleep 300 & ... child.pid; wait` inside `--unshare-pid`; the namespace
+    child PID maps via cgroup.procs + NSpid to a distinct host PID, and CLI
+    `attempt stop` returns only after the detached supervisor, bwrap init,
+    launcher, and background child are dead and the scope is empty/gone."""
+    monkeypatch.delenv("SCOPEPILOT_WORKER_SANDBOX", raising=False)
     (runner, attempt_id, handle, supervisor_pid, child_pid,
      supervisor_ident, child_ident) = _start_sleeping_tree(
         env, tmp_path, "acct-s2-bwrap")
+    row_init = runner._load()["handles"][handle]
+    unit = row_init.get("scope_unit")
+    cg_fs = row_init.get("cgroup_path")
+    child_ns_pid = _read_int_file(
+        os.path.join(env.data_dir, "workdirs", attempt_id, "child.pid"))
+    resolved = _resolve_scope_ns_pids(
+        row_init, [child_ns_pid], expect_child_ns=True)
+    assert resolved["mapping"][child_ns_pid] == child_pid
+    assert child_pid != child_ns_pid
+    scope_pids = resolved["scope_pids"]
 
-    rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
-                   "--id", attempt_id])
-    assert rc == 0
-    capsys.readouterr()
+    try:
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
 
-    _assert_stop_released_tree(
-        env, runner, attempt_id, handle, supervisor_pid, child_pid,
-        supervisor_ident, child_ident)
+        _assert_stop_released_tree(
+            env, runner, attempt_id, handle, supervisor_pid, child_pid,
+            supervisor_ident, child_ident)
+        row_after = runner._load()["handles"][handle]
+        obs, _ = runners._observe_scope_state(row_after)
+        assert obs in ("empty", "gone")
+        for spid, sident in scope_pids.items():
+            assert row_after["tree_members"][str(spid)]["identity"] == list(
+                sident)
+            _assert_original_dead(spid, sident)
+    finally:
+        _cleanup_tree(
+            runner, handle, list(scope_pids.items()), unit=unit, cg_fs=cg_fs)
 
 
 @pytest.mark.integration
 @requires_bwrap
 def test_ac_s2_integration_real_bwrap_orphaned_grandchild_cannot_escape(
-        tmp_path):
-    """AC-S2 tree proof: a worker that daemonizes through a short-lived
-    intermediate is reparented to the supervisor (PR_SET_CHILD_SUBREAPER),
-    so the cancellation snapshot cannot lose it across a ppid boundary."""
+        tmp_path, monkeypatch):
+    """AC-S2 tree proof: inside real bwrap --unshare-pid, a worker that
+    daemonizes through a short-lived intermediate is reparented to the PID
+    namespace init under the subreaper supervisor inside the attempt scope,
+    so it never escapes to host PID 1 and the cancellation snapshot +
+    cgroup.kill terminate it completely."""
+    monkeypatch.delenv("SCOPEPILOT_WORKER_SANDBOX", raising=False)
     workdir = tmp_path / "wd-daemon"
     workdir.mkdir()
     launcher = workdir / "launcher.sh"
     launcher.write_text(
         "#!/bin/sh\n"
-        "/bin/sh -c 'sleep 300 & echo $! > daemon.pid; exit 0'\n"
+        "/bin/sh -c 'sleep 300 & printf \"%s\\n\" \"$!\" > daemon.pid.tmp"
+        " && mv daemon.pid.tmp daemon.pid; exit 0'\n"
         "sleep 300\n")
     launcher.chmod(stat.S_IRWXU)
     runner = LocalRunner(str(tmp_path / "local.json"))
@@ -724,37 +952,67 @@ def test_ac_s2_integration_real_bwrap_orphaned_grandchild_cannot_escape(
         "attempt_id": "att-s2-daemon", "task_id": "t1",
         "task_revision": 1, "cwd": str(workdir),
         "launcher": str(launcher)})
+    row_init = runner._load()["handles"][handle]
+    unit = row_init.get("scope_unit")
+    cg_fs = row_init.get("cgroup_path")
     supervisor_pid = runner.inspect(handle)["pid"]
+    supervisor_ident = tuple(row_init["proc_identity"])
     daemon_file = workdir / "daemon.pid"
-    _wait_for(str(daemon_file))
-    daemon_pid = int(daemon_file.read_text().strip())
 
     def ppid(pid):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                return int(f.read().rsplit(")", 1)[1].split()[1])
-        except OSError:
-            return None
+        st = _proc_stat_entry(pid)
+        return None if st is None else st["ppid"]
 
-    deadline = time.monotonic() + 2
-    while ppid(daemon_pid) != supervisor_pid and time.monotonic() < deadline:
-        time.sleep(0.03)
-    assert ppid(daemon_pid) == supervisor_pid
-    supervisor_ident = _proc_identity(supervisor_pid)
-    daemon_ident = _proc_identity(daemon_pid)
+    tracked = [(supervisor_pid, supervisor_ident)]
     cancel_error = None
+    daemon_pid = daemon_ident = ns_init_pid = ns_init_ident = None
     try:
-        runner.cancel(handle)
-    except Exception as e:          # cleanup below still must run
-        cancel_error = e
+        daemon_ns_pid = _read_int_file(str(daemon_file))
+        resolved = _resolve_scope_ns_pids(
+            row_init, [daemon_ns_pid], expect_child_ns=True)
+        daemon_pid = resolved["mapping"][daemon_ns_pid]
+        ns_init_pid = resolved["ns_init_pid"]
+        ns_init_ident = resolved["ns_init_ident"]
+        daemon_ident = resolved["scope_pids"][daemon_pid]
+        tracked = list(resolved["scope_pids"].items())
+        assert daemon_pid != daemon_ns_pid
+        assert ns_init_pid is not None and ns_init_pid > 1
+
+        deadline = time.monotonic() + 2
+        while ppid(daemon_pid) != ns_init_pid and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ppid(daemon_pid) == ns_init_pid
+        assert _has_ancestor(daemon_pid, supervisor_pid, {})
+        cg_now = runners._read_cgroup_dir_state(
+            cg_fs, expected_inode=row_init.get("cgroup_inode"))
+        assert daemon_pid in cg_now["pids"]
+        assert ns_init_pid in cg_now["pids"]
+
+        try:
+            runner.cancel(handle)
+        except Exception as e:          # cleanup below still must run
+            cancel_error = e
     finally:
-        for pid, ident in ((daemon_pid, daemon_ident),
-                           (supervisor_pid, supervisor_ident)):
+        _cleanup_scope(unit, cg_fs)
+        for pid, ident in tracked:
             _kill_verified_pid(pid, ident)
+
     assert cancel_error is None
+    row_after = runner._load()["handles"][handle]
+    assert row_after["scope_exit_proof"] in runners._SCOPE_PROOFS
+    assert row_after["tree_exit_proof"] == row_after["scope_exit_proof"]
+    assert row_after["tree_members"][str(daemon_pid)]["identity"] == list(
+        daemon_ident)
+    assert row_after["tree_members"][str(supervisor_pid)]["identity"] == list(
+        supervisor_ident)
+    obs, _ = runners._observe_scope_state(row_after)
+    assert obs in ("empty", "gone")
     assert runner.inspect(handle)["status"] == "exited"
     _assert_original_dead(daemon_pid, daemon_ident)
+    _assert_original_dead(ns_init_pid, ns_init_ident)
     _assert_original_dead(supervisor_pid, supervisor_ident)
+    for pid, ident in tracked:
+        _assert_original_dead(pid, ident)
 
 
 @pytest.mark.integration
@@ -767,15 +1025,24 @@ def test_ac_s2_integration_sandbox_off_attempt_stop_kills_whole_tree(
     (runner, attempt_id, handle, supervisor_pid, child_pid,
      supervisor_ident, child_ident) = _start_sleeping_tree(
         env, tmp_path, "acct-s2-nosandbox")
+    row_init = runner._load()["handles"][handle]
+    unit = row_init.get("scope_unit")
+    cg_fs = row_init.get("cgroup_path")
 
-    rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
-                   "--id", attempt_id])
-    assert rc == 0
-    capsys.readouterr()
+    try:
+        rc = cli_main(["--data-dir", env.data_dir, "attempt", "stop",
+                       "--id", attempt_id])
+        assert rc == 0
+        capsys.readouterr()
 
-    _assert_stop_released_tree(
-        env, runner, attempt_id, handle, supervisor_pid, child_pid,
-        supervisor_ident, child_ident)
+        _assert_stop_released_tree(
+            env, runner, attempt_id, handle, supervisor_pid, child_pid,
+            supervisor_ident, child_ident)
+    finally:
+        _cleanup_tree(
+            runner, handle,
+            ((child_pid, child_ident), (supervisor_pid, supervisor_ident)),
+            unit=unit, cg_fs=cg_fs)
 
 
 @pytest.mark.integration

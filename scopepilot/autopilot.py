@@ -1303,16 +1303,6 @@ def run_forever(data_dir, project_id=None, *, interval_s=2.0, once=False,
                        os.path.join(data_dir, "local-runner.json"))}
     clock = clock or Clock()
 
-    lock_path = os.path.join(data_dir, "autopilot.pid")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        os.close(fd)
-        raise Conflict("autopilot already running") from e
-    os.ftruncate(fd, 0)
-    os.write(fd, f"{os.getpid()}\n".encode())
-
     stop = {"flag": False}
 
     def _handler(signum, frame):
@@ -1324,6 +1314,25 @@ def run_forever(data_dir, project_id=None, *, interval_s=2.0, once=False,
             old_handlers[sig] = signal.signal(sig, _handler)
     except ValueError:
         pass                                    # not on the main thread
+
+    lock_path = os.path.join(data_dir, "autopilot.pid")
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            os.close(fd)
+            fd = None
+            raise Conflict("autopilot already running") from e
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        for sig, h in old_handlers.items():
+            signal.signal(sig, h)
+        raise
 
     reports = []
     try:

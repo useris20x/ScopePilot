@@ -15,8 +15,11 @@ from . import accounts, gitops, notify
 from . import policy as policy_mod
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound, ScopePilotError
-from .runners import (LocalRunner, _SCOPE_PROOFS, _observe_scope_state,
-                      _read_proc_table, _write_durable)
+from .runners import (FakeRunner, LocalRunner, _SCOPE_PROOFS,
+                      _observe_scope_state, _read_proc_table,
+                      _write_durable)
+
+_REAL_LOCAL_RUNNER = LocalRunner
 
 LIVE_STATES = ("reserved", "running", "waiting_decision", "cancelling",
                "quarantined")
@@ -484,6 +487,9 @@ def _attempt_needs_worker_slot(conn, att):
 # attempts.state CHECK constraint predates that label.
 _LEGACY_UNPROVEN_EVENT = "attempt.legacy_unproven"
 _LEGACY_QUARANTINED_EVENT = "attempt.legacy_quarantined"
+_LEGACY_RESOLVED_EVENT = "attempt.legacy_resolved"
+_CAPACITY_DEFICIT_EVENT = "account.capacity_deficit"
+_CAPACITY_DEFICIT_CLEARED_EVENT = "account.capacity_deficit_cleared"
 _LEGACY_UNPROVEN_WARNING = "legacy-unproven"
 
 
@@ -928,7 +934,69 @@ def _scope_observation(scope_item, attempt_id):
             "observation": obs}
 
 
+def _classify_fake_local_attempt(runner, att, *, conn=None):
+    """Classify FakeRunner-backed unit-test local rows without misreading
+    FakeRunner handles as corrupt pre-cgroup LocalRunner evidence."""
+    attempt_id = att["attempt_id"]
+    handle = att["external_handle"]
+    scan = {"live": [], "ambiguous": [], "classification": "ambiguous"}
+    launch_before = _launch_evidence_sample(conn, runner, attempt_id)
+    try:
+        data = runner._load()
+    except Exception as e:
+        scan["ambiguous"].append(f"fake-runner-state-{e}")
+        return scan
+    handles = data.get("handles") if isinstance(data, dict) else None
+    rec = handles.get(handle) if isinstance(handles, dict) else None
+    if not isinstance(rec, dict) or rec.get("attempt_id") != attempt_id:
+        scan["ambiguous"].append("fake-runner-handle-missing")
+        return scan
+    status = rec.get("status")
+    scope_death_observation = False
+    if status == "running":
+        scan["live"].append("fake-runner-running")
+    elif _scope_material_present(rec):
+        if not _scope_identity_present(rec, attempt_id):
+            scan["ambiguous"].append("fake-runner-scope-identity-missing")
+        else:
+            scope = _scope_observation(
+                {"source": f"handle:{handle}", "record": rec}, attempt_id)
+            scan["live"].extend(scope["live"])
+            scan["ambiguous"].extend(scope["ambiguous"])
+            scope_death_observation = scope["death_proven"]
+    elif status in _TERMINAL_STATUSES:
+        scope_death_observation = True
+    else:
+        scan["ambiguous"].append(f"fake-runner-status-{status!r}")
+    launch_after = _launch_evidence_sample(conn, runner, attempt_id)
+    launch_ambiguity = _launch_completion_ambiguity(
+        conn, [], attempt_id, launch_before, launch_after)
+    scan["ambiguous"].extend(launch_ambiguity)
+    if scan["live"]:
+        scan["classification"] = "live"
+    elif scan["ambiguous"]:
+        scan["classification"] = "ambiguous"
+    elif scope_death_observation:
+        scan["classification"] = "modern"
+    return scan
+
+
 def _classify_legacy_local_attempt(runner, att, *, conn=None):
+    data_dir = _recovery_data_dir(conn) if conn is not None else None
+    local_state_path = (os.path.join(data_dir, "local-runner.json")
+                        if data_dir else None)
+    runner_state_path = getattr(runner, "state_path", None)
+    same_state_file = (
+        local_state_path is not None
+        and isinstance(runner_state_path, (str, os.PathLike))
+        and os.path.realpath(os.fspath(runner_state_path))
+        == os.path.realpath(local_state_path))
+    if (isinstance(runner, FakeRunner)
+            and getattr(runner, "name", None) == "fake"
+            and att["external_handle"] == f"fake-{att['attempt_id']}"
+            and (conn is None or not _local_runner_state_exists(conn)
+                 or same_state_file)):
+        return _classify_fake_local_attempt(runner, att, conn=conn)
     launch_before = _launch_evidence_sample(conn, runner, att["attempt_id"])
     handle_records, evidence_records, errors = \
         _legacy_runner_evidence(runner, att)
@@ -975,11 +1043,16 @@ def _classify_legacy_local_attempt(runner, att, *, conn=None):
 
 
 def _legacy_local_candidates(conn, project_id=None):
-    q = ("SELECT DISTINCT a.* FROM attempts a JOIN dispatch_intents d"
+    q = ("SELECT DISTINCT a.* FROM attempts a LEFT JOIN dispatch_intents d"
          " ON d.attempt_id=a.attempt_id"
          " WHERE a.backend='local' AND a.state IN"
          " ('stopped','submitted','completed','failed','abandoned')"
-         " AND d.status='launched'")
+         " AND (d.status='launched'"
+         "      OR (a.state IN ('submitted','completed','failed')"
+         "          AND (EXISTS (SELECT 1 FROM account_slots s"
+         "                       WHERE s.attempt_id=a.attempt_id)"
+         "               OR EXISTS (SELECT 1 FROM worker_slots w"
+         "                          WHERE w.attempt_id=a.attempt_id))))")
     args = ()
     if project_id:
         q += " AND a.project_id=?"
@@ -987,11 +1060,15 @@ def _legacy_local_candidates(conn, project_id=None):
     return conn.execute(q + " ORDER BY a.created_at", args).fetchall()
 
 
+def _recovery_data_dir(conn):
+    return _data_dir(conn) or getattr(conn, "_sp_data_dir", None)
+
+
 def _local_runner_for_recovery(conn, runners):
     runner = runners.get("local") if runners is not None else None
     if isinstance(getattr(runner, "state_path", None), (str, os.PathLike)):
         return runner
-    data_dir = _data_dir(conn)
+    data_dir = _recovery_data_dir(conn)
     if not data_dir:
         return None
     return LocalRunner(os.path.join(data_dir, "local-runner.json"))
@@ -1003,16 +1080,219 @@ def _legacy_event_exists(conn, attempt_id, kind):
         (attempt_id, kind)).fetchone() is not None
 
 
+def _latest_legacy_warning_kind(conn, attempt_id):
+    row = conn.execute(
+        "SELECT kind FROM events WHERE attempt_id=? AND kind IN (?, ?, ?)"
+        " ORDER BY event_id DESC LIMIT 1",
+        (attempt_id, _LEGACY_UNPROVEN_EVENT, _LEGACY_QUARANTINED_EVENT,
+         _LEGACY_RESOLVED_EVENT)).fetchone()
+    return row["kind"] if row is not None else None
+
+
+def _record_legacy_unproven(conn, att, *, now=None):
+    attempt_id = att["attempt_id"]
+    if _latest_legacy_warning_kind(conn, attempt_id) == _LEGACY_UNPROVEN_EVENT:
+        return False
+    record_event(
+        conn, _LEGACY_UNPROVEN_EVENT, "coordinator",
+        project_id=att["project_id"],
+        attempt_id=attempt_id,
+        payload=json.dumps({
+            "warning": _LEGACY_UNPROVEN_WARNING,
+            "reason": "no-live-recorded-identity",
+            "message": "stopped/released pre-cgroup local "
+                       "worker termination is unproven"}),
+        now=now)
+    return True
+
+
+def _in_tx(conn, fn):
+    if conn.in_transaction:
+        sp = f"sp_{uuid.uuid4().hex[:8]}"
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            res = fn()
+        except Exception:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        return res
+    with tx(conn):
+        return fn()
+
+
+def _deficit_table_exists(conn):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table'"
+        " AND name='account_capacity_deficits' LIMIT 1"
+    ).fetchone() is not None
+
+
+def _ensure_deficit_table(conn):
+    """Durable account capacity deficits (D-233/M22-F2): db.py is outside
+    this task's owned files, so the table is created lazily inside a
+    write transaction. Each active row (cleared_at IS NULL) represents
+    one unresolved quarantined legacy attempt that could not regain an
+    account slot because a successor occupied capacity."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS account_capacity_deficits ("
+        " account_id TEXT NOT NULL,"
+        " attempt_id TEXT NOT NULL PRIMARY KEY,"
+        " project_id TEXT,"
+        " reason TEXT NOT NULL,"
+        " created_at TEXT NOT NULL,"
+        " cleared_at TEXT)"
+    )
+
+
+def _slot_holders(conn, account_id):
+    if not account_id:
+        return []
+    return [
+        row[0] for row in conn.execute(
+            "SELECT attempt_id FROM account_slots"
+            " WHERE account_id=? AND attempt_id IS NOT NULL"
+            " ORDER BY ordinal",
+            (account_id,)).fetchall()
+    ]
+
+
+def _deficit_account_ids(conn):
+    if not _deficit_table_exists(conn):
+        return set()
+    return {
+        row[0] for row in conn.execute(
+            "SELECT DISTINCT account_id FROM account_capacity_deficits"
+            " WHERE cleared_at IS NULL"
+        ).fetchall()
+    }
+
+
+def _has_account_capacity_deficit(conn, account_id):
+    if not account_id or not _deficit_table_exists(conn):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM account_capacity_deficits"
+        " WHERE account_id=? AND cleared_at IS NULL LIMIT 1",
+        (account_id,)).fetchone() is not None
+
+
+def _has_attempt_capacity_deficit(conn, attempt_id):
+    if not attempt_id or not _deficit_table_exists(conn):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM account_capacity_deficits"
+        " WHERE attempt_id=? AND cleared_at IS NULL LIMIT 1",
+        (attempt_id,)).fetchone() is not None
+
+
+def account_capacity_deficits(conn, account_id=None, *, project_id=None):
+    """Return active account capacity deficits without mutating state."""
+    if not _deficit_table_exists(conn):
+        return []
+    q = ("SELECT d.account_id, d.attempt_id, d.project_id, d.reason,"
+         " d.created_at, a.state AS attempt_state"
+         " FROM account_capacity_deficits d"
+         " LEFT JOIN attempts a ON a.attempt_id=d.attempt_id"
+         " WHERE d.cleared_at IS NULL")
+    args = []
+    if account_id is not None:
+        q += " AND d.account_id=?"
+        args.append(account_id)
+    if project_id is not None:
+        q += " AND d.project_id=?"
+        args.append(project_id)
+    rows = conn.execute(
+        q + " ORDER BY d.account_id, d.attempt_id", tuple(args)).fetchall()
+    holders_cache = {}
+    out = []
+    for row in rows:
+        acct = row["account_id"]
+        if acct not in holders_cache:
+            holders_cache[acct] = _slot_holders(conn, acct)
+        out.append({
+            "account_id": acct,
+            "attempt_id": row["attempt_id"],
+            "project_id": row["project_id"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "attempt_state": row["attempt_state"],
+            "slot_holders": list(holders_cache[acct]),
+        })
+    return out
+
+
+def _record_capacity_deficit(conn, att, *, reason, now=None):
+    account_id = _task_field(att, "account_id")
+    attempt_id = _task_field(att, "attempt_id")
+    project_id = _task_field(att, "project_id")
+    if not account_id or not attempt_id:
+        return False
+    _ensure_deficit_table(conn)
+    existing = conn.execute(
+        "SELECT account_id FROM account_capacity_deficits"
+        " WHERE attempt_id=? AND cleared_at IS NULL",
+        (attempt_id,)).fetchone()
+    if existing is not None and existing["account_id"] == account_id:
+        return False
+    conn.execute(
+        "INSERT INTO account_capacity_deficits"
+        " (account_id, attempt_id, project_id, reason, created_at, cleared_at)"
+        " VALUES (?, ?, ?, ?, ?, NULL)"
+        " ON CONFLICT (attempt_id) DO UPDATE SET"
+        " account_id=excluded.account_id,"
+        " project_id=excluded.project_id,"
+        " reason=excluded.reason,"
+        " created_at=excluded.created_at,"
+        " cleared_at=NULL",
+        (account_id, attempt_id, project_id, reason, str(now)))
+    record_event(
+        conn, _CAPACITY_DEFICIT_EVENT, "coordinator",
+        project_id=project_id, attempt_id=attempt_id,
+        payload=json.dumps({
+            "account_id": account_id,
+            "reason": reason,
+            "slot_holders": _slot_holders(conn, account_id)}),
+        now=now)
+    return True
+
+
+def _clear_deficit_row(conn, attempt_id, *, now=None):
+    if not attempt_id or not _deficit_table_exists(conn):
+        return False
+    row = conn.execute(
+        "SELECT account_id, project_id FROM account_capacity_deficits"
+        " WHERE attempt_id=? AND cleared_at IS NULL",
+        (attempt_id,)).fetchone()
+    if row is None:
+        return False
+    conn.execute(
+        "UPDATE account_capacity_deficits SET cleared_at=?"
+        " WHERE attempt_id=? AND cleared_at IS NULL",
+        (str(now), attempt_id))
+    record_event(
+        conn, _CAPACITY_DEFICIT_CLEARED_EVENT, "coordinator",
+        project_id=row["project_id"], attempt_id=attempt_id,
+        payload=json.dumps({"account_id": row["account_id"]}),
+        now=now)
+    return True
+
+
 def _recover_legacy_local_attempts(conn, runners=None, *, now=None,
                                    project_id=None):
     """Re-check terminal pre-cgroup local attempts before capacity is
     reused. Live recorded identity or ambiguous evidence quarantines and
-    re-binds only free slots; clean absence is explicitly labelled
-    legacy-unproven, never treated as termination proof."""
+    re-binds only free slots; when a successor holds all account slots,
+    an account capacity deficit is recorded without touching the
+    successor. Clean absence is explicitly labelled legacy-unproven,
+    never treated as termination proof."""
 
     def inner():
         report = {"legacy_quarantined": [], "legacy_unproven": [],
-                  "legacy_modern": [], "legacy_skipped": []}
+                  "legacy_modern": [], "legacy_skipped": [],
+                  "legacy_capacity_deficits": [],
+                  "legacy_modern_released": []}
         rows = _legacy_local_candidates(conn, project_id=project_id)
         if not rows:
             return report
@@ -1024,17 +1304,34 @@ def _recover_legacy_local_attempts(conn, runners=None, *, now=None,
                 scan = {"classification": "ambiguous", "live": [],
                         "ambiguous": [f"legacy recovery error: {e}"]}
             current = conn.execute(
-                "SELECT a.* FROM attempts a JOIN dispatch_intents d"
+                "SELECT a.* FROM attempts a LEFT JOIN dispatch_intents d"
                 " ON d.attempt_id=a.attempt_id"
                 " WHERE a.attempt_id=? AND a.backend='local'"
                 " AND a.state IN ('stopped','submitted','completed',"
-                " 'failed','abandoned') AND d.status='launched'",
+                " 'failed','abandoned')"
+                " AND (d.status='launched'"
+                "      OR (a.state IN ('submitted','completed','failed')"
+                "          AND (EXISTS (SELECT 1 FROM account_slots s"
+                "                       WHERE s.attempt_id=a.attempt_id)"
+                "               OR EXISTS (SELECT 1 FROM worker_slots w"
+                "                          WHERE w.attempt_id=a.attempt_id))))",
                 (att["attempt_id"],)).fetchone()
             if current is None:
                 report["legacy_skipped"].append(att["attempt_id"])
                 continue
             classification = scan["classification"]
             if classification == "modern":
+                if (current["state"] in ("submitted", "completed", "failed")
+                        and _slots_held(conn, current["attempt_id"])
+                        and not _has_attempt_capacity_deficit(
+                            conn, current["attempt_id"])):
+                    with _verified_local_release(
+                            conn, current["attempt_id"], runner=runner):
+                        release_slots(conn, current["attempt_id"])
+                    if current["account_id"]:
+                        accounts.record_attempt_usage(conn, current, now)
+                    report["legacy_modern_released"].append(
+                        current["attempt_id"])
                 report["legacy_modern"].append(att["attempt_id"])
                 continue
             if classification in ("live", "ambiguous"):
@@ -1051,43 +1348,232 @@ def _recover_legacy_local_attempts(conn, runners=None, *, now=None,
                 if cur.rowcount == 0:
                     report["legacy_skipped"].append(att["attempt_id"])
                     continue
-                _ensure_quarantined_slots(conn, current)
+                payload = {
+                    "warning": f"legacy-{reason}-quarantined",
+                    "reason": reason,
+                    "message": "live or ambiguous pre-cgroup local "
+                               "worker evidence; capacity stays held",
+                    "evidence": evidence[:5]}
+                if current["state"] in ("submitted", "completed", "failed"):
+                    payload["prior_state"] = current["state"]
                 record_event(
                     conn, _LEGACY_QUARANTINED_EVENT, "coordinator",
                     project_id=current["project_id"],
                     attempt_id=current["attempt_id"],
-                    payload=json.dumps({
-                        "warning": f"legacy-{reason}-quarantined",
-                        "reason": reason,
-                        "message": "live or ambiguous pre-cgroup local "
-                                   "worker evidence; capacity stays held",
-                        "evidence": evidence[:5]}),
+                    payload=json.dumps(payload),
                     now=now)
+                _ensure_quarantined_slots(
+                    conn, current, now=now,
+                    deficit_reason=f"legacy-{reason}-slot-occupied")
+                if _has_attempt_capacity_deficit(conn, current["attempt_id"]):
+                    report["legacy_capacity_deficits"].append({
+                        "account_id": current["account_id"],
+                        "attempt_id": current["attempt_id"],
+                        "reason": f"legacy-{reason}-slot-occupied"})
                 report["legacy_quarantined"].append(att["attempt_id"])
             else:
-                if not _legacy_event_exists(
-                        conn, att["attempt_id"], _LEGACY_UNPROVEN_EVENT):
-                    record_event(
-                        conn, _LEGACY_UNPROVEN_EVENT, "coordinator",
-                        project_id=current["project_id"],
-                        attempt_id=current["attempt_id"],
-                        payload=json.dumps({
-                            "warning": _LEGACY_UNPROVEN_WARNING,
-                            "reason": "no-live-recorded-identity",
-                            "message": "stopped/released pre-cgroup local "
-                                       "worker termination is unproven"}),
-                        now=now)
+                _record_legacy_unproven(conn, current, now=now)
                 report["legacy_unproven"].append(att["attempt_id"])
         return report
 
-    if conn.in_transaction:
-        return inner()
-    with tx(conn):
-        return inner()
+    return _in_tx(conn, inner)
+
+
+def _classify_for_resolution(conn, runner, att):
+    try:
+        return _classify_legacy_local_attempt(runner, att, conn=conn)
+    except Exception as e:
+        return {"classification": "ambiguous", "live": [],
+                "ambiguous": [f"legacy recovery error: {e}"]}
+
+
+def _assert_legacy_resolvable(conn, runner, att):
+    """D-228: live OR ambiguous legacy evidence never releases capacity.
+    Resolution is authorized only after current evidence is non-live and
+    non-ambiguous ('unproven' pre-cgroup with no live identity, or
+    'modern' with verified scope death)."""
+    scan = _classify_for_resolution(conn, runner, att)
+    classification = scan["classification"]
+    attempt_id = att["attempt_id"]
+    if classification == "live":
+        raise Conflict(
+            f"attempt {attempt_id}: legacy process still live "
+            f"({'; '.join(scan['live'][:3])})")
+    if classification == "ambiguous":
+        raise Conflict(
+            f"attempt {attempt_id}: legacy evidence ambiguous "
+            f"({'; '.join(scan['ambiguous'][:3])}); cannot release while "
+            "ambiguity remains")
+    return classification
+
+
+def resolve_legacy_quarantine(conn, attempt_id, runners=None, *, now=None):
+    """Explicitly resolve a quarantined legacy local attempt and clear its
+    account capacity deficit only once evidence is non-live and
+    non-ambiguous ('unproven' or 'modern'). Resolved 'unproven' rows keep
+    the AC-L1 legacy-unproven warning."""
+
+    def inner():
+        att = _attempt(conn, attempt_id)
+        if att["backend"] != "local":
+            raise Conflict(
+                f"attempt {attempt_id}: only local attempts can be "
+                "legacy-resolved")
+        if att["state"] not in ("quarantined", "stopped", "submitted",
+                                "completed", "failed", "abandoned"):
+            raise Conflict(
+                f"attempt {attempt_id}: attempt is {att['state']}, "
+                "not quarantined")
+        runner = _local_runner_for_recovery(conn, runners or {})
+        classification = _assert_legacy_resolvable(conn, runner, att)
+        final_state = att["state"]
+        if att["state"] == "quarantined":
+            post_submit = _has_submission(conn, attempt_id)
+            target_state = (
+                _post_submit_attempt_state(conn, att)
+                if post_submit else "stopped")
+            target_fence = (
+                _post_submit_fence(conn, att)
+                if post_submit else att["fence"])
+            cur = conn.execute(
+                "UPDATE attempts SET state=?, fence=?, updated_at=?"
+                " WHERE attempt_id=? AND state='quarantined'",
+                (target_state, target_fence, str(now), attempt_id))
+            if cur.rowcount == 0:
+                raise Conflict(
+                    f"attempt {attempt_id}: state changed concurrently")
+            final_state = target_state
+            if not post_submit:
+                _recycle_task_if_unclaimed(
+                    conn, att["task_id"], att["task_revision"], attempt_id)
+            if att["account_id"]:
+                accounts.record_attempt_usage(conn, att, now)
+        with _verified_local_release(
+                conn, attempt_id, runner=runner, allow_unproven=True):
+            release_slots(conn, attempt_id)
+        cleared = _clear_deficit_row(conn, attempt_id, now=now)
+        record_event(
+            conn, _LEGACY_RESOLVED_EVENT, "operator",
+            project_id=att["project_id"], attempt_id=attempt_id,
+            payload=json.dumps({
+                "classification": classification,
+                "deficit_cleared": cleared}),
+            now=now)
+        if classification == "unproven":
+            _record_legacy_unproven(conn, att, now=now)
+        return {
+            "attempt_id": attempt_id,
+            "state": final_state,
+            "classification": classification,
+            "deficit_cleared": cleared,
+        }
+
+    return _in_tx(conn, inner)
+
+
+def clear_account_capacity_deficit(conn, account_id, *, attempt_id=None,
+                                   runners=None, now=None):
+    """Clear active capacity deficit(s) on `account_id` only after each
+    referenced legacy attempt is in a terminal resolved state and has
+    non-live, non-ambiguous evidence."""
+
+    def inner():
+        if attempt_id is not None:
+            _attempt(conn, attempt_id)
+        if not _deficit_table_exists(conn):
+            return {"account_id": account_id, "cleared": []}
+        q = ("SELECT attempt_id FROM account_capacity_deficits"
+             " WHERE account_id=? AND cleared_at IS NULL")
+        args = [account_id]
+        if attempt_id is not None:
+            q += " AND attempt_id=?"
+            args.append(attempt_id)
+        rows = conn.execute(q + " ORDER BY attempt_id", tuple(args)).fetchall()
+        if not rows:
+            return {"account_id": account_id, "cleared": []}
+        runner = _local_runner_for_recovery(conn, runners or {})
+        verified = []
+        for row in rows:
+            att = _attempt(conn, row["attempt_id"])
+            if att["state"] not in ("stopped", "submitted", "completed",
+                                    "failed", "abandoned"):
+                raise Conflict(
+                    f"attempt {att['attempt_id']} is still {att['state']}; "
+                    "resolve the attempt before clearing capacity deficit")
+            classification = None
+            if att["backend"] == "local":
+                classification = _assert_legacy_resolvable(conn, runner, att)
+            verified.append((att, classification))
+        cleared = []
+        for att, classification in verified:
+            aid = att["attempt_id"]
+            with _verified_local_release(
+                    conn, aid, runner=runner, allow_unproven=True):
+                release_slots(conn, aid)
+            if _clear_deficit_row(conn, aid, now=now):
+                cleared.append(aid)
+            if classification == "unproven":
+                _record_legacy_unproven(conn, att, now=now)
+        return {"account_id": account_id, "cleared": cleared}
+
+    return _in_tx(conn, inner)
+
+
+def _select_account_respecting_deficits(conn, selector, *, project_id, role,
+                                        backend, min_assurance="none",
+                                        now=0.0):
+    account_id, reason = accounts.select_account(
+        conn, selector, project_id=project_id, role=role,
+        backend=backend, min_assurance=min_assurance, now=now)
+    deficits = _deficit_account_ids(conn)
+    if not deficits:
+        return account_id, reason
+    mode = selector.get("mode")
+    if mode == "exact":
+        target_id = selector["id"]
+        if target_id in deficits and reason in (None, "capacity-full"):
+            return None, "capacity-deficit"
+        return account_id, reason
+    if mode == "pool":
+        if account_id is not None and account_id not in deficits:
+            return account_id, None
+        tried = set(deficits)
+        eligible = []
+        while True:
+            cand = accounts.next_pool_member(
+                conn, selector, None, project_id=project_id, role=role,
+                backend=backend, tried_accounts=tried,
+                min_assurance=min_assurance, now=now)
+            if cand is None:
+                break
+            eligible.append(cand)
+            tried.add(cand)
+        if eligible:
+            loads = {
+                aid: conn.execute(
+                    "SELECT COUNT(*) FROM account_slots WHERE account_id=?"
+                    " AND attempt_id IS NOT NULL", (aid,)).fetchone()[0]
+                for aid in eligible
+            }
+            return min(eligible, key=lambda a: (loads[a], a)), None
+        if account_id is not None:
+            return None, "capacity-deficit"
+        members = conn.execute(
+            "SELECT account_id FROM pools WHERE pool_name=?",
+            (selector["name"],)).fetchall()
+        for m in members:
+            mid = m["account_id"]
+            if mid in deficits and accounts.eligibility(
+                    conn, mid, project_id=project_id, role=role,
+                    backend=backend, min_assurance=min_assurance,
+                    now=now) in (None, "capacity-full"):
+                return None, "capacity-deficit"
+        return None, reason
+    return account_id, reason
 
 
 def reserve(conn, task, *, min_assurance="none", now=None,
-            runner_name=None, policy=None):
+            runner_name=None, policy=None, local_runner=None):
     """Atomically: select account, claim account + worker slots, allocate
     fence, insert attempt and dispatch intent. Runs inside the caller's
     transaction; a slot-claim failure must abort the whole reserve.
@@ -1095,13 +1581,15 @@ def reserve(conn, task, *, min_assurance="none", now=None,
     resolved once here and pinned into the durable selector (D-43/F7):
     the packet digest binds it and launch reads the stored value — the
     model is never re-resolved downstream."""
-    _restore_pending_quarantines(conn, now=now)
+    _restore_pending_quarantines(conn, now=now, local_runner=local_runner)
     selector = json.loads(task["account_selector"])
-    account_id, reason = accounts.select_account(
+    account_id, reason = _select_account_respecting_deficits(
         conn, selector, project_id=task["project_id"], role=task["role"],
         backend=task["backend"], min_assurance=min_assurance, now=now or 0)
     if account_id is None:
         return None, reason
+    if _has_account_capacity_deficit(conn, account_id):
+        return None, "capacity-deficit"
     # The eligible-task claim is conditional and runs inside the same
     # transaction as the slot claims (F4/M5): a concurrent dispatch pass
     # that snapshotted this task while it was still eligible loses the
@@ -1304,6 +1792,11 @@ def _launch_intent_sample(conn, attempt_id):
     the sample is untrusted: the foreign start behind it is
     settled-ambiguous and must quarantine, not release."""
     path = _launch_intent_path(conn, attempt_id)
+    if path is None:
+        data_dir = _recovery_data_dir(conn)
+        if data_dir is not None:
+            path = os.path.join(
+                data_dir, "launch-intents", f"{attempt_id}.json")
     if path is None:
         return None
     try:
@@ -1584,7 +2077,9 @@ def _fail_launch(conn, attempt, error, now):
         conn.execute(
             "UPDATE dispatch_intents SET status='abandoned'"
             " WHERE attempt_id=?", (attempt["attempt_id"],))
-        release_slots(conn, attempt["attempt_id"])
+        with _verified_local_release(
+                conn, attempt["attempt_id"], allow_unproven=True):
+            release_slots(conn, attempt["attempt_id"])
         _recycle_task_if_unclaimed(
             conn, attempt["task_id"], attempt["task_revision"],
             attempt["attempt_id"])
@@ -1629,7 +2124,12 @@ def _resolve_start_error(conn, runner, attempt, err, now):
                 runner.cancel(handle)
             except Exception:
                 pass              # cancel returning is not proof (F11)
-            if _termination_verified(runner, handle):
+            dead = _termination_verified(runner, handle)
+            if dead and attempt["backend"] == "local":
+                dead, _ = _local_attempt_termination_proven(
+                    conn, attempt, runner=runner, handle=handle,
+                    pre_inspected=True)
+            if dead:
                 _fail_launch(conn, attempt, str(err), now)
                 return
         # could not prove the child dead — quarantine below
@@ -1647,7 +2147,8 @@ def _resolve_start_error(conn, runner, attempt, err, now):
         if cur.rowcount:
             # re-bind any slot a concurrent handoff/revoke stripped
             # while the launch fate was ambiguous (§7.1)
-            _ensure_quarantined_slots(conn, _attempt(conn, attempt_id))
+            _ensure_quarantined_slots(conn, _attempt(conn, attempt_id),
+                                      now=now)
             record_event(
                 conn, "attempt.launch_quarantined", "coordinator",
                 project_id=attempt["project_id"], attempt_id=attempt_id,
@@ -1687,6 +2188,10 @@ def _resolve_orphan(conn, runner, attempt, handle, now):
     except Exception:
         pass                          # cancel returning is not proof
     dead = _termination_verified(runner, handle)
+    if dead and attempt["backend"] == "local":
+        dead, _ = _local_attempt_termination_proven(
+            conn, attempt, runner=runner, handle=handle,
+            pre_inspected=True)
     with tx(conn):
         cur = conn.execute(
             "UPDATE attempts SET state=?, updated_at=? WHERE attempt_id=?"
@@ -1703,7 +2208,8 @@ def _resolve_orphan(conn, runner, attempt, handle, now):
             " WHERE attempt_id=? AND status='pending'", (attempt_id,))
         att = _attempt(conn, attempt_id)
         if dead:
-            release_slots(conn, attempt_id)
+            with _verified_local_release(conn, attempt_id, runner=runner):
+                release_slots(conn, attempt_id)
             _recycle_task_if_unclaimed(
                 conn, attempt["task_id"], attempt["task_revision"],
                 attempt_id)
@@ -1713,7 +2219,7 @@ def _resolve_orphan(conn, runner, attempt, handle, now):
             # fate still ambiguous: re-bind any slots a concurrent
             # handoff/revoke stripped (§7.1 — quarantine holds the
             # reservation)
-            _ensure_quarantined_slots(conn, att)
+            _ensure_quarantined_slots(conn, att, now=now)
         record_event(conn, "attempt.launch_superseded", "coordinator",
                      project_id=attempt["project_id"], attempt_id=attempt_id,
                      payload=json.dumps({"handle": handle,
@@ -1926,6 +2432,9 @@ def dispatch_pass(conn, project_id, runners: dict, *, now=None,
     legacy_warnings = _legacy_status_warnings(conn, project_id)
     if legacy_warnings:
         out["legacy_warnings"] = legacy_warnings
+    deficits = account_capacity_deficits(conn, project_id=project_id)
+    if deficits:
+        out["capacity_deficits"] = deficits
     return out
 
 
@@ -2277,7 +2786,8 @@ def _charge_reserved_spend(conn, task, attempt, model, projected, now):
          task["project_id"], "usd", projected, float(now or 0)))
 
 
-def _reserve_gated(conn, policy, task, bucket, now, runner_name):
+def _reserve_gated(conn, policy, task, bucket, now, runner_name, *,
+                   local_runner=None):
     """One atomic dispatch claim (AC-5): the per-project role-cap
     check, the spend gate and reserve() itself — the conditional
     eligible-task claim plus the account/worker slot claims — all run
@@ -2303,7 +2813,8 @@ def _reserve_gated(conn, policy, task, bucket, now, runner_name):
         return (None, "spend-refused", None,
                 _escalate_spend_refusal(conn, policy, task, now))
     attempt, reason = reserve(conn, task, now=now,
-                              runner_name=runner_name, policy=policy)
+                              runner_name=runner_name, policy=policy,
+                              local_runner=local_runner)
     if attempt is not None:
         _charge_reserved_spend(conn, task, attempt, model, projected, now)
         if model is not None:
@@ -2348,6 +2859,10 @@ def _static_gate(conn, pid, task, runners, now):
     return None
 
 
+class _SnapshotConnection(sqlite3.Connection):
+    _sp_data_dir = None
+
+
 def _snapshot_db(src):
     """Isolated in-memory copy of the coordinator DB for M8A shadow
     simulation (AC-S2). sqlite's backup API copies committed pages, so
@@ -2362,10 +2877,12 @@ def _snapshot_db(src):
     task-spec text that live would read from the canonical repo
     digests as '' on the copy; a sot_path checkout still reads the
     real files. Advisory digests only — gating is unaffected."""
-    dst = sqlite3.connect(":memory:", isolation_level=None)
+    dst = sqlite3.connect(":memory:", isolation_level=None,
+                          factory=_SnapshotConnection)
     dst.row_factory = sqlite3.Row
     try:
         src.backup(dst)
+        dst._sp_data_dir = _recovery_data_dir(src)
         dst.execute("PRAGMA foreign_keys=ON")
         dst.execute("PRAGMA busy_timeout=5000")
     except Exception:
@@ -2542,7 +3059,10 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                         (attempt, reason, model,
                          grant["notify_ids"]) = _reserve_gated(
                             conn, policy, task, _cap_bucket(task["role"]),
-                            now, runner.name)
+                            now, runner.name,
+                            local_runner=(runners.get("local")
+                                          if isinstance(runners, dict)
+                                          else None))
                         grant["attempt"], grant["reason"] = attempt, reason
                         grant["model"] = model
                         if simulate and model is not None:
@@ -2654,10 +3174,276 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
     return reports
 
 
+_local_release_tls = threading.local()
+
+
+@contextlib.contextmanager
+def _verified_local_release(conn, attempt_id, *, runner=None,
+                            allow_unproven=False):
+    """Authorize a single release_slots(conn, attempt_id) call after the
+    caller verified local termination (or legacy resolution) in the same
+    transaction, preserving release_slots' 2-arg signature."""
+    stack = getattr(_local_release_tls, "entries", None)
+    if stack is None:
+        stack = []
+        _local_release_tls.entries = stack
+    stack.append((id(conn), attempt_id, runner, allow_unproven))
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _local_release_context(conn, attempt_id):
+    stack = getattr(_local_release_tls, "entries", ())
+    for conn_id, aid, runner, allow_unproven in reversed(stack):
+        if conn_id == id(conn) and aid == attempt_id:
+            return True, runner, allow_unproven
+    return False, None, False
+
+
+def _has_submission(conn, attempt_id) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM submissions WHERE attempt_id=? LIMIT 1",
+        (attempt_id,)).fetchone() is not None
+
+
+def _is_post_submission(conn, att) -> bool:
+    return (att["state"] == "submitted"
+            or (att["state"] in ("completed", "failed", "quarantined")
+                and _has_submission(conn, att["attempt_id"])))
+
+
+def _slots_held(conn, attempt_id) -> bool:
+    acct, worker = _held_slot_pair(conn, attempt_id)
+    return acct or worker
+
+
+def _submission_fence(conn, attempt_id):
+    row = conn.execute(
+        "SELECT fence FROM submissions WHERE attempt_id=?"
+        " ORDER BY created_at DESC LIMIT 1",
+        (attempt_id,)).fetchone()
+    return row["fence"] if row is not None else None
+
+
+def _post_submit_fence(conn, att):
+    """Recover the submission fence when a dead reconcile left an
+    orphaned bump on attempts.fence, even if tasks.active_fence advanced."""
+    sub_fence = _submission_fence(conn, att["attempt_id"])
+    if sub_fence is not None and att["fence"] != sub_fence:
+        own = conn.execute(
+            "SELECT attempt_id FROM fences WHERE fence=?",
+            (att["fence"],)).fetchone()
+        if own is not None and own["attempt_id"] == att["attempt_id"]:
+            return sub_fence
+    return att["fence"]
+
+
+def _post_submit_attempt_state(conn, att) -> str:
+    if att["state"] in ("submitted", "completed", "failed"):
+        return att["state"]
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE attempt_id=?"
+        " AND kind IN (?, ?) ORDER BY event_id DESC",
+        (att["attempt_id"], "attempt.quarantined",
+         _LEGACY_QUARANTINED_EVENT)).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            prior = payload.get("prior_state")
+            if prior in ("submitted", "completed", "failed"):
+                return prior
+    if conn.execute(
+            "SELECT 1 FROM events WHERE attempt_id=?"
+            " AND kind='submission.rejected' LIMIT 1",
+            (att["attempt_id"],)).fetchone() is not None:
+        return "failed"
+    return "submitted"
+
+
+def _resolve_local_runner(conn, runner=None):
+    if runner is not None:
+        return runner, None
+    data_dir = _recovery_data_dir(conn)
+    if not data_dir:
+        return None, "local stop: runner state directory unavailable"
+    try:
+        return LocalRunner(os.path.join(data_dir, "local-runner.json")), None
+    except Exception as e:
+        return None, str(e)
+
+
+def _local_runner_state_exists(conn) -> bool:
+    data_dir = _recovery_data_dir(conn)
+    if not data_dir:
+        return False
+    return os.path.exists(os.path.join(data_dir, "local-runner.json"))
+
+
+def _has_launched_intent(conn, attempt_id) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM dispatch_intents"
+        " WHERE attempt_id=? AND status='launched' LIMIT 1",
+        (attempt_id,)).fetchone() is not None
+
+
+def _local_attempt_termination_proven(conn, att, *, runner=None,
+                                      handle=None,
+                                      pre_inspected=False):
+    """Fail-closed D-228 proof that a local attempt's scope/worker is dead.
+
+    Returns (True, None) only when the attempt has a handle, no start is
+    in flight or unsettled, runner inspection reports a terminal status
+    (never 'running', 'gone', or 'unknown'), and for LocalRunner durable
+    evidence binds a scope whose cgroup/systemd state is 'empty' or 'gone'.
+    Pre-cgroup legacy rows without scope identity never satisfy this check."""
+    attempt_id = att["attempt_id"]
+    if handle is None:
+        handle = att["external_handle"]
+    if handle is None:
+        return False, "local attempt has no external handle"
+    if start_in_flight(attempt_id):
+        return False, "local launch still in flight"
+    intent_before = _launch_intent_sample(conn, attempt_id)
+    if not _launch_intent_releasable(intent_before):
+        return False, "local launch intent unsettled"
+    activity_before = _start_activity(attempt_id)
+    if activity_before[1]:
+        return False, "local launch still in flight"
+    local_runner, err = _resolve_local_runner(conn, runner=runner)
+    if local_runner is None:
+        return False, err or "local runner unavailable"
+    if not pre_inspected:
+        inspect = getattr(local_runner, "inspect", None)
+        if inspect is None:
+            return False, "local runner inspection unavailable"
+        try:
+            info = inspect(handle)
+        except Exception as e:
+            return False, f"local inspect failed: {e}"
+        status = info.get("status") if isinstance(info, dict) else None
+        if status not in _TERMINAL_STATUSES:
+            return False, f"local worker status is {status!r}"
+    if isinstance(local_runner, _REAL_LOCAL_RUNNER):
+        handle_records, evidence_records, errors = \
+            _legacy_runner_evidence(local_runner, att)
+        if errors:
+            return False, f"local runner evidence error: {errors[0]}"
+        if (any(item["source"] == "start-intent"
+                for item in evidence_records)
+                or _runner_launch_intent_sample(local_runner, attempt_id)
+                is not None):
+            return False, "local runner start-intent residue present"
+        scope_item, scope_errors = _select_scope_evidence(
+            handle_records, evidence_records, attempt_id)
+        if scope_errors:
+            return False, f"local scope identity error: {scope_errors[0]}"
+        if scope_item is None:
+            return False, "local scope identity missing"
+        scope = _scope_observation(scope_item, attempt_id)
+        if (scope["live"] or scope["ambiguous"]
+                or not scope["death_proven"]):
+            reason = (scope["live"][0] if scope["live"]
+                      else scope["ambiguous"][0] if scope["ambiguous"]
+                      else f"scope observation {scope['observation']!r}")
+            return False, reason
+    elif hasattr(local_runner, "_load"):
+        try:
+            data = local_runner._load()
+        except Exception as e:
+            return False, f"local runner state unreadable: {e}"
+        if (not isinstance(data, dict)
+                or not isinstance(data.get("handles"), dict)):
+            return False, "local runner state malformed"
+        rec = data["handles"].get(handle)
+        if rec is None:
+            return False, "local runner handle missing"
+        if not isinstance(rec, dict):
+            return False, "local runner handle malformed"
+        if rec.get("attempt_id") not in (None, attempt_id):
+            return False, "local runner handle attempt mismatch"
+        if (getattr(local_runner, "state_path", None)
+                and _runner_launch_intent_sample(local_runner, attempt_id)
+                is not None):
+            return False, "local runner start-intent residue present"
+        if _scope_material_present(rec):
+            if not _scope_identity_present(rec, attempt_id):
+                return False, "unbound or malformed scope identity"
+            scope = _scope_observation(
+                {"source": f"handle:{handle}", "record": rec}, attempt_id)
+            if (scope["live"] or scope["ambiguous"]
+                    or not scope["death_proven"]):
+                reason = (scope["live"][0] if scope["live"]
+                          else scope["ambiguous"][0] if scope["ambiguous"]
+                          else f"scope observation {scope['observation']!r}")
+                return False, reason
+        elif any(rec.get(k) is not None for k in (
+                "exit_proof_path", "exit_proof_nonce_sha256",
+                "tree_exit_proof")):
+            return False, "local scope identity missing"
+    intent_after = _launch_intent_sample(conn, attempt_id)
+    activity_after = _start_activity(attempt_id)
+    if (intent_after != intent_before
+            or not _launch_intent_releasable(intent_after)):
+        return False, "local launch intent changed during verification"
+    if activity_after != activity_before or activity_after[1]:
+        return False, "local launch activity changed during verification"
+    if start_in_flight(attempt_id):
+        return False, "local launch in flight"
+    return True, None
+
+
+def _cancel_and_prove_local(conn, att, *, runner=None):
+    """Cancel a local worker and prove D-228 termination before release."""
+    handle = att["external_handle"]
+    if handle is None:
+        return None, "local stop: attempt has no external handle"
+    stop_runner, err = _resolve_local_runner(conn, runner=runner)
+    if err is not None or stop_runner is None:
+        return None, err or "local stop: runner cancellation unavailable"
+    cancel = getattr(stop_runner, "cancel", None)
+    if cancel is None:
+        return stop_runner, "local stop: runner cancellation unavailable"
+    try:
+        cancel(handle)
+    except Exception as e:
+        return stop_runner, str(e)
+    if not _wait_for_termination(stop_runner, handle):
+        return stop_runner, "local stop: worker termination unverified"
+    proven, reason = _local_attempt_termination_proven(
+        conn, att, runner=stop_runner, pre_inspected=True)
+    if not proven:
+        return stop_runner, f"local stop: {reason}"
+    return stop_runner, None
+
+
+def _quarantine_local_stop(conn, att, *, error, now, post_submit=False):
+    prior_state = (_post_submit_attempt_state(conn, att)
+                   if post_submit else att["state"])
+    conn.execute(
+        "UPDATE attempts SET state='quarantined', updated_at=?"
+        " WHERE attempt_id=?", (str(now), att["attempt_id"]))
+    _ensure_quarantined_slots(conn, att, now=now)
+    payload = {"reason": "local-cancel-failed", "error": str(error)}
+    if post_submit:
+        payload["prior_state"] = prior_state
+    record_event(conn, "attempt.quarantined", "coordinator",
+                 project_id=att["project_id"],
+                 attempt_id=att["attempt_id"],
+                 payload=json.dumps(payload), now=now)
+
+
 def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
-                     report_digest="", now=None):
+                     report_digest="", now=None, runner=None):
     """Validate live submission authority (fence + state), then commit a
-    submission receipt. Identical retries return the original receipt."""
+    submission receipt. Identical retries return the original receipt.
+    For local attempts (D-228), slots are released only if scope/worker
+    termination is already proven; otherwise slots remain held until
+    stop_attempt or reconcile proves termination."""
     with tx(conn):
         att = _attempt(conn, attempt_id)
         existing = conn.execute(
@@ -2697,18 +3483,31 @@ def submit_candidate(conn, *, attempt_id, candidate_sha, idempotency_key,
             " VALUES (?,?,?,?,?,?,?)",
             (submission_id, idempotency_key, attempt_id, candidate_sha,
              report_digest, att["fence"], str(now)))
-        # D-58: release BEFORE marking 'submitted' — the
-        # unresolved-AO-spawn guard inside release_slots keys on the
-        # pre-submit state; releasing after the state update would
-        # hide a claimed NULL-handle attempt behind a terminal state.
-        release_slots(conn, attempt_id)
+        slots_released = False
+        if att["backend"] != "local":
+            # D-58: release BEFORE marking 'submitted' — the
+            # unresolved-AO-spawn guard inside release_slots keys on the
+            # pre-submit state; releasing after the state update would
+            # hide a claimed NULL-handle attempt behind a terminal state.
+            release_slots(conn, attempt_id)
+            slots_released = True
+        else:
+            proven, _reason = _local_attempt_termination_proven(
+                conn, att, runner=runner)
+            if proven:
+                with _verified_local_release(
+                        conn, attempt_id, runner=runner):
+                    release_slots(conn, attempt_id)
+                slots_released = True
         conn.execute(
             "UPDATE attempts SET state='submitted', updated_at=?"
             " WHERE attempt_id=?", (str(now), attempt_id))
         accounts.record_attempt_usage(conn, att, now)
         record_event(conn, "attempt.submitted", "coordinator",
                      project_id=att["project_id"], attempt_id=attempt_id,
-                     payload=json.dumps({"candidate_sha": candidate_sha}),
+                     payload=json.dumps({
+                         "candidate_sha": candidate_sha,
+                         "slots_released": slots_released}),
                      now=now)
         return submission_id
 
@@ -2729,8 +3528,58 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
                  runner=None):
     with tx(conn):
         att = _attempt(conn, attempt_id)
-        if att["state"] in ("stopped", "failed", "abandoned",
-                            "submitted", "completed"):
+        post_submit = _is_post_submission(conn, att)
+        if att["backend"] != "local":
+            if att["state"] in ("stopped", "failed", "abandoned",
+                                "submitted", "completed"):
+                return  # already terminal: never clobber state or re-release
+        elif post_submit:
+            if (att["state"] in ("submitted", "completed", "failed")
+                    and not _slots_held(conn, attempt_id)):
+                proven, _ = _local_attempt_termination_proven(
+                    conn, att, runner=runner)
+                if proven:
+                    return  # idempotent: already released & proven dead
+            stop_runner, cancel_error = _cancel_and_prove_local(
+                conn, att, runner=runner)
+            if cancel_error is None:
+                restored_state = _post_submit_attempt_state(conn, att)
+                restored_fence = _post_submit_fence(conn, att)
+                with _verified_local_release(
+                        conn, attempt_id, runner=stop_runner):
+                    release_slots(conn, attempt_id)
+                conn.execute(
+                    "UPDATE attempts SET state=?, fence=?, updated_at=?"
+                    " WHERE attempt_id=?",
+                    (restored_state, restored_fence, str(now), attempt_id))
+                if att["account_id"]:
+                    accounts.record_attempt_usage(conn, att, now)
+                if (att["state"] == "quarantined"
+                        and _legacy_event_exists(
+                            conn, attempt_id, _LEGACY_QUARANTINED_EVENT)):
+                    record_event(
+                        conn, _LEGACY_RESOLVED_EVENT, "coordinator",
+                        project_id=att["project_id"],
+                        attempt_id=attempt_id,
+                        payload=json.dumps({
+                            "classification": "modern",
+                            "deficit_cleared": False}),
+                        now=now)
+                record_event(
+                    conn, "attempt.stopped", "coordinator",
+                    project_id=att["project_id"], attempt_id=attempt_id,
+                    payload=json.dumps({
+                        "post_submit": True,
+                        "state": restored_state,
+                        "scope_proven": True}),
+                    now=now)
+            else:
+                _quarantine_local_stop(
+                    conn, att, error=cancel_error, now=now,
+                    post_submit=True)
+            return
+        elif att["state"] in ("stopped", "failed", "abandoned",
+                              "submitted", "completed"):
             return  # already terminal: never clobber state or re-release
         if (_fence_current(conn, att)
                 or (att["backend"] == "ao"
@@ -2755,7 +3604,7 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
             conn.execute(
                 "UPDATE attempts SET state='quarantined', updated_at=?"
                 " WHERE attempt_id=?", (str(now), attempt_id))
-            _ensure_quarantined_slots(conn, att)
+            _ensure_quarantined_slots(conn, att, now=now)
             record_event(conn, "attempt.quarantined", "coordinator",
                          project_id=att["project_id"],
                          attempt_id=attempt_id,
@@ -2764,60 +3613,23 @@ def stop_attempt(conn, attempt_id, *, now=None, final_state="stopped",
                          now=now)
         else:
             cancel_error = None
+            stop_runner = runner
             if att["backend"] == "local":
-                # D-204/M16-F3: a local worker must be signalled through
-                # its runner, and its supervisor must report terminal
-                # death evidence, before the reservation can be reused.
-                # The conventional runner state path is the same one the
-                # CLI and autopilot construct for this data dir.
-                handle = att["external_handle"]
-                if handle is None:
-                    cancel_error = RuntimeError(
-                        "local stop: attempt has no external handle")
-                else:
-                    stop_runner = runner
-                    if stop_runner is None:
-                        data_dir = _data_dir(conn)
-                        try:
-                            stop_runner = (LocalRunner(os.path.join(
-                                data_dir, "local-runner.json"))
-                                if data_dir else None)
-                        except Exception as e:
-                            cancel_error = e
-                    cancel = getattr(stop_runner, "cancel", None)
-                    if cancel_error is None and cancel is None:
-                        cancel_error = RuntimeError(
-                            "local stop: runner cancellation unavailable")
-                    elif cancel_error is None:
-                        try:
-                            cancel(handle)
-                        except Exception as e:
-                            cancel_error = e
-                        else:
-                            if not _wait_for_termination(
-                                    stop_runner, handle):
-                                cancel_error = RuntimeError(
-                                    "local stop: worker termination "
-                                    "unverified")
+                stop_runner, cancel_error = _cancel_and_prove_local(
+                    conn, att, runner=runner)
             if cancel_error is None:
-                _release_and_finish(conn, attempt_id, final_state, now)
+                with _verified_local_release(
+                        conn, attempt_id, runner=stop_runner):
+                    _release_and_finish(conn, attempt_id, final_state, now)
                 # recycle only on the release path, and only when no other
                 # live attempt claims the task (F8): a quarantined attempt
                 # keeps the task reserved until reconcile resolves it
                 _recycle_task_if_unclaimed(
                     conn, att["task_id"], att["task_revision"], attempt_id)
             else:
-                conn.execute(
-                    "UPDATE attempts SET state='quarantined', updated_at=?"
-                    " WHERE attempt_id=?", (str(now), attempt_id))
-                _ensure_quarantined_slots(conn, att)
-                record_event(conn, "attempt.quarantined", "coordinator",
-                             project_id=att["project_id"],
-                             attempt_id=attempt_id,
-                             payload=json.dumps(
-                                 {"reason": "local-cancel-failed",
-                                  "error": str(cancel_error)}),
-                             now=now)
+                _quarantine_local_stop(
+                    conn, att, error=cancel_error, now=now,
+                    post_submit=False)
 
 
 def reconcile(conn, runners: dict, *, now=None, project_id=None):
@@ -2839,10 +3651,12 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
               "mirror_errors": [], "defaults_applied": []}
     legacy = _recover_legacy_local_attempts(
         conn, runners, now=now, project_id=project_id)
+    legacy_modern_released = legacy.pop("legacy_modern_released", [])
     report.update(legacy)
+    report["released"].extend(legacy_modern_released)
     report["quarantined"].extend(legacy["legacy_quarantined"])
     legacy_first_pass = set(legacy["legacy_quarantined"])
-    q = ("SELECT attempt_id, runner FROM attempts WHERE (state IN"
+    q = ("SELECT attempt_id, runner, backend FROM attempts WHERE (state IN"
          " ('reserved','quarantined')"
          " OR (state='running' AND external_handle IS NULL)"
          " OR (state='stopped' AND external_handle IS NULL AND attempt_id"
@@ -2863,12 +3677,78 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                 and pre["state"] == "quarantined"
                 and _legacy_event_exists(
                     conn, row["attempt_id"], _LEGACY_QUARANTINED_EVENT)):
+            if (_has_submission(conn, row["attempt_id"])
+                    and not _has_attempt_capacity_deficit(
+                        conn, row["attempt_id"])):
+                local_runner = _local_runner_for_recovery(conn, runners)
+                with tx(conn):
+                    cur_att = conn.execute(
+                        "SELECT * FROM attempts WHERE attempt_id=?",
+                        (row["attempt_id"],)).fetchone()
+                    if (cur_att is not None
+                            and cur_att["state"] == "quarantined"):
+                        scan = _classify_for_resolution(
+                            conn, local_runner, cur_att)
+                        if scan["classification"] == "modern":
+                            restored_state = _post_submit_attempt_state(
+                                conn, cur_att)
+                            restored_fence = _post_submit_fence(
+                                conn, cur_att)
+                            with _verified_local_release(
+                                    conn, cur_att["attempt_id"],
+                                    runner=local_runner):
+                                release_slots(conn, cur_att["attempt_id"])
+                            conn.execute(
+                                "UPDATE attempts SET state=?, fence=?,"
+                                " updated_at=? WHERE attempt_id=?",
+                                (restored_state, restored_fence, str(now),
+                                 cur_att["attempt_id"]))
+                            if cur_att["account_id"]:
+                                accounts.record_attempt_usage(
+                                    conn, cur_att, now)
+                            record_event(
+                                conn, _LEGACY_RESOLVED_EVENT, "coordinator",
+                                project_id=cur_att["project_id"],
+                                attempt_id=cur_att["attempt_id"],
+                                payload=json.dumps({
+                                    "classification": "modern",
+                                    "deficit_cleared": False}),
+                                now=now)
+                            record_event(
+                                conn, "attempt.reconciled", "coordinator",
+                                project_id=cur_att["project_id"],
+                                attempt_id=cur_att["attempt_id"],
+                                payload=json.dumps({"probe": "modern-scope"}),
+                                now=now)
+                            report["released"].append(cur_att["attempt_id"])
+                        else:
+                            if _required_slot_missing(conn, cur_att):
+                                _ensure_quarantined_slots(
+                                    conn, cur_att, now=now)
+                            report["quarantined"].append(cur_att["attempt_id"])
+                continue
             # A pre-cgroup row has no restart-time evidence that can
             # prove whole-tree death. Once legacy recovery quarantines
             # it, the ordinary probe/cancel path must not release the
-            # hold on the strength of scan-based proof artifacts.
+            # hold on the strength of scan-based proof artifacts — only
+            # ensure any freed slot is re-bound or deficit recorded.
+            with tx(conn):
+                cur_att = conn.execute(
+                    "SELECT * FROM attempts WHERE attempt_id=?",
+                    (row["attempt_id"],)).fetchone()
+                if (cur_att is not None and cur_att["state"] == "quarantined"
+                        and _required_slot_missing(conn, cur_att)):
+                    _ensure_quarantined_slots(conn, cur_att, now=now)
             continue
-        runner = runners.get(row["runner"] or "fake")
+        runner = (
+            (runners.get(row["runner"]) if row["runner"] else None)
+            or runners.get(row["backend"])
+            or (runners.get("fake")
+                if (row["backend"] != "local"
+                    or (not row["runner"]
+                        and not _local_runner_state_exists(conn)))
+                else None)
+        )
         handle_for = getattr(runner, "handle_for", None)
         # D-146 fence-before-probe: FIRST mark the row reconciling by
         # bumping the attempt's own fence inside one tx — BEFORE the
@@ -2889,19 +3769,16 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     or (att0["state"] in ("running", "stopped")
                         and att0["external_handle"] is None)):
                 prior = att0["fence"]
-                if att0["backend"] == "ao":
+                if _has_submission(conn, att0["attempt_id"]):
+                    prior = _post_submit_fence(conn, att0)
+                elif att0["backend"] == "ao":
                     # D-173/F3: att0.fence may itself be an orphaned
                     # mark a dead earlier pass left — for an AO attempt
                     # that residue is fatal: `ao resolve` authenticates
-                    # the quarantined attempt by fence == active_fence,
-                    # so a persisted mark orphans it in quarantine
-                    # forever. Unwrap to the task's live fence (still
-                    # this attempt's own) so this pass restores or
-                    # resolves exactly as the dead pass would have.
-                    # Non-AO marks are NOT unwrapped: their stale
-                    # reading is the D-146 fail-closed handling, and
-                    # runner evidence — not an operator bind — resolves
-                    # them.
+                    # against the attempt's own live fence. Unwrap to
+                    # the task's live fence so this pass restores or
+                    # resolves cleanly. Non-AO unsubmitted marks keep
+                    # their stale reading (D-146).
                     unwrapped = _orphaned_mark_prior(conn, att0)
                     if unwrapped is not None:
                         prior = unwrapped
@@ -2966,6 +3843,16 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             probe = _corroborate_never(
                 conn, runner, att["attempt_id"], probe, before, after,
                 intent_before, intent_after)
+            if probe == "never" and (
+                    att["external_handle"] is not None
+                    or _has_submission(conn, att["attempt_id"])
+                    or (att["backend"] == "local"
+                        and _has_launched_intent(conn, att["attempt_id"]))):
+                # An attempt that already bound an external handle,
+                # committed a submission, or recorded a launched intent
+                # cannot prove non-spawn from an absent/empty runner
+                # state (fail closed).
+                probe = "unknown"
             if _ao_release_blocked(conn, att):
                 # D-58: reconcile must never release an AO attempt whose
                 # spawn outcome is unresolved (lock held, or
@@ -2976,16 +3863,20 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
             # the concurrent actor's resolution owns the row, so no
             # attempt.reconciled event is recorded for this pass.
             rejected = False
+            post_submit = _is_post_submission(conn, att)
             if probe == "never":
                 # evidence the launch never happened: safe to release
                 conn.execute(
                     "UPDATE dispatch_intents SET status='abandoned'"
                     " WHERE attempt_id=? AND status='pending'",
                     (att["attempt_id"],))
-                _release_and_finish(
-                    conn, att["attempt_id"],
-                    "abandoned" if att["state"] == "reserved"
-                    else "stopped", now)
+                with _verified_local_release(
+                        conn, att["attempt_id"], runner=runner,
+                        allow_unproven=True):
+                    _release_and_finish(
+                        conn, att["attempt_id"],
+                        "abandoned" if att["state"] == "reserved"
+                        else "stopped", now)
                 _recycle_task_if_unclaimed(
                     conn, att["task_id"], att["task_revision"],
                     att["attempt_id"])
@@ -3003,17 +3894,37 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         runner.cancel(handle)
                     except Exception:
                         pass          # cancel returning is not proof
-                if handle is not None and _termination_verified(
-                        runner, handle):
+                term_ok = (handle is not None
+                           and _termination_verified(runner, handle))
+                if term_ok and att["backend"] == "local":
+                    term_ok, _ = _local_attempt_termination_proven(
+                        conn, att, runner=runner, handle=handle,
+                        pre_inspected=True)
+                if term_ok:
                     conn.execute(
                         "UPDATE dispatch_intents SET status='abandoned'"
                         " WHERE attempt_id=? AND status='pending'",
                         (att["attempt_id"],))
-                    _release_and_finish(conn, att["attempt_id"], "stopped",
-                                        now)
-                    _recycle_task_if_unclaimed(
-                        conn, att["task_id"], att["task_revision"],
-                        att["attempt_id"])
+                    if post_submit:
+                        restored_state = _post_submit_attempt_state(conn, att)
+                        with _verified_local_release(
+                                conn, att["attempt_id"], runner=runner):
+                            release_slots(conn, att["attempt_id"])
+                        conn.execute(
+                            "UPDATE attempts SET state=?, fence=?,"
+                            " updated_at=? WHERE attempt_id=?",
+                            (restored_state, prior, str(now),
+                             att["attempt_id"]))
+                        if att["account_id"]:
+                            accounts.record_attempt_usage(conn, att, now)
+                    else:
+                        with _verified_local_release(
+                                conn, att["attempt_id"], runner=runner):
+                            _release_and_finish(
+                                conn, att["attempt_id"], "stopped", now)
+                        _recycle_task_if_unclaimed(
+                            conn, att["task_id"], att["task_revision"],
+                            att["attempt_id"])
                     report["released"].append(att["attempt_id"])
                 else:
                     # D-180/F2: the same state+fence CAS the ambiguous
@@ -3034,8 +3945,13 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                             (prior, att["attempt_id"], bumped))
                         rejected = True
                     else:
+                        if post_submit:
+                            conn.execute(
+                                "UPDATE attempts SET fence=?"
+                                " WHERE attempt_id=? AND fence=?",
+                                (prior, att["attempt_id"], bumped))
                         _ensure_quarantined_slots(
-                            conn, _attempt(conn, att["attempt_id"]))
+                            conn, _attempt(conn, att["attempt_id"]), now=now)
                         if att["attempt_id"] not in report["quarantined"]:
                             report["quarantined"].append(
                                 att["attempt_id"])
@@ -3080,7 +3996,7 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                     # worker hold (and any account hold) that was stripped
                     # while its fate was ambiguous — best effort, only
                     # free rows are claimed
-                    _ensure_quarantined_slots(conn, att)
+                    _ensure_quarantined_slots(conn, att, now=now)
                     report["reattached"].append(att["attempt_id"])
             else:
                 # probe "unknown": fate ambiguous — hold the reservation
@@ -3102,22 +4018,22 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
                         (prior, att["attempt_id"], bumped))
                     rejected = True
                 else:
-                    if att["backend"] == "ao":
+                    if att["backend"] == "ao" or post_submit:
                         # AC-X1/D-58: a quarantined AO attempt resolves
                         # ONLY through `ao resolve`, which authenticates
                         # the attempt by att.fence == tasks.active_fence
                         # — our D-146 mark persisting would orphan that
-                        # check forever. Drop the mark we wrote (CAS: a
-                        # concurrent actor's own bump is left alone);
-                        # 'quarantined' itself, not the fence, is the
-                        # no-authority gate for AO attempts. A
-                        # superseded task still fails the check:
-                        # prior != the new active_fence.
+                        # check forever. Submitted attempts also preserve
+                        # their submission fence. Drop the mark we wrote
+                        # (CAS: a concurrent actor's own bump is left
+                        # alone); 'quarantined' itself, not the fence,
+                        # is the no-authority gate. A superseded task
+                        # still fails the check: prior != new active_fence.
                         conn.execute(
                             "UPDATE attempts SET fence=? WHERE attempt_id=?"
                             " AND fence=?",
                             (prior, att["attempt_id"], bumped))
-                    _ensure_quarantined_slots(conn, att)
+                    _ensure_quarantined_slots(conn, att, now=now)
                     if att["attempt_id"] not in report["quarantined"]:
                         report["quarantined"].append(att["attempt_id"])
             if not rejected:
@@ -3137,6 +4053,8 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
         from . import decisions
         report["defaults_applied"] = decisions.apply_due_defaults(
             conn, now=now, project_id=project_id)
+    report["capacity_deficits"] = account_capacity_deficits(
+        conn, project_id=project_id)
     return report
 
 
@@ -3178,22 +4096,92 @@ def _ao_release_blocked(conn, att):
                                  "cancelling"))
 
 
+def _rebind_deficit_quarantines(conn, *, exclude_attempt_id, account_ids=(),
+                                worker_freed=False, now=None):
+    if not _deficit_table_exists(conn):
+        return
+    rebound = set()
+    for acct in sorted(account_ids):
+        rows = conn.execute(
+            "SELECT a.* FROM attempts a"
+            " JOIN account_capacity_deficits d ON d.attempt_id=a.attempt_id"
+            " WHERE d.account_id=? AND d.cleared_at IS NULL"
+            " AND a.state='quarantined' AND a.attempt_id != ?"
+            " ORDER BY a.created_at, a.attempt_id",
+            (acct, exclude_attempt_id)).fetchall()
+        for att in rows:
+            _ensure_quarantined_slots(conn, att, now=now)
+            rebound.add(att["attempt_id"])
+    if worker_freed:
+        rows = conn.execute(
+            "SELECT a.* FROM attempts a"
+            " JOIN account_capacity_deficits d ON d.attempt_id=a.attempt_id"
+            " WHERE d.cleared_at IS NULL AND a.state='quarantined'"
+            " AND a.attempt_id != ?"
+            " AND NOT EXISTS ("
+            "   SELECT 1 FROM worker_slots w WHERE w.attempt_id=a.attempt_id)"
+            " ORDER BY a.created_at, a.attempt_id",
+            (exclude_attempt_id,)).fetchall()
+        for att in rows:
+            if (att["attempt_id"] not in rebound
+                    and _attempt_needs_worker_slot(conn, att)):
+                _ensure_quarantined_slots(conn, att, now=now)
+
+
+def _local_release_blocked(conn, att):
+    """D-228 fail-closed local release guard: direct release_slots calls
+    must never free capacity under a still-live or unproven local scope."""
+    if att["backend"] != "local":
+        return None
+    if _is_post_submission(conn, att):
+        proven, reason = _local_attempt_termination_proven(conn, att)
+        if not proven:
+            return reason or "local scope termination unproven"
+        return None
+    if (att["state"] in ("running", "waiting_decision", "cancelling",
+                         "quarantined", "completed", "failed")
+            and att["external_handle"] is not None
+            and (_local_runner_state_exists(conn)
+                 or att["runner"] == "local")):
+        proven, reason = _local_attempt_termination_proven(conn, att)
+        if not proven:
+            return reason or "local scope termination unproven"
+    return None
+
+
 def release_slots(conn, attempt_id):
     att = conn.execute(
-        "SELECT attempt_id, backend, state, external_handle, runner"
-        " FROM attempts WHERE attempt_id=?",
+        "SELECT attempt_id, account_id, backend, state, external_handle,"
+        " runner FROM attempts WHERE attempt_id=?",
         (attempt_id,)).fetchone()
     if att is not None and _ao_release_blocked(conn, att):
         raise Conflict(
             f"attempt {attempt_id}: unresolved AO spawn — slots stay "
             f"held until operator resolution; run "
             f"`scopepilot ao resolve {attempt_id}`")
+    authorized_local, _runner, _allow_unproven = _local_release_context(
+        conn, attempt_id)
+    if att is not None and not authorized_local:
+        blocked_reason = _local_release_blocked(conn, att)
+        if blocked_reason is not None:
+            raise Conflict(
+                f"attempt {attempt_id}: {blocked_reason} — slots stay held")
+    acct_rows = conn.execute(
+        "SELECT account_id FROM account_slots WHERE attempt_id=?",
+        (attempt_id,)).fetchall()
+    freed_accounts = {row["account_id"] for row in acct_rows}
+    if acct_rows and att is not None and att["account_id"]:
+        freed_accounts.add(att["account_id"])
     conn.execute(
         "UPDATE account_slots SET attempt_id=NULL WHERE attempt_id=?",
         (attempt_id,))
-    conn.execute(
+    worker_cur = conn.execute(
         "UPDATE worker_slots SET attempt_id=NULL WHERE attempt_id=?",
         (attempt_id,))
+    _rebind_deficit_quarantines(
+        conn, exclude_attempt_id=attempt_id,
+        account_ids=freed_accounts if acct_rows else set(),
+        worker_freed=worker_cur.rowcount > 0)
 
 
 def _legacy_status_warnings(conn, project_id=None):
@@ -3218,6 +4206,20 @@ def _legacy_status_warnings(conn, project_id=None):
         if (row["kind"] == _LEGACY_QUARANTINED_EVENT
                 and row["state"] != "quarantined"):
             continue
+        if row["kind"] == _LEGACY_UNPROVEN_EVENT:
+            resolved = conn.execute(
+                "SELECT payload FROM events WHERE attempt_id=? AND kind=?"
+                " AND event_id > ? ORDER BY event_id DESC LIMIT 1",
+                (attempt_id, _LEGACY_RESOLVED_EVENT,
+                 row["event_id"])).fetchone()
+            if resolved is not None:
+                try:
+                    rpayload = json.loads(resolved["payload"])
+                except (TypeError, ValueError):
+                    rpayload = {}
+                if (isinstance(rpayload, dict)
+                        and rpayload.get("classification") == "modern"):
+                    continue
         warning = payload.get("warning") or (
             _LEGACY_UNPROVEN_WARNING
             if row["kind"] == _LEGACY_UNPROVEN_EVENT
@@ -3256,6 +4258,8 @@ def status(conn, project_id=None):
         "tasks": [dict(t) for t in tasks],
         "attempts": attempt_rows,
         "legacy_warnings": legacy_warnings,
+        "capacity_deficits": account_capacity_deficits(
+            conn, project_id=project_id),
         "worker_slots_free": conn.execute(
             "SELECT COUNT(*) FROM worker_slots WHERE attempt_id IS NULL"
         ).fetchone()[0],
@@ -3321,23 +4325,34 @@ def _account_active(conn, att):
             and row["enabled"] != 0)
 
 
-def _ensure_quarantined_slots(conn, att):
+def _ensure_quarantined_slots(conn, att, *, now=None, deficit_reason=None):
     """Re-bind the account and worker slot rows of an ambiguous attempt
     (§7.1 quarantine holds the reservation): a handoff/revoke may have
     stripped them while the child's fate was unknown. Best effort —
     claims only free slot rows, so a legitimately-taken slot is never
-    stolen back."""
+    stolen back. When a legacy quarantined attempt cannot regain an
+    account slot because all slots on its account are held by others
+    (e.g. a successor), record an account capacity deficit instead of
+    clobbering the holder."""
     if att["account_id"]:
         claimed = conn.execute(
             "SELECT 1 FROM account_slots WHERE attempt_id=?",
             (att["attempt_id"],)).fetchone()
         if claimed is None:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE account_slots SET attempt_id=?"
                 " WHERE account_id=? AND ordinal=("
                 "   SELECT min(ordinal) FROM account_slots"
                 "   WHERE account_id=? AND attempt_id IS NULL)",
                 (att["attempt_id"], att["account_id"], att["account_id"]))
+            if cur.rowcount == 0 and (
+                    deficit_reason is not None
+                    or _legacy_event_exists(
+                        conn, att["attempt_id"], _LEGACY_QUARANTINED_EVENT)):
+                _record_capacity_deficit(
+                    conn, att,
+                    reason=deficit_reason or "legacy-quarantine-slot-occupied",
+                    now=now)
     if _attempt_needs_worker_slot(conn, att):
         claimed = conn.execute(
             "SELECT 1 FROM worker_slots WHERE attempt_id=?",
@@ -3365,7 +4380,18 @@ def _required_slot_missing(conn, att):
                 (att["attempt_id"],)).fetchone() is None)
 
 
-def _restore_pending_quarantines(conn, now=None):
+def _held_slot_pair(conn, attempt_id):
+    return (
+        conn.execute(
+            "SELECT 1 FROM account_slots WHERE attempt_id=?",
+            (attempt_id,)).fetchone() is not None,
+        conn.execute(
+            "SELECT 1 FROM worker_slots WHERE attempt_id=?",
+            (attempt_id,)).fetchone() is not None,
+    )
+
+
+def _restore_pending_quarantines(conn, now=None, local_runner=None):
     """INTEG-F3: re-hold reservations whose slots were stripped while
     their launch fate was still ambiguous. Before any account is
     selected, pre-cgroup stopped/launched local rows are re-checked
@@ -3379,7 +4405,10 @@ def _restore_pending_quarantines(conn, now=None):
     exist, so the slots stay held until reconcile proves otherwise.
     D-139: a planning role attempt re-binds BOTH its account and its
     worker hold."""
-    _recover_legacy_local_attempts(conn, now=now)
+    _recover_legacy_local_attempts(
+        conn,
+        runners={"local": local_runner} if local_runner is not None else None,
+        now=now)
     rows = conn.execute(
         "SELECT a.* FROM attempts a JOIN dispatch_intents d"
         " ON d.attempt_id=a.attempt_id"
@@ -3398,15 +4427,20 @@ def _restore_pending_quarantines(conn, now=None):
         # the restore set exact
         if not _required_slot_missing(conn, att):
             continue
-        conn.execute(
+        cur = conn.execute(
             "UPDATE attempts SET state='quarantined', updated_at=updated_at"
             " WHERE attempt_id=? AND state IN ('quarantined','stopped')",
             (att["attempt_id"],))
-        _ensure_quarantined_slots(conn, att)
-        record_event(conn, "attempt.quarantine_restored", "coordinator",
-                     project_id=att["project_id"],
-                     attempt_id=att["attempt_id"],
-                     payload=json.dumps({"reason": "pending-intent"}))
+        before_acct, before_worker = _held_slot_pair(conn, att["attempt_id"])
+        _ensure_quarantined_slots(conn, att, now=now)
+        after_acct, after_worker = _held_slot_pair(conn, att["attempt_id"])
+        if ((att["state"] != "quarantined" and cur.rowcount > 0)
+                or (after_acct and not before_acct)
+                or (after_worker and not before_worker)):
+            record_event(conn, "attempt.quarantine_restored", "coordinator",
+                         project_id=att["project_id"],
+                         attempt_id=att["attempt_id"],
+                         payload=json.dumps({"reason": "pending-intent"}))
 
 
 def _recycle_task_if_unclaimed(conn, task_id, task_revision,

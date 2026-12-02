@@ -3,8 +3,9 @@ import json
 from .db import record_event, tx
 from .errors import Conflict, FenceError, NotFound
 from .scheduler import (_ensure_quarantined_slots, _fence_current,
-                        new_attempt_id, packet_digest, release_slots,
-                        spawn_in_flight)
+                        _has_account_capacity_deficit,
+                        _recover_legacy_local_attempts, new_attempt_id,
+                        packet_digest, release_slots, spawn_in_flight)
 
 
 def handoff(conn, *, attempt_id, to_backend, reason, checkpoint_sha=None,
@@ -138,6 +139,9 @@ def attach(conn, *, attempt_id, external_session, account_id, now=None):
         if grant is None:
             raise Conflict(
                 f"account {account_id} lacks {att['backend']} grant")
+        _recover_legacy_local_attempts(conn, now=now)
+        if _has_account_capacity_deficit(conn, account_id):
+            raise Conflict("capacity-deficit")
         slot = conn.execute(
             "UPDATE account_slots SET attempt_id=?"
             " WHERE account_id=? AND ordinal=(SELECT min(ordinal)"

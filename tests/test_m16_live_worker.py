@@ -1,22 +1,33 @@
-"""Opt-in real local worker canary (AC-W3, D-201) and M22 AC-S1 containment tests.
+"""Opt-in real local worker canary (AC-W3, D-201, D-233) and M22 AC-S1 containment tests.
 
 Tier A invariants verified here:
 - D-201 mount scope & M16-A1 qualification: host ``/`` is bound read-only (not
   absent); ``/tmp``, ``<data>/repos``, and ``$HOME`` are tmpfs-masked (with
   ``$HOME`` remounted ro); only D-201 ``sandbox_ro`` (``~/.local/bin``) is ro
   and D-201 ``sandbox_rw``, ``cwd``, and ``inbox`` are rw.
-- Log secrecy & rate-limit uncertainty (M16-F3): live and AC-S1 paths never
-  open/read worker logs (``<data>/logs/*.log``) or auth files.
-- Single live canary + D-228 scope proof (AC-S1, AC-LIVE, M17-T2-A2): the live
-  test issues ``run start`` once, waits for a running sandboxed worker in
-  ``sp-att-<attempt-id>.scope``, calls ``attempt stop``, and proves via kernel
-  cgroup/proc and systemd state that the scope is empty/gone and captured PIDs
-  are dead before slots release.
+- Log & auth secrecy & rate-limit uncertainty (M16-F3): live, W3 integration,
+  and AC-S1 paths never open/read worker logs (``<data>/logs/*.log``) or auth
+  files (via Python file APIs or subprocesses).
+- D-233 + M22-SUBMISSION-SCOPE full single-provider W3 flow (AC-LIVE, AC-S1,
+  M22-F1): issues at most ONE provider ``run start`` per invocation with a task
+  prompt instructing the provider to push the candidate then remain alive until
+  stopped; verifies D-201 mounts and ``sp-att-<attempt>.scope`` while running;
+  waits log-free for the candidate ref; fetches via ``-c core.hooksPath=/dev/null``;
+  submits via ``attempt submit`` (slots stay held while scope is live); runs
+  SHA-bound ``submission verify`` + ``check_results`` check; records a PASS
+  ``gate verdict``; then calls ``attempt stop`` on that SAME submitted/approved
+  live provider attempt, proving ``sp-att-<attempt>.scope`` empty/gone and all
+  tracked PIDs dead BEFORE slot release while preserving submission receipt,
+  SHA, verdict, fence, and ``approved`` task status. Early provider exit after
+  pushing is treated as an explicit limitation/failure and is never faked.
 """
+import builtins
 import contextlib
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -24,16 +35,26 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from scopepilot import accounts, gitops, scheduler
+from scopepilot import accounts, gates, gitops, promotion, scheduler, verifier
 from scopepilot.cli import main as cli_main
 from scopepilot.clock import FakeClock
 from scopepilot.db import connect, migrate, tx
+from scopepilot.errors import Conflict, FenceError, NotFound
 from scopepilot.runners import LocalRunner
-from helpers import exact, free_account_slots, make_account, make_repo, make_task
+from helpers import (
+    attempt_row,
+    exact,
+    free_account_slots,
+    make_account,
+    make_repo,
+    make_task,
+    task_row,
+)
 
 
 CANARY_CHECK = ["python3", "-c",
@@ -48,6 +69,49 @@ _TERMINAL_STATUSES = frozenset({"exited", "cancelled", "stopped"})
 _UNIT_KEYS = ("scope_unit", "unit", "unit_name", "systemd_unit", "cgroup_unit")
 _CG_KEYS = ("cgroup_path", "cgroup", "cgroup_dir", "scope_cgroup")
 _SCOPE_UNIT_RE = re.compile(r"^sp-att-[A-Za-z0-9_.-]+(?:\.scope)?\Z")
+_PROVIDER_BINARIES = frozenset({
+    "devin", "acpx", "claude", "codex", "opencode", "agy", "copilot", "kiro", "kiro-cli",
+})
+
+_W3_TASK_GOAL = (
+    "Add canary.py containing def add(a, b) that returns a + b, "
+    "and tests/test_canary.py with pytest tests for add. "
+    "Only change those two files, commit them, push the candidate ref to origin, "
+    "and then remain alive without exiting until the coordinator stops your attempt "
+    "(for example, after pushing, run a blocking foreground wait such as `sleep 600` "
+    "so your process stays running inside the attempt scope)."
+)
+
+
+def _is_provider_launcher(launcher):
+    if not isinstance(launcher, str) or not launcher.strip():
+        return False
+    exe = os.path.basename(shlex.split(launcher)[0])
+    return exe in _PROVIDER_BINARIES
+
+
+class _ProviderLaunchBudget:
+    """Enforces at most one provider launch per test invocation."""
+
+    def __init__(self, max_launches=1):
+        self.max_launches = max_launches
+        self.provider_launches = []
+
+    def claim_provider_launch(self, account_id, launcher):
+        assert _is_provider_launcher(launcher), (
+            f"expected provider launcher for {account_id!r}, got {launcher!r}"
+        )
+        if len(self.provider_launches) >= self.max_launches:
+            raise AssertionError(
+                f"provider launch budget exceeded ({len(self.provider_launches) + 1} > "
+                f"{self.max_launches}): {self.provider_launches}"
+            )
+        self.provider_launches.append(account_id)
+
+    def assert_non_provider_launcher(self, account_id, launcher):
+        assert not _is_provider_launcher(launcher), (
+            f"stop-probe account {account_id!r} must not invoke a provider: {launcher!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +180,136 @@ def _assert_d201_mountinfo(info, *, data_dir, home, cwd, inbox, ro_paths, rw_pat
 
 def _open_db_ro(db_path):
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+
+
+def _install_no_secret_read_guard(monkeypatch, forbidden_roots):
+    """Fail immediately if coordinator/test Python or subprocesses read logs or auth files."""
+    roots = [os.path.realpath(p) for p in forbidden_roots]
+    log_roots = [
+        r for r in roots
+        if os.path.basename(r) == "logs" or r.endswith(".log") or f"{os.sep}logs{os.sep}" in r
+    ]
+    auth_roots = [r for r in roots if r not in log_roots]
+    real_open = builtins.open
+    real_io_open = io.open
+    real_path_open = Path.open
+    real_os_open = os.open
+    real_popen = subprocess.Popen
+
+    def _check_path(target, *, write_only_os_open=False):
+        if isinstance(target, int):
+            return
+        try:
+            rp = os.path.realpath(os.fsdecode(os.fspath(target)))
+        except TypeError:
+            return
+        for root in roots:
+            if rp == root or rp.startswith(root + os.sep):
+                if write_only_os_open:
+                    raise AssertionError(f"forbidden secret/log read via os.open: {rp}")
+                raise AssertionError(f"forbidden secret/log file opened: {rp}")
+
+    def _matches_root(token, target_roots):
+        if not target_roots or not isinstance(token, (str, bytes, os.PathLike)):
+            return None
+        try:
+            s = os.fsdecode(os.fspath(token)) if isinstance(token, os.PathLike) else (
+                os.fsdecode(token) if isinstance(token, bytes) else token
+            )
+        except TypeError:
+            return None
+        try:
+            rp = os.path.realpath(s)
+        except (OSError, ValueError):
+            rp = None
+        for root in target_roots:
+            if rp is not None and (rp == root or rp.startswith(root + os.sep)):
+                return root
+            if root in s:
+                return root
+        return None
+
+    def _is_scopepilot_enroll(tokens):
+        if len(tokens) < 4:
+            return False
+        if not os.path.basename(tokens[0]).startswith("python"):
+            return False
+        return ("-m" in tokens and "scopepilot" in tokens
+                and "account" in tokens and "enroll" in tokens)
+
+    def _check_subprocess(args, kwargs):
+        cwd = kwargs.get("cwd")
+        if cwd is not None:
+            hit = _matches_root(cwd, roots)
+            if hit:
+                raise AssertionError(f"forbidden secret/log cwd in subprocess: {hit}")
+        if isinstance(args, (str, bytes)):
+            s = os.fsdecode(args) if isinstance(args, bytes) else args
+            hit = _matches_root(s, roots)
+            if hit:
+                raise AssertionError(f"forbidden secret/log command in subprocess: {hit}")
+            return
+        tokens = [
+            os.fsdecode(os.fspath(a)) if isinstance(a, (bytes, os.PathLike)) else str(a)
+            for a in args
+        ]
+        if not tokens:
+            return
+        for tok in tokens:
+            hit_log = _matches_root(tok, log_roots)
+            if hit_log:
+                raise AssertionError(f"forbidden log path in subprocess argv: {hit_log}")
+        exe = os.path.basename(tokens[0])
+        if exe in ("systemd-run", "bwrap"):
+            bwrap_indices = [i for i, t in enumerate(tokens) if os.path.basename(t) == "bwrap"]
+            if bwrap_indices:
+                tail = tokens[bwrap_indices[0] + 1:]
+                if "--" in tail:
+                    payload = tail[tail.index("--") + 1:]
+                    for tok in payload:
+                        hit = _matches_root(tok, auth_roots)
+                        if hit:
+                            raise AssertionError(f"forbidden auth path in sandbox payload argv: {hit}")
+            return
+        if _is_scopepilot_enroll(tokens):
+            for i, tok in enumerate(tokens):
+                if _matches_root(tok, auth_roots):
+                    if i == 0 or tokens[i - 1] not in ("--sandbox-ro", "--sandbox-rw"):
+                        raise AssertionError(f"forbidden auth path in enroll argv: {tok}")
+            return
+        for tok in tokens:
+            hit = _matches_root(tok, auth_roots)
+            if hit:
+                raise AssertionError(f"forbidden auth path in subprocess argv: {hit}")
+
+    def guarded_open(file, *args, **kwargs):
+        _check_path(file)
+        return real_open(file, *args, **kwargs)
+
+    def guarded_io_open(file, *args, **kwargs):
+        _check_path(file)
+        return real_io_open(file, *args, **kwargs)
+
+    def guarded_path_open(self, *args, **kwargs):
+        _check_path(self)
+        return real_path_open(self, *args, **kwargs)
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        if (flags & os.O_ACCMODE) != os.O_WRONLY:
+            _check_path(path, write_only_os_open=True)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    class GuardedPopen(real_popen):
+        def __init__(self, args, *pargs, **kwargs):
+            _check_subprocess(args, kwargs)
+            super().__init__(args, *pargs, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_io_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+    return real_open
 
 
 def _rate_limit_without_logs(runner, attempt_id, *, db_path=None, conn=None):
@@ -422,12 +616,15 @@ def _read_slots_ro(db_path, attempt_id):
         wrk = conn.execute("SELECT COUNT(*) FROM worker_slots WHERE attempt_id=?", (attempt_id,)).fetchone()[0]
         free = conn.execute("SELECT COUNT(*) FROM worker_slots WHERE attempt_id IS NULL").fetchone()[0]
         return {"attempt_state": att["state"] if att else None,
+                "acct_held": acc, "worker_held": wrk,
+                "all_slots_held": (acc == 1 and wrk == 1),
                 "worker_slots_free": free, "slots_released": (acc == 0 and wrk == 0)}
     finally:
         conn.close()
 
 
-def _assert_stop_ordering(pre_obs, pre_slots, samples, post_obs, post_slots, *, require_cgroup_scope):
+def _assert_stop_ordering(pre_obs, pre_slots, samples, post_obs, post_slots, *,
+                          require_cgroup_scope, expected_attempt_state="stopped"):
     assert pre_obs["process_or_scope_live"], f"worker not alive before stop: {pre_obs}"
     assert pre_slots["slots_released"] is False, "slots already released before stop"
     if require_cgroup_scope:
@@ -449,11 +646,12 @@ def _assert_stop_ordering(pre_obs, pre_slots, samples, post_obs, post_slots, *, 
     assert post_obs["cgroup_pids"] == [], f"cgroup.procs not empty: {post_obs['cgroup_pids']}"
     if require_cgroup_scope:
         assert post_obs["cgroup_empty_or_gone"], f"scope not empty/gone after stop: {post_obs}"
-    assert post_slots["slots_released"] is True and post_slots["attempt_state"] == "stopped", post_slots
+    assert post_slots["slots_released"] is True and post_slots["attempt_state"] == expected_attempt_state, post_slots
 
 
 def _run_stop_with_external_observer(stop_fn, *, db_path, attempt_id, unit, cgroup_fs,
-                                     tracked_pids, require_cgroup_scope, poll=0.01):
+                                     tracked_pids, require_cgroup_scope,
+                                     expected_attempt_state="stopped", poll=0.01):
     pre_obs = _observe_scope(unit, cgroup_fs, tracked_pids, query_systemd=True)
     pre_slots = _read_slots_ro(db_path, attempt_id)
     samples, done = [], threading.Event()
@@ -478,7 +676,8 @@ def _run_stop_with_external_observer(stop_fn, *, db_path, attempt_id, unit, cgro
     post_obs = _observe_scope(unit, cgroup_fs, tracked_pids, query_systemd=True)
     post_slots = _read_slots_ro(db_path, attempt_id)
     _assert_stop_ordering(pre_obs, pre_slots, samples, post_obs, post_slots,
-                          require_cgroup_scope=require_cgroup_scope)
+                          require_cgroup_scope=require_cgroup_scope,
+                          expected_attempt_state=expected_attempt_state)
     return post_obs, post_slots
 
 
@@ -507,6 +706,78 @@ def _wait_for_path(path, timeout=15):
     return False
 
 
+def _wait_int_file(path, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    raw = f.read().strip()
+                if raw:
+                    val = int(raw)
+                    if val > 0:
+                        return val
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.03)
+    pytest.fail(f"integer marker {path} did not appear within {timeout}s")
+
+
+def _proc_nspids(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    return tuple(int(tok) for tok in line.split()[1:] if tok.isdigit())
+    except OSError:
+        pass
+    return ()
+
+
+def _collect_scope_host_pids(runner, attempt_id, *, handle=None, scope_meta=None):
+    """Collect live host PIDs belonging to an attempt from kernel cgroup and supervisor tree."""
+    if handle is None:
+        handle = runner.handle_for(attempt_id)
+    if scope_meta is None:
+        scope_meta = _resolve_scope(runner, attempt_id, handle=handle)
+    pids = []
+    if scope_meta.get("cgroup_fs"):
+        pids.extend(_read_cgroup_procs(scope_meta["cgroup_fs"]) or ())
+    sup_pid = scope_meta.get("pid")
+    if sup_pid is None and handle:
+        sup_pid = runner.inspect(handle).get("pid")
+    if isinstance(sup_pid, int) and sup_pid > 0:
+        pids.append(sup_pid)
+        pids.extend(_descendant_pids(sup_pid))
+    tracked = {}
+    for pid in pids:
+        if pid not in tracked and (st := _proc_stat(pid)) and st["state"] != "Z":
+            tracked[pid] = st["identity"]
+    return scope_meta, tracked
+
+
+def _verify_ns_pids_in_host_pool(runner, attempt_id, expected_ns_pids, *,
+                                 handle=None, scope_meta=None, timeout=3.0):
+    """Verify worker-written PIDs (host or --unshare-pid namespace) map into host scope PIDs."""
+    expected = [p for p in expected_ns_pids if isinstance(p, int) and p > 0]
+    deadline = time.monotonic() + timeout
+    while True:
+        scope_meta, tracked = _collect_scope_host_pids(
+            runner, attempt_id, handle=handle, scope_meta=scope_meta)
+        ns_map = {}
+        for hpid in tracked:
+            nsp = _proc_nspids(hpid)
+            ns_map[nsp[-1] if nsp else hpid] = hpid
+        if tracked and all(ep in ns_map for ep in expected):
+            return scope_meta, tracked, {ep: ns_map[ep] for ep in expected}
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"expected sandboxed PIDs {expected} not mapped in host pool "
+                f"{sorted(tracked)} (ns_map={ns_map})"
+            )
+        time.sleep(0.03)
+
+
 def _wait_live_worker_in_scope(runner, attempt_id, *, db_path, data_dir, home, timeout=30):
     """Wait until the sandboxed worker is running inside its D-228 transient scope."""
     deadline = time.monotonic() + timeout
@@ -524,18 +795,378 @@ def _wait_live_worker_in_scope(runner, attempt_id, *, db_path, data_dir, home, t
                                              context="before attempt stop could run")
                 obs2 = _observe_scope(meta["unit"], meta["cgroup_fs"])
                 if obs2["unit_active"] and obs2["cgroup_pids"]:
-                    pids = list(obs2["cgroup_pids"])
-                    if isinstance(meta.get("pid"), int) and meta["pid"] > 0:
-                        pids.append(meta["pid"])
-                    tracked = {
-                        p: st["identity"] for p in pids
-                        if (st := _proc_stat(p)) and st["state"] != "Z"
-                    }
+                    _, tracked = _collect_scope_host_pids(runner, attempt_id, scope_meta=meta)
                     if tracked:
                         return meta, minfo, tracked
         time.sleep(0.05)
     pytest.fail(f"worker {attempt_id} did not enter active sandboxed scope within {timeout}s "
                 "(worker log not read for secrecy)")
+
+
+def _fetch_candidate_from_inbox(canon, inbox, ref):
+    """Fetch attempt candidate ref into canonical using -c core.hooksPath=/dev/null (T1)."""
+    result = subprocess.run(
+        ["git", "-C", str(canon), "-c", "core.hooksPath=/dev/null",
+         "fetch", "--no-tags", str(inbox), f"+{ref}:{ref}"],
+        text=True, capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    rev = subprocess.run(
+        ["git", "-C", str(canon), "-c", "core.hooksPath=/dev/null",
+         "rev-parse", "--verify", ref],
+        text=True, capture_output=True,
+    )
+    if rev.returncode != 0:
+        return None
+    return rev.stdout.strip()
+
+
+def _wait_for_live_scope_or_candidate(runner, attempt_id, *, db_path, data_dir, home,
+                                      canon, inbox, ref, timeout=45.0, poll=0.05):
+    """Observe the live worker inside its D-228 scope + D-201 mounts without log access."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        meta = _resolve_scope(runner, attempt_id)
+        if meta["scoped"]:
+            obs = _observe_scope(meta["unit"], meta["cgroup_fs"])
+            mount_pid, minfo = _find_sandboxed_mountinfo(
+                obs["cgroup_pids"], data_dir=data_dir, home=home)
+            if obs["unit_active"] and obs["cgroup_pids"] and mount_pid is not None:
+                _, tracked = _collect_scope_host_pids(runner, attempt_id, scope_meta=meta)
+                if tracked:
+                    return meta, minfo, tracked, None
+        fast_sha = _fetch_candidate_from_inbox(canon, inbox, ref)
+        if fast_sha:
+            handle = runner.handle_for(attempt_id)
+            status = runner.inspect(handle).get("status") if handle else "gone"
+            if status in {"exited", "gone", "unknown"}:
+                return meta, None, {}, fast_sha
+        else:
+            assert_worker_running_no_log(runner, attempt_id, db_path=db_path,
+                                         context="before entering sandboxed scope")
+        time.sleep(poll)
+    fast_sha = _fetch_candidate_from_inbox(canon, inbox, ref)
+    if fast_sha:
+        handle = runner.handle_for(attempt_id)
+        status = runner.inspect(handle).get("status") if handle else "gone"
+        if status in {"exited", "gone", "unknown"}:
+            return _resolve_scope(runner, attempt_id), None, {}, fast_sha
+    pytest.fail(f"worker {attempt_id} did not enter active sandboxed scope within {timeout}s "
+                "(worker log not read for secrecy)")
+
+
+def _wait_for_candidate_no_log(cli, runner, attempt_id, *, canon, inbox, db_path,
+                               project="canary", timeout=1200.0, poll=5.0):
+    """Poll run status + inbox candidate ref without ever opening worker logs."""
+    ref = gitops.attempt_ref(attempt_id)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = cli("run", "status", "--project", project)
+        assert any(a["attempt_id"] == attempt_id for a in status["attempts"])
+        sha = _fetch_candidate_from_inbox(canon, inbox, ref)
+        if sha:
+            return sha
+        handle = runner.handle_for(attempt_id)
+        if handle and runner.inspect(handle).get("status") in {"exited", "gone", "unknown"}:
+            # Avoid push-then-exit race: re-check inbox once before failing.
+            sha = _fetch_candidate_from_inbox(canon, inbox, ref)
+            if sha:
+                return sha
+            assert_worker_running_no_log(runner, attempt_id, db_path=db_path,
+                                         context="without a candidate ref")
+        time.sleep(poll)
+    sha = _fetch_candidate_from_inbox(canon, inbox, ref)
+    assert sha, (
+        f"candidate ref absent after {timeout}s for attempt={attempt_id} "
+        "(worker log not read for secrecy)"
+    )
+    return sha
+
+
+def _wait_scope_drained(unit, cgroup_fs, tracked_pids, *, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        obs = _observe_scope(unit, cgroup_fs, tracked_pids, query_systemd=True)
+        tracked_dead = (not tracked_pids) or obs["all_tracked_dead"]
+        if obs["cgroup_empty_or_gone"] and tracked_dead:
+            return obs
+        if time.monotonic() >= deadline:
+            return obs
+        time.sleep(0.05)
+
+
+def _run_d233_w3_flow(*, data, seed, cli, d201_ro, d201_rw, home,
+                      provider_account_id, provider_name, harness,
+                      provider_launcher, is_provider_run=True,
+                      candidate_timeout=1200.0, candidate_poll=5.0,
+                      scope_timeout=45.0,
+                      on_candidate_scope_observed=None,
+                      on_pre_stop=None, monkeypatch=None):
+    """Shared D-233 + M22-SUBMISSION-SCOPE single-provider W3 canary driver.
+
+    Executes at most ONE provider ``run start`` with ``_W3_TASK_GOAL``
+    (instructing the provider to push the candidate then remain alive until
+    stopped): observes D-201 mounts and ``sp-att-<attempt>.scope`` while live,
+    waits log-free for the candidate ref, fetches via
+    ``-c core.hooksPath=/dev/null``, submits via ``attempt submit`` (slots stay
+    held while scope is live), runs SHA-bound ``submission verify`` and PASS
+    ``gate verdict``, and calls ``attempt stop`` on that SAME live submitted/
+    approved attempt, proving scope empty/gone and all tracked PIDs dead BEFORE
+    slot release while preserving receipt, SHA, verdict, fence, and task
+    status. Treats early provider exit as an explicit failure/limitation and
+    never fakes it with a second attempt.
+    """
+    budget = _ProviderLaunchBudget(max_launches=1)
+
+    cli("project", "create", "--id", "canary", "--owner", "operator",
+        "--goal-rev", "G1", "--outcome", _W3_TASK_GOAL)
+    canon = data / "repos" / "canary.git"
+    subprocess.run(["git", "clone", str(canon), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=Canary", "-c", "user.email=canary@example.invalid",
+                    "commit", "--allow-empty", "-m", "base"], cwd=seed, check=True, capture_output=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+    subprocess.run(["git", "fetch", str(seed), "HEAD:refs/heads/staging"], cwd=canon,
+                   check=True, capture_output=True)
+
+    enroll_cmd = [
+        "account", "enroll", "--id", provider_account_id, "--alias", provider_account_id,
+        "--provider", provider_name, "--harness", harness, "--owner", "operator",
+        "--grant", "canary:worker:local", "--launcher", provider_launcher,
+    ]
+    for p in d201_ro:
+        enroll_cmd.extend(["--sandbox-ro", p])
+    for p in d201_rw:
+        enroll_cmd.extend(["--sandbox-rw", p])
+    cli(*enroll_cmd)
+    cli("account", "verify", "--id", provider_account_id, "--assurance", "operator-attested")
+    cli("check", "define", "--id", "pytest-canary", "--project", "canary",
+        "--argv", json.dumps(CANARY_CHECK))
+    cli("task", "add", "--id", "canary-task", "--project", "canary",
+        "--goal-rev", "G1", "--milestone-rev", "M1", "--outcome-id", "O1",
+        "--role", "worker", "--backend", "local", "--selector",
+        json.dumps({"mode": "exact", "id": provider_account_id}), "--base-sha", base,
+        "--allowed-paths", json.dumps(["canary.py", "tests/test_canary.py"]),
+        "--checks", '["pytest-canary@1"]', "--criteria", '["AC-add"]')
+    cli("plan", "approve", "--project", "canary", "--milestone-rev", "M1")
+
+    db_path = str(next(data.glob("*.db")))
+    with contextlib.closing(_open_db_ro(db_path)) as db:
+        acc = db.execute(
+            "SELECT sandbox_ro_paths, sandbox_rw_paths FROM accounts WHERE account_id=?",
+            (provider_account_id,),
+        ).fetchone()
+    assert json.loads(acc[0]) == list(d201_ro) and json.loads(acc[1]) == list(d201_rw)
+
+    runner = LocalRunner(str(data / "local-runner.json"))
+    attempt = None
+    scope_meta, tracked = {}, {}
+    try:
+        if is_provider_run:
+            budget.claim_provider_launch(provider_account_id, provider_launcher)
+        launch = cli("run", "start", "--project", "canary", "--worker-slots", "1")
+        assert len(launch["launched"]) == 1, launch
+        attempt = launch["launched"][0]
+        with contextlib.closing(_open_db_ro(db_path)) as db:
+            arow = db.execute(
+                "SELECT account_id FROM attempts WHERE attempt_id=?", (attempt,)
+            ).fetchone()
+        assert arow is not None and arow[0] == provider_account_id
+
+        inbox = data / "inbox" / f"{attempt}.git"
+        ref = gitops.attempt_ref(attempt)
+        scope_meta, minfo, tracked, fast_sha = _wait_for_live_scope_or_candidate(
+            runner, attempt, db_path=db_path, data_dir=str(data), home=home,
+            canon=canon, inbox=inbox, ref=ref, timeout=scope_timeout,
+        )
+        if minfo is not None:
+            assert scope_meta["scoped"] is True
+            assert scope_meta["unit"] == f"sp-att-{attempt}.scope"
+            _assert_d201_mountinfo(
+                minfo, data_dir=str(data), home=home,
+                cwd=str(data / "workdirs" / attempt),
+                inbox=str(inbox),
+                ro_paths=d201_ro, rw_paths=d201_rw,
+            )
+        if on_candidate_scope_observed is not None:
+            assert minfo is not None, "D-201 mountinfo was not observed before releasing push"
+            on_candidate_scope_observed(attempt, str(data / "workdirs" / attempt))
+
+        sha = fast_sha or _wait_for_candidate_no_log(
+            cli, runner, attempt, canon=canon, inbox=inbox, db_path=db_path,
+            project="canary", timeout=candidate_timeout, poll=candidate_poll,
+        )
+        sub = cli("attempt", "submit", "--id", attempt, "--candidate", sha,
+                  "--idempotency-key", "canary-submission")
+        assert sub["submission_id"] == f"sub-{attempt}"
+        post_submit_slots = _read_slots_ro(db_path, attempt)
+        assert post_submit_slots["attempt_state"] == "submitted"
+        released_at_submit = post_submit_slots["slots_released"]
+
+        verification = cli("submission", "verify", "--attempt", attempt, "--project", "canary")
+        assert verification["problems"] == [], verification
+        assert len(verification["check_results"]) == 1
+        result_id = verification["check_results"][0]
+        with contextlib.closing(_open_db_ro(db_path)) as db:
+            row = db.execute(
+                "SELECT sha, exit_status FROM check_results WHERE result_id=?",
+                (result_id,),
+            ).fetchone()
+        assert row is not None and tuple(row) == (sha, 0)
+        verdict = cli(
+            "gate", "verdict", "--review-job", "canary-review",
+            "--gate", "task", "--project", "canary", "--subject", "canary-task-r1",
+            "--criteria-rev", "1", "--verdict", "PASS", "--candidate-sha", sha,
+            "--evidence", json.dumps({"AC-add": verification["check_results"]}),
+        )
+        assert verdict["verdict_id"]
+
+        with contextlib.closing(_open_db_ro(db_path)) as db:
+            snap_before = {
+                "sub": tuple(db.execute(
+                    "SELECT submission_id, candidate_sha, fence FROM submissions"
+                    " WHERE attempt_id=?", (attempt,),
+                ).fetchone()),
+                "task": tuple(db.execute(
+                    "SELECT status, active_fence FROM tasks"
+                    " WHERE task_id='canary-task' AND task_revision=1"
+                ).fetchone()),
+                "verdict": tuple(db.execute(
+                    "SELECT verdict_id, verdict, candidate_sha FROM verdicts"
+                    " WHERE verdict_id=?", (verdict["verdict_id"],),
+                ).fetchone()),
+                "total_attempts": db.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE project_id='canary'"
+                ).fetchone()[0],
+            }
+        assert snap_before["task"][0] == "approved"
+        assert snap_before["verdict"] == (verdict["verdict_id"], "PASS", sha)
+        assert snap_before["total_attempts"] == 1
+
+        if on_pre_stop is not None and not released_at_submit:
+            on_pre_stop(attempt, str(data / "workdirs" / attempt), runner, scope_meta)
+
+        if scope_meta.get("scoped"):
+            scope_meta, latest_tracked = _collect_scope_host_pids(
+                runner, attempt, scope_meta=scope_meta,
+            )
+            for pid, ident in latest_tracked.items():
+                tracked.setdefault(pid, ident)
+
+        handle = runner.handle_for(attempt)
+        handle_status = runner.inspect(handle).get("status") if handle else "gone"
+        pre_slots = _read_slots_ro(db_path, attempt)
+        pre_obs = (
+            _observe_scope(scope_meta.get("unit"), scope_meta.get("cgroup_fs"),
+                           tracked, query_systemd=True)
+            if (scope_meta.get("unit") or scope_meta.get("cgroup_fs"))
+            else {"process_or_scope_live": False, "unit_active": False, "cgroup_pids": []}
+        )
+        if (released_at_submit
+                or pre_slots["slots_released"]
+                or not pre_slots["all_slots_held"]
+                or handle_status != "running"
+                or not scope_meta.get("scoped")
+                or minfo is None
+                or not pre_obs["process_or_scope_live"]
+                or not pre_obs["unit_active"]
+                or not pre_obs["cgroup_pids"]):
+            pytest.fail(
+                f"early provider exit / missing live scope after pushing candidate {sha} "
+                f"(attempt={attempt}, unit={scope_meta.get('unit')}, "
+                f"mountinfo_observed={minfo is not None}, "
+                f"released_at_submit={released_at_submit}, "
+                f"slots_released={pre_slots['slots_released']}, "
+                f"runner_status={handle_status}, unit_active={pre_obs['unit_active']}, "
+                f"cgroup_pids={pre_obs['cgroup_pids']}): "
+                "W3 requires the same live provider scope to remain alive after "
+                "pushing candidate -> submit -> verify -> verdict until `attempt stop` "
+                "kills it and proves empty/gone before slot release; early exit is an "
+                "explicit limitation/fail and is never faked with a second attempt "
+                "(worker log not read for secrecy)."
+            )
+
+        assert_worker_running_no_log(
+            runner, attempt, db_path=db_path,
+            context="immediately before attempt stop on submitted/approved attempt",
+        )
+        boundary_obs = []
+        if monkeypatch is not None:
+            orig_release = scheduler.release_slots
+
+            def guarded_release(conn, aid):
+                if aid == attempt:
+                    obs = _observe_scope(scope_meta["unit"], scope_meta["cgroup_fs"], tracked)
+                    boundary_obs.append(obs)
+                    assert obs["all_tracked_dead"], f"process survived until release_slots: {obs}"
+                    assert obs["cgroup_pids"] == [], f"cgroup.procs non-empty at release_slots: {obs}"
+                    assert obs["cgroup_empty_or_gone"]
+                return orig_release(conn, aid)
+
+            monkeypatch.setattr(scheduler, "release_slots", guarded_release)
+
+        post_obs, post_slots = _run_stop_with_external_observer(
+            lambda: cli("attempt", "stop", "--id", attempt),
+            db_path=db_path, attempt_id=attempt,
+            unit=scope_meta["unit"], cgroup_fs=scope_meta["cgroup_fs"],
+            tracked_pids=tracked, require_cgroup_scope=True,
+            expected_attempt_state="submitted",
+        )
+        if monkeypatch is not None:
+            assert len(boundary_obs) == 1
+        assert runner.inspect(runner.handle_for(attempt))["status"] in _TERMINAL_STATUSES
+        assert post_obs["cgroup_empty_or_gone"] and post_obs["all_tracked_dead"]
+        assert post_obs["cgroup_pids"] == []
+        assert post_slots["slots_released"] is True
+        assert post_slots["acct_held"] == 0 and post_slots["worker_held"] == 0
+        assert post_slots["attempt_state"] == "submitted"
+        assert post_slots["worker_slots_free"] == 1
+
+        with contextlib.closing(_open_db_ro(db_path)) as db:
+            snap_after = {
+                "sub": tuple(db.execute(
+                    "SELECT submission_id, candidate_sha, fence FROM submissions"
+                    " WHERE attempt_id=?", (attempt,),
+                ).fetchone()),
+                "task": tuple(db.execute(
+                    "SELECT status, active_fence FROM tasks"
+                    " WHERE task_id='canary-task' AND task_revision=1"
+                ).fetchone()),
+                "verdict": tuple(db.execute(
+                    "SELECT verdict_id, verdict, candidate_sha FROM verdicts"
+                    " WHERE verdict_id=?", (verdict["verdict_id"],),
+                ).fetchone()),
+                "total_attempts": db.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE project_id='canary'"
+                ).fetchone()[0],
+            }
+        assert snap_after == snap_before
+
+        return {
+            "attempt": attempt,
+            "scope_unit": scope_meta["unit"],
+            "mountinfo_d201": minfo is not None,
+            "candidate_sha": sha,
+            "check_result_id": result_id,
+            "verdict_id": verdict["verdict_id"],
+            "pre_stop_pids": len(tracked),
+            "attempt_state_after_stop": post_slots["attempt_state"],
+            "total_attempts": snap_after["total_attempts"],
+        }
+    finally:
+        if attempt is not None:
+            try:
+                if not _read_slots_ro(db_path, attempt)["slots_released"]:
+                    cli("attempt", "stop", "--id", attempt)
+            except Exception:
+                pass
+            try:
+                handle = runner.handle_for(attempt)
+                if handle and runner.inspect(handle).get("status") not in _TERMINAL_STATUSES:
+                    runner.cancel(handle)
+            except Exception:
+                pass
+        _cleanup_scope_and_pids(scope_meta.get("cgroup_fs"), tracked)
 
 
 # ---------------------------------------------------------------------------
@@ -592,16 +1223,26 @@ def test_ac_s1_unit_d201_mount_policy(tmp_path):
     )
     pairs2 = [argv[i:i + 2] for i in range(len(argv) - 1)]
     triples = [argv[i:i + 3] for i in range(len(argv) - 2)]
-    assert argv[:10] == [
-        "/usr/bin/bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
-        "--dev", "/dev", "--proc", "/proc",
-    ]
-    assert ["--tmpfs", str(repos)] in pairs2
-    assert ["--tmpfs", str(home)] in pairs2
-    assert ["--remount-ro", str(home)] in pairs2
+    assert argv[0] == "/usr/bin/bwrap"
+    for tok2 in (["--tmpfs", "/tmp"], ["--dev", "/dev"], ["--proc", "/proc"],
+                 ["--tmpfs", str(repos)], ["--tmpfs", str(home)], ["--remount-ro", str(home)]):
+        assert tok2 in pairs2
+    assert ["--ro-bind", "/", "/"] in triples
     assert ["--ro-bind", ro[0], ro[0]] in triples
+    # Order invariants hold with or without M22-NS namespace flags (--unshare-pid/--unshare-ipc).
+    idx_root = triples.index(["--ro-bind", "/", "/"])
+    idx_repos = pairs2.index(["--tmpfs", str(repos)])
+    idx_home_mask = pairs2.index(["--tmpfs", str(home)])
+    idx_home_ro = pairs2.index(["--remount-ro", str(home)])
+    idx_ro = triples.index(["--ro-bind", ro[0], ro[0]])
+    assert idx_root < idx_repos < idx_ro
+    assert idx_root < idx_home_mask < idx_ro < idx_home_ro
     for rw_dir in (*rw, str(cwd), str(inbox)):
         assert ["--bind", rw_dir, rw_dir] in triples
+        idx_rw = triples.index(["--bind", rw_dir, rw_dir])
+        assert idx_home_mask < idx_rw
+        if rw_dir.startswith(str(home) + os.sep):
+            assert idx_rw < idx_home_ro
 
     # Mutation / pre-D-201 bug: ro devin/cli sorts deeper after rw ~/.local/share/devin.
     bad_ro = [os.path.join(str(home), ".local", "share", "devin", "cli")]
@@ -615,27 +1256,21 @@ def test_ac_s1_unit_d201_mount_policy(tmp_path):
 
 
 @pytest.mark.unit
-def test_ac_s1_unit_liveness_and_rate_limit_never_read_logs(env, monkeypatch):
-    """AC-S1 / M16-F3: live liveness and non-log rate-limit helpers never open
-    <data>/logs/*.log and distinguish structured quota evidence from uncertainty."""
+def test_ac_s1_unit_liveness_and_rate_limit_never_read_logs(env, tmp_path, monkeypatch):
+    """AC-S1 / M16-F3: live liveness, candidate wait, and non-log rate-limit
+    helpers never open <data>/logs/*.log or auth files, distinguish structured
+    quota evidence from uncertainty, and handle push-then-exit safely."""
+    home, _, rw = _setup_d201_home(tmp_path, monkeypatch)
+    auth_file = os.path.realpath(os.path.join(rw[0], "auth.json"))
+    with open(auth_file, "w") as f:
+        f.write('{"token": "AUTH_SECRET_TOKEN"}\n')
     log_dir = os.path.join(env.data_dir, "logs")
     os.makedirs(log_dir, exist_ok=True)
     secret_log = os.path.realpath(os.path.join(log_dir, "att-secret.log"))
     with open(secret_log, "w") as f:
         f.write("SECRET_LOG_TOKEN\nHTTP 429 Too Many Requests\n")
 
-    import builtins
-    real_open = builtins.open
-
-    def guarded_open(file, *args, **kwargs):
-        try:
-            if os.path.realpath(os.fspath(file)) == secret_log:
-                raise AssertionError("worker log file must never be opened")
-        except TypeError:
-            pass
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", guarded_open)
+    _install_no_secret_read_guard(monkeypatch, (secret_log, auth_file))
     make_account(env, "acct-log", grants=[("p1", "worker", "local")])
     make_task(env, "t-log", selector=exact("acct-log"), backend="local")
     env.conn.execute(
@@ -659,11 +1294,240 @@ def test_ac_s1_unit_liveness_and_rate_limit_never_read_logs(env, monkeypatch):
         assert_worker_running_no_log(StubRunner("exited", {"exit_code": 1}),
                                      "att-secret", db_path=db_path)
     assert "SECRET_LOG_TOKEN" not in str(exc.value)
+    assert "AUTH_SECRET_TOKEN" not in str(exc.value)
     assert "rate-limit status uncertain without logs" in str(exc.value)
+
+    # Structured handle quota and DB event quota skip without touching logs.
+    with pytest.raises(pytest.skip.Exception, match="runner-handle"):
+        assert_worker_running_no_log(
+            StubRunner("exited", {"error_class": "quota"}), "att-secret", db_path=db_path)
+
+    with tx(env.conn):
+        env.conn.execute(
+            "INSERT INTO events (kind, actor, project_id, attempt_id, payload, created_at)"
+            " VALUES ('attempt.failed', 'coordinator', 'p1', 'att-secret', ?, '1')",
+            (json.dumps({"detail": "HTTP 429 Too Many Requests"}),),
+        )
+    with pytest.raises(pytest.skip.Exception, match="event:attempt.failed"):
+        assert_worker_running_no_log(StubRunner("exited"), "att-secret", db_path=db_path)
 
     accounts.set_health(env.conn, "acct-log", "cooldown", cooldown_until=9999.0, now=1.0)
     with pytest.raises(pytest.skip.Exception, match="account-health"):
         assert_worker_running_no_log(StubRunner("exited"), "att-secret", db_path=db_path)
+
+    # Push-then-exit race: candidate ref present in inbox even though runner exited.
+    canon, head, seed = make_repo(tmp_path / "race-repo")
+    inbox_bare = tmp_path / "inbox.git"
+    subprocess.run(["git", "init", "--bare", str(inbox_bare)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", seed, "remote", "set-url", "origin", str(inbox_bare)],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", seed, "push", "origin",
+                    f"HEAD:{gitops.attempt_ref('att-secret')}"], check=True, capture_output=True)
+    sha = _wait_for_candidate_no_log(
+        lambda *a: {"attempts": [{"attempt_id": "att-secret"}]},
+        StubRunner("exited"), "att-secret", canon=canon, inbox=inbox_bare,
+        db_path=db_path, timeout=5.0, poll=0.01,
+    )
+    assert sha == head
+
+    # Subprocess secrecy guard blocks reading worker logs or auth files via child commands.
+    with pytest.raises(AssertionError, match="forbidden log path in subprocess"):
+        subprocess.run(["cat", secret_log], capture_output=True, text=True)
+    with pytest.raises(AssertionError, match="forbidden auth path in subprocess"):
+        subprocess.run(["cat", auth_file], capture_output=True, text=True)
+    with pytest.raises(AssertionError, match="forbidden secret/log command in subprocess"):
+        subprocess.run(f"head -n 1 {shlex.quote(secret_log)}", shell=True, capture_output=True)
+    with pytest.raises(AssertionError, match="forbidden auth path in subprocess"):
+        subprocess.run([sys.executable, "-c", f"open({auth_file!r}).read()"], capture_output=True)
+
+
+@pytest.mark.unit
+def test_ac_live_unit_single_provider_launch_budget_and_d201_contract(env, tmp_path):
+    """AC-LIVE / D-233 spend & stay-alive contract: enforces at most one provider
+    launch per test invocation, rejects provider stop-probes, and ensures the W3
+    task prompt instructs the provider to push candidate then remain alive until stopped."""
+    assert _is_provider_launcher("devin --model swe-2-1-high --print {packet}")
+    assert _is_provider_launcher("/home/u/.local/bin/devin --print {packet}")
+    assert not _is_provider_launcher(f"{_WORKER_PYTHON} -c 'print(1)'")
+
+    budget = _ProviderLaunchBudget(max_launches=1)
+    budget.claim_provider_launch("devin-canary", "devin --model swe-2-1-high --print {packet}")
+    with pytest.raises(AssertionError, match="provider launch budget exceeded"):
+        budget.claim_provider_launch("devin-canary-2", "devin --print {packet}")
+    budget.assert_non_provider_launcher(
+        "local-stub", f"{_WORKER_PYTHON} -c 'import time; time.sleep(1)'")
+    with pytest.raises(AssertionError, match="must not invoke a provider"):
+        budget.assert_non_provider_launcher("local-stub", "devin --print {packet}")
+
+    assert "push the candidate" in _W3_TASK_GOAL.lower()
+    assert "remain alive" in _W3_TASK_GOAL.lower()
+    assert "stops your attempt" in _W3_TASK_GOAL.lower()
+    prompt_text = scheduler._prompt({
+        "task_id": "canary-task", "task_revision": 1, "project_id": "canary",
+        "goal_revision": "G1", "milestone_revision": "M1", "role": "worker",
+        "outcome_id": "O1", "outcome": _W3_TASK_GOAL,
+        "base_sha": "0" * 40, "allowed_paths": ["canary.py", "tests/test_canary.py"],
+        "criterion_ids": ["AC-add"],
+        "candidate_ref": "refs/scopepilot/attempts/att-1/candidate",
+    })
+    assert _W3_TASK_GOAL in prompt_text
+
+
+@pytest.mark.unit
+def test_ac_live_unit_bound_check_and_verdict_fail_closed(env, tmp_path, monkeypatch):
+    """AC-LIVE / D-233 bound-check, verdict & T1 inbox-hook threats:
+    - _fetch_candidate_from_inbox passes -c core.hooksPath=/dev/null (planted hooks never run).
+    - Bad candidate fails SHA-bound check and blocks PASS verdict.
+    - Out-of-scope candidate rejects verification and blocks PASS verdict.
+    - Wrong candidate_sha or missing criterion evidence rejects PASS verdict; matching SHA passes.
+    """
+    if _BWRAP is None:
+        monkeypatch.setenv("SCOPEPILOT_VERIFIER_SANDBOX", "off")
+    canon, head, seed = make_repo(tmp_path / "repo")
+    inbox = tmp_path / "inbox.git"
+    subprocess.run(["git", "init", "--bare", str(inbox)], check=True, capture_output=True)
+
+    # T1: planted hooks in worker-writable inbox and isolated fetch target must never execute.
+    hook_canon, hook_head, hook_seed = make_repo(tmp_path / "hook-repo")
+    hook_inbox = tmp_path / "hook-inbox.git"
+    subprocess.run(["git", "init", "--bare", str(hook_inbox)], check=True, capture_output=True)
+    hook_ref = gitops.attempt_ref("att-hook")
+    subprocess.run(["git", "-C", hook_seed, "push", str(hook_inbox), f"HEAD:{hook_ref}"],
+                   check=True, capture_output=True)
+    hook_marker = tmp_path / "hook-ran"
+    for repo_dir in (hook_canon, str(hook_inbox)):
+        for hook_name in ("reference-transaction", "post-update", "pre-receive", "update"):
+            hook_path = os.path.join(repo_dir, "hooks", hook_name)
+            os.makedirs(os.path.dirname(hook_path), exist_ok=True)
+            with open(hook_path, "w") as f:
+                f.write(f"#!/bin/sh\ntouch {shlex.quote(str(hook_marker))}\nexit 1\n")
+            os.chmod(hook_path, 0o755)
+    assert _fetch_candidate_from_inbox(hook_canon, hook_inbox, hook_ref) == hook_head
+    assert not hook_marker.exists(), "planted hook executed despite core.hooksPath=/dev/null"
+
+    from scopepilot import verifier
+    scheduler.ensure_worker_slots(env.conn, 1)
+    make_account(env, "acct-w3", grants=[("p1", "worker", "fake")])
+    verifier.define_check(
+        env.conn, project_id="p1", check_id="pytest-canary", version=1,
+        argv=CANARY_CHECK, repo_path=canon, now=env.clock.now(),
+    )
+    make_task(
+        env, "canary-task", selector=exact("acct-w3"), backend="fake",
+        base_sha=head, allowed_paths=["canary.py", "tests/test_canary.py"],
+        checks=["pytest-canary@1"], criteria=["AC-add"],
+    )
+
+    def _run_attempt(files):
+        env.clock.advance(1)
+        [attempt_id] = scheduler.dispatch_pass(
+            env.conn, "p1", {"fake": env.runner}, now=env.clock.now(),
+        )["launched"]
+        subprocess.run(["git", "-C", seed, "checkout", "-B", f"br-{attempt_id}", head],
+                       check=True, capture_output=True)
+        for rel, content in files.items():
+            p = os.path.join(seed, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(content)
+        subprocess.run(["git", "-C", seed, "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", seed, "-c", "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-m", attempt_id], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", seed, "rev-parse", "HEAD"], text=True).strip()
+        ref = gitops.attempt_ref(attempt_id)
+        subprocess.run(["git", "-C", seed, "push", str(inbox), f"HEAD:{ref}"],
+                       check=True, capture_output=True)
+        assert _fetch_candidate_from_inbox(canon, inbox, ref) == sha
+        return attempt_id, sha
+
+    # 1. Failing check candidate
+    att_bad, bad_sha = _run_attempt({
+        "canary.py": "def add(a, b): return 5\n",
+        "tests/test_canary.py": "def test_add(): assert True\n",
+    })
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att_bad, candidate_sha=bad_sha,
+        idempotency_key="k-bad", now=env.clock.now(),
+    )
+    ver_bad = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=str(tmp_path / "wd"),
+        attempt_id=att_bad, now=env.clock.now(),
+    )
+    assert ver_bad["problems"] == ["check-failed:pytest-canary@1"]
+    row_bad = env.conn.execute(
+        "SELECT sha, exit_status FROM check_results WHERE result_id=?",
+        (ver_bad["check_results"][0],),
+    ).fetchone()
+    assert tuple(row_bad) == (bad_sha, 1)
+    with pytest.raises(Conflict, match="not awaiting verdict"):
+        gates.record_verdict(
+            env.conn, review_job_id="rj-1", gate="task", project_id="p1",
+            subject_revision="canary-task-r1", criteria_revision="1",
+            verdict="PASS", candidate_sha=bad_sha,
+            criterion_evidence={"AC-add": ver_bad["check_results"]}, now=env.clock.now(),
+        )
+
+    # 2. Out-of-scope candidate
+    att_oos, oos_sha = _run_attempt({
+        "canary.py": "def add(a, b): return a + b\n",
+        "extra.py": "x = 1\n",
+    })
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att_oos, candidate_sha=oos_sha,
+        idempotency_key="k-oos", now=env.clock.now(),
+    )
+    ver_oos = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=str(tmp_path / "wd"),
+        attempt_id=att_oos, now=env.clock.now(),
+    )
+    assert ver_oos["problems"] == ["out-of-scope:extra.py"]
+    assert ver_oos["check_results"] == []
+
+    # 3. Good candidate with SHA/evidence mismatch rejection followed by PASS verdict
+    att_good, good_sha = _run_attempt({
+        "canary.py": "def add(a, b): return a + b\n",
+        "tests/test_canary.py": "import canary\ndef test_add(): assert canary.add(2, 3) == 5\n",
+    })
+    scheduler.submit_candidate(
+        env.conn, attempt_id=att_good, candidate_sha=good_sha,
+        idempotency_key="k-good", now=env.clock.now(),
+    )
+    ver_good = gates.verify_submission(
+        env.conn, canonical_repo=canon, workdirs_dir=str(tmp_path / "wd"),
+        attempt_id=att_good, now=env.clock.now(),
+    )
+    assert ver_good["problems"] == []
+    assert len(ver_good["check_results"]) == 1
+    row_good = env.conn.execute(
+        "SELECT sha, exit_status FROM check_results WHERE result_id=?",
+        (ver_good["check_results"][0],),
+    ).fetchone()
+    assert tuple(row_good) == (good_sha, 0)
+
+    with pytest.raises(Conflict, match="verdict SHA does not match"):
+        gates.record_verdict(
+            env.conn, review_job_id="rj-2", gate="task", project_id="p1",
+            subject_revision="canary-task-r1", criteria_revision="1",
+            verdict="PASS", candidate_sha=bad_sha,
+            criterion_evidence={"AC-add": ver_good["check_results"]}, now=env.clock.now(),
+        )
+    with pytest.raises(Conflict, match="PASS lacks evidence"):
+        gates.record_verdict(
+            env.conn, review_job_id="rj-2", gate="task", project_id="p1",
+            subject_revision="canary-task-r1", criteria_revision="1",
+            verdict="PASS", candidate_sha=good_sha,
+            criterion_evidence={}, now=env.clock.now(),
+        )
+    vid = gates.record_verdict(
+        env.conn, review_job_id="rj-2", gate="task", project_id="p1",
+        subject_revision="canary-task-r1", criteria_revision="1",
+        verdict="PASS", candidate_sha=good_sha,
+        criterion_evidence={"AC-add": ver_good["check_results"]}, now=env.clock.now(),
+    )
+    assert vid
+    assert env.conn.execute(
+        "SELECT status FROM tasks WHERE task_id='canary-task' AND task_revision=1"
+    ).fetchone()[0] == "approved"
 
 
 @pytest.mark.unit
@@ -697,6 +1561,17 @@ def test_ac_s1_unit_scope_naming_and_release_ordering_guard():
     post_slots = {"slots_released": True, "attempt_state": "stopped"}
     _assert_stop_ordering(pre, pre_slots, good, post, post_slots, require_cgroup_scope=True)
 
+    post_slots_submitted = {"slots_released": True, "attempt_state": "submitted"}
+    _assert_stop_ordering(
+        pre, pre_slots, good, post, post_slots_submitted,
+        require_cgroup_scope=True, expected_attempt_state="submitted",
+    )
+    with pytest.raises(AssertionError):
+        _assert_stop_ordering(
+            pre, pre_slots, good, post, post_slots,
+            require_cgroup_scope=True, expected_attempt_state="submitted",
+        )
+
     bad = [{"ts_ns": 10, "process_or_scope_live": True, "cgroup_empty_or_gone": False, "slots_released": True}]
     with pytest.raises(AssertionError, match="slots released while scope"):
         _assert_stop_ordering(pre, pre_slots, bad, post, post_slots, require_cgroup_scope=True)
@@ -704,6 +1579,355 @@ def test_ac_s1_unit_scope_naming_and_release_ordering_guard():
     dead_pre = {"process_or_scope_live": False, "unit_active": False, "cgroup_pids": []}
     with pytest.raises(AssertionError, match="not alive before stop"):
         _assert_stop_ordering(dead_pre, pre_slots, good, post, post_slots, require_cgroup_scope=True)
+
+
+@pytest.mark.unit
+def test_ac_s1_unit_pre_submit_fence_and_same_submitted_attempt_stop(
+        env, tmp_path, monkeypatch, capsys):
+    """AC-S1 + M22-SUBMISSION-SCOPE unit test:
+    - Stopping before submit kills/cancels the running local attempt, releases
+      slots, bumps the fence, and makes subsequent submit_candidate fail with
+      FenceError (and verify_submission fail with NotFound).
+    - Submitting while a local worker is still running preserves state='submitted'
+      and HOLDS both account_slots and worker_slots so a queued task is blocked
+      on capacity, while submission verify and PASS gate verdict succeed.
+    - Calling CLI attempt stop on that SAME submitted/approved attempt cancels
+      the worker BEFORE release_slots, frees both slots, and preserves
+      attempts.state == 'submitted', submission receipt, SHA, verdict, fence,
+      and tasks.status == 'approved' (plus idempotent repeat stop).
+    """
+    from scopepilot.runners import FakeRunner
+
+    if _BWRAP is None:
+        monkeypatch.setenv("SCOPEPILOT_VERIFIER_SANDBOX", "off")
+
+    canon, head, seed = make_repo(tmp_path / "repo")
+    canon_dir = os.path.join(env.data_dir, "repos", "p1.git")
+    os.makedirs(os.path.dirname(canon_dir), exist_ok=True)
+    shutil.copytree(canon, canon_dir)
+
+    local_runner = FakeRunner(os.path.join(env.data_dir, "local-runner.json"))
+    events_order = []
+    orig_cancel = local_runner.cancel
+
+    def tracked_cancel(handle):
+        events_order.append(("cancel", handle))
+        return orig_cancel(handle)
+
+    monkeypatch.setattr(local_runner, "cancel", tracked_cancel)
+
+    def stop_runner_factory(state_path):
+        r = FakeRunner(state_path)
+        orig = r.cancel
+
+        def _spy_cancel(handle):
+            events_order.append(("cancel", handle))
+            return orig(handle)
+
+        r.cancel = _spy_cancel
+        return r
+
+    monkeypatch.setattr(scheduler, "LocalRunner", stop_runner_factory)
+
+    make_account(env, "acct-pre", grants=[("p1", "worker", "local")])
+    make_account(env, "acct-post", grants=[("p1", "worker", "local")])
+    verifier.define_check(
+        env.conn, project_id="p1", check_id="pytest-canary", version=1,
+        argv=CANARY_CHECK, repo_path=canon_dir, now=env.clock.now(),
+    )
+    make_task(
+        env, "t-pre", selector=exact("acct-pre"), backend="local",
+        base_sha=head, allowed_paths=["canary.py", "tests/test_canary.py"],
+        checks=["pytest-canary@1"], criteria=["AC-add"],
+    )
+
+    def _push_good(aid):
+        inbox = os.path.join(env.data_dir, "inbox", f"{aid}.git")
+        subprocess.run(["git", "init", "--bare", inbox], check=True, capture_output=True)
+        subprocess.run(["git", "-C", seed, "checkout", "-B", f"br-{aid}", head],
+                       check=True, capture_output=True)
+        (Path(seed) / "canary.py").write_text("def add(a, b): return a + b\n")
+        tests_dir = Path(seed) / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "test_canary.py").write_text(
+            "import canary\ndef test_add(): assert canary.add(2, 3) == 5\n"
+        )
+        subprocess.run(["git", "-C", seed, "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", seed, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-m", aid], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", seed, "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", seed, "push", inbox, f"HEAD:{gitops.attempt_ref(aid)}"],
+                       check=True, capture_output=True)
+        return sha
+
+    # 1. Stop BEFORE submit kills runner, releases slots, and blocks submission/verify.
+    [att_pre] = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": local_runner}, now=env.clock.now(),
+    )["launched"]
+    pre_sha = _push_good(att_pre)
+    assert local_runner.inspect(f"fake-{att_pre}")["status"] == "running"
+    capsys.readouterr()
+    assert cli_main(["--data-dir", env.data_dir, "attempt", "stop", "--id", att_pre]) == 0
+    stop_pre_out = json.loads(capsys.readouterr().out)
+    assert stop_pre_out == {"attempt_id": att_pre, "state": "stopped"}
+    assert events_order == [("cancel", f"fake-{att_pre}")]
+    assert attempt_row(env, att_pre)["state"] == "stopped"
+    assert local_runner.inspect(f"fake-{att_pre}")["status"] == "cancelled"
+    assert free_account_slots(env, "acct-pre") == 1
+    assert task_row(env, "t-pre")["status"] == "eligible"
+
+    with pytest.raises(FenceError, match="stopped"):
+        scheduler.submit_candidate(
+            env.conn, attempt_id=att_pre, candidate_sha=pre_sha,
+            idempotency_key="k-pre-after-stop", now=env.clock.now(),
+        )
+    with pytest.raises(NotFound, match="submitted attempt"):
+        gates.verify_submission(
+            env.conn, canonical_repo=canon_dir,
+            workdirs_dir=os.path.join(env.data_dir, "workdirs"),
+            attempt_id=att_pre, now=env.clock.now(),
+        )
+
+    env.conn.execute("UPDATE tasks SET status='closed' WHERE task_id='t-pre'")
+    events_order.clear()
+
+    # 2. Submit while running -> holds slots across verify & PASS verdict ->
+    #    attempt stop on that SAME submitted/approved attempt cancels BEFORE release.
+    scheduler.ensure_worker_slots(env.conn, 1)
+    make_task(
+        env, "t-post", selector=exact("acct-post"), backend="local",
+        base_sha=head, allowed_paths=["canary.py", "tests/test_canary.py"],
+        checks=["pytest-canary@1"], criteria=["AC-add"],
+    )
+    make_task(
+        env, "t-queued", selector=exact("acct-post"), backend="local",
+        base_sha=head, allowed_paths=["canary.py"],
+        checks=["pytest-canary@1"], criteria=["AC-add"],
+    )
+    env.clock.advance(1)
+    [att_post] = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": local_runner}, now=env.clock.now(),
+    )["launched"]
+    post_sha = _push_good(att_post)
+    assert local_runner.inspect(f"fake-{att_post}")["status"] == "running"
+
+    assert cli_main([
+        "--data-dir", env.data_dir, "attempt", "submit",
+        "--id", att_post, "--candidate", post_sha, "--idempotency-key", "k-post",
+    ]) == 0
+    capsys.readouterr()
+    assert attempt_row(env, att_post)["state"] == "submitted"
+    assert free_account_slots(env, "acct-post") == 0
+    assert local_runner.inspect(f"fake-{att_post}")["status"] == "running"
+
+    assert cli_main([
+        "--data-dir", env.data_dir, "submission", "verify",
+        "--attempt", att_post, "--project", "p1",
+    ]) == 0
+    ver_out = json.loads(capsys.readouterr().out)
+    assert ver_out["problems"] == [] and len(ver_out["check_results"]) == 1
+
+    assert cli_main([
+        "--data-dir", env.data_dir, "gate", "verdict",
+        "--review-job", "rj-post", "--gate", "task", "--project", "p1",
+        "--subject", "t-post-r1", "--criteria-rev", "1", "--verdict", "PASS",
+        "--candidate-sha", post_sha,
+        "--evidence", json.dumps({"AC-add": ver_out["check_results"]}),
+    ]) == 0
+    capsys.readouterr()
+    assert task_row(env, "t-post")["status"] == "approved"
+    assert free_account_slots(env, "acct-post") == 0
+
+    blocked = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": local_runner}, now=env.clock.now(),
+    )
+    assert blocked["launched"] == []
+    assert ("t-queued", "capacity-full") in blocked["waiting"]
+
+    sub_before = tuple(env.conn.execute(
+        "SELECT submission_id, candidate_sha, fence FROM submissions WHERE attempt_id=?",
+        (att_post,),
+    ).fetchone())
+    verdict_before = tuple(env.conn.execute(
+        "SELECT verdict_id, verdict, candidate_sha FROM verdicts WHERE subject_revision='t-post-r1'"
+    ).fetchone())
+    task_fence_before = task_row(env, "t-post")["active_fence"]
+
+    orig_release = scheduler.release_slots
+
+    def spy_release(conn, aid):
+        if aid == att_post:
+            assert local_runner.inspect(f"fake-{aid}")["status"] == "cancelled"
+            events_order.append(("release", aid))
+        return orig_release(conn, aid)
+
+    monkeypatch.setattr(scheduler, "release_slots", spy_release)
+    events_order.clear()
+
+    assert cli_main(["--data-dir", env.data_dir, "attempt", "stop", "--id", att_post]) == 0
+    stop_post_out = json.loads(capsys.readouterr().out)
+    assert stop_post_out == {"attempt_id": att_post, "state": "stopped"}
+    assert events_order == [("cancel", f"fake-{att_post}"), ("release", att_post)]
+    assert attempt_row(env, att_post)["state"] == "submitted"
+    assert attempt_row(env, att_post)["fence"] == sub_before[2]
+    assert local_runner.inspect(f"fake-{att_post}")["status"] == "cancelled"
+    assert free_account_slots(env, "acct-post") == 1
+    assert task_row(env, "t-post")["status"] == "approved"
+    assert task_row(env, "t-post")["active_fence"] == task_fence_before
+    assert tuple(env.conn.execute(
+        "SELECT submission_id, candidate_sha, fence FROM submissions WHERE attempt_id=?",
+        (att_post,),
+    ).fetchone()) == sub_before
+    assert tuple(env.conn.execute(
+        "SELECT verdict_id, verdict, candidate_sha FROM verdicts WHERE subject_revision='t-post-r1'"
+    ).fetchone()) == verdict_before
+
+    # Idempotent repeat stop does not cancel or release again.
+    events_order.clear()
+    assert cli_main(["--data-dir", env.data_dir, "attempt", "stop", "--id", att_post]) == 0
+    capsys.readouterr()
+    assert events_order == []
+    assert attempt_row(env, att_post)["state"] == "submitted"
+    assert task_row(env, "t-post")["status"] == "approved"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("exit_stage", ["before_submit", "after_verdict"])
+def test_ac_live_unit_w3_early_provider_exit_fails_closed(
+        tmp_path, monkeypatch, capsys, exit_stage):
+    """AC-LIVE / D-233 unit: if the single provider exits early after pushing
+    its candidate (either before attempt submit or between verdict and attempt
+    stop), _run_d233_w3_flow MUST fail explicitly as an early-exit limitation
+    without faking a second attempt or reading worker logs/auth files."""
+    from scopepilot.runners import FakeRunner
+    import scopepilot.cli as sp_cli
+    import scopepilot.runners as sp_runners
+
+    if _BWRAP is None:
+        monkeypatch.setenv("SCOPEPILOT_VERIFIER_SANDBOX", "off")
+
+    home, d201_ro, d201_rw = _setup_d201_home(tmp_path, monkeypatch)
+    auth_file = os.path.realpath(os.path.join(d201_rw[0], "auth.json"))
+    with open(auth_file, "w") as f:
+        f.write('{"token": "UNIT_AUTH_SECRET"}\n')
+
+    data = tmp_path / "data"
+    _install_no_secret_read_guard(monkeypatch, [data / "logs", *d201_rw])
+    capsys.readouterr()
+
+    state_holder = {"runner": None, "attempt": None, "verdict_seen": False}
+
+    class UnitEarlyExitRunner(FakeRunner):
+        def start(self, packet):
+            handle = super().start(packet)
+            attempt_id = packet["attempt_id"]
+            state_holder["attempt"] = attempt_id
+            inbox = packet["inbox"]
+            os.makedirs(inbox, exist_ok=True)
+            if not os.path.exists(os.path.join(inbox, "HEAD")):
+                subprocess.run(["git", "init", "--bare", inbox], check=True, capture_output=True)
+            work_seed = str(tmp_path / f"push-{attempt_id}")
+            subprocess.run(["git", "clone", str(data / "repos" / "canary.git"), work_seed],
+                           check=True, capture_output=True)
+            (Path(work_seed) / "canary.py").write_text("def add(a, b): return a + b\n")
+            (Path(work_seed) / "tests").mkdir(exist_ok=True)
+            (Path(work_seed) / "tests" / "test_canary.py").write_text(
+                "import canary\ndef test_add(): assert canary.add(2, 3) == 5\n"
+            )
+            subprocess.run(["git", "-C", work_seed, "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", work_seed, "-c", "user.name=P", "-c", "user.email=p@p",
+                            "commit", "-m", "cand"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", work_seed, "push", inbox,
+                            f"HEAD:{packet['candidate_ref']}"], check=True, capture_output=True)
+            if exit_stage == "before_submit":
+                state = self._load()
+                state["handles"][handle]["status"] = "exited"
+                self._save(state)
+            return handle
+
+        def inspect(self, handle):
+            if exit_stage == "after_verdict" and state_holder["verdict_seen"]:
+                state = self._load()
+                if handle in state["handles"]:
+                    state["handles"][handle]["status"] = "exited"
+                    self._save(state)
+            return super().inspect(handle)
+
+    runner_instance = UnitEarlyExitRunner(str(data / "local-runner.json"))
+    state_holder["runner"] = runner_instance
+    monkeypatch.setattr(sys.modules[__name__], "LocalRunner", lambda p: runner_instance)
+    monkeypatch.setattr(sp_runners, "LocalRunner", lambda p: runner_instance)
+    monkeypatch.setattr(scheduler, "LocalRunner", lambda p: runner_instance)
+    monkeypatch.setattr(sp_cli, "_all_runners",
+                        lambda args: {"fake": runner_instance, "local": runner_instance})
+
+    if exit_stage == "after_verdict":
+        def _fake_wait_scope(r, aid, **kw):
+            minfo = {
+                "/": ("ext4", True),
+                os.path.realpath(os.path.join(str(data), "repos")): ("tmpfs", False),
+                os.path.realpath(str(home)): ("tmpfs", True),
+                os.path.realpath(os.path.join(str(data), "workdirs", aid)): ("ext4", False),
+                os.path.realpath(os.path.join(str(data), "inbox", f"{aid}.git")): ("ext4", False),
+            }
+            for p in d201_ro:
+                minfo[os.path.realpath(p)] = ("ext4", True)
+            for p in d201_rw:
+                minfo[os.path.realpath(p)] = ("ext4", False)
+            return (
+                {"attempt_id": aid, "unit": f"sp-att-{aid}.scope",
+                 "cgroup_fs": None, "scoped": True},
+                minfo, {999999: ("boot", "1")}, None,
+            )
+
+        monkeypatch.setattr(
+            sys.modules[__name__], "_wait_for_live_scope_or_candidate", _fake_wait_scope,
+        )
+        monkeypatch.setattr(
+            sys.modules[__name__],
+            "_collect_scope_host_pids",
+            lambda r, aid, **kw: (kw["scope_meta"], {999999: ("boot", "1")}),
+        )
+        monkeypatch.setattr(
+            sys.modules[__name__],
+            "_observe_scope",
+            lambda unit, cg_fs, tracked=(), **kw: {
+                "ts_ns": time.monotonic_ns(),
+                "unit_active": not state_holder["verdict_seen"],
+                "unit_gone": state_holder["verdict_seen"],
+                "cgroup_pids": [] if state_holder["verdict_seen"] else [999999],
+                "cgroup_empty_or_gone": state_holder["verdict_seen"],
+                "tracked_states": {},
+                "all_tracked_dead": state_holder["verdict_seen"],
+                "process_or_scope_live": not state_holder["verdict_seen"],
+            },
+        )
+
+    def cli(*args):
+        rc = cli_main(["--data-dir", str(data), *args])
+        captured = capsys.readouterr()
+        assert rc == 0, f"{args}: rc={rc}\n{captured.err}\n{captured.out}"
+        if args[:2] == ("gate", "verdict"):
+            state_holder["verdict_seen"] = True
+        return json.loads(captured.out)
+
+    with pytest.raises(pytest.fail.Exception, match="early provider exit"):
+        _run_d233_w3_flow(
+            data=data, seed=tmp_path / "seed", cli=cli,
+            d201_ro=d201_ro, d201_rw=d201_rw, home=str(home),
+            provider_account_id="devin-canary", provider_name="cognition",
+            harness="devin",
+            provider_launcher="devin --model swe-2-1-high --print {packet}",
+            is_provider_run=True, candidate_timeout=5.0, candidate_poll=0.01,
+            scope_timeout=5.0,
+        )
+
+    db_path = str(next(data.glob("*.db")))
+    with contextlib.closing(_open_db_ro(db_path)) as db:
+        total_attempts = db.execute("SELECT COUNT(*) FROM attempts WHERE project_id='canary'").fetchone()[0]
+        verdicts = db.execute("SELECT verdict FROM verdicts WHERE project_id='canary'").fetchall()
+    assert total_attempts == 1
+    assert [v[0] for v in verdicts] == ["PASS"]
 
 
 # ---------------------------------------------------------------------------
@@ -831,18 +2055,13 @@ time.sleep(300)
 
     tracked, scope_meta = {}, {}
     try:
-        assert _wait_for_path(os.path.join(workdir, "worker.pid"), timeout=15)
-        assert _wait_for_path(os.path.join(workdir, "grandchild.pid"), timeout=15)
-        sup_pid = runner.inspect(handle)["pid"]
-        with open(os.path.join(workdir, "worker.pid")) as f:
-            worker_pid = int(f.read())
-        with open(os.path.join(workdir, "grandchild.pid")) as f:
-            grandchild_pid = int(f.read())
-        for pid in (sup_pid, worker_pid, grandchild_pid, *_descendant_pids(sup_pid)):
-            if (st := _proc_stat(pid)) and st["state"] != "Z":
-                tracked[pid] = st["identity"]
+        worker_ns_pid = _wait_int_file(os.path.join(workdir, "worker.pid"), timeout=15)
+        grandchild_ns_pid = _wait_int_file(os.path.join(workdir, "grandchild.pid"), timeout=15)
+        scope_meta, tracked, _ = _verify_ns_pids_in_host_pool(
+            runner, attempt_id, (worker_ns_pid, grandchild_ns_pid), handle=handle,
+        )
 
-        _, minfo = _find_sandboxed_mountinfo([worker_pid], data_dir=env.data_dir, home=str(home))
+        _, minfo = _find_sandboxed_mountinfo(list(tracked), data_dir=env.data_dir, home=str(home))
         assert minfo is not None
         _assert_d201_mountinfo(
             minfo, data_dir=env.data_dir, home=str(home), cwd=workdir,
@@ -850,7 +2069,6 @@ time.sleep(300)
             ro_paths=[*ro, str(tools)], rw_paths=rw,
         )
 
-        scope_meta = _resolve_scope(runner, attempt_id, handle=handle)
         assert_worker_running_no_log(runner, attempt_id, db_path=db_path)
 
         orig_release = scheduler.release_slots
@@ -993,19 +2211,241 @@ time.sleep(300)
 
 
 # ---------------------------------------------------------------------------
-# Single Live Canary (D-201 + M22 AC-S1 + AC-LIVE) — NEVER run by workers
+# D-233 Full W3 Flow Integration (non-live, real bwrap + systemd scope)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.integration
+@pytest.mark.skipif(_BWRAP is None or _SYSTEMD_RUN is None or _SYSTEMCTL is None,
+                    reason="requires bwrap and systemd-run user scopes")
+def test_ac_live_integration_w3_full_flow_candidate_submit_verify_verdict_and_scope_stop(
+        tmp_path, monkeypatch, capsys):
+    """AC-LIVE / D-233 / M22-F1 / M22-SUBMISSION-SCOPE non-live integration:
+    runs the restored single-attempt W3 flow in real bwrap + systemd-run user
+    scopes with a non-provider stay-alive double-forking local stub:
+    D-201 enrollment -> live scope & mountinfo check -> inbox candidate ->
+    hooksPath=/dev/null fetch -> submit (slots HELD while scope live!) ->
+    SHA-bound trusted check -> PASS verdict -> attempt stop on THAT SAME
+    submitted/approved attempt proving sp-att-<id>.scope empty/gone and both
+    worker + double-forked SIGTERM-ignoring grandchild dead BEFORE release_slots
+    while preserving receipt, SHA, verdict, fence, and approved task status ->
+    idempotent repeat stop, staging promotion, and freed-slot dispatch; all
+    while proving zero reads of worker logs or auth files."""
+    probe = subprocess.run([_SYSTEMD_RUN, "--user", "--scope", "--quiet",
+                            "--unit", f"sp-att-w3probe-{os.getpid()}", "--", "/bin/true"],
+                           capture_output=True, text=True, timeout=10)
+    if probe.returncode != 0:
+        pytest.skip("systemd-run --user --scope unavailable")
+
+    home, d201_ro, d201_rw = _setup_d201_home(tmp_path, monkeypatch)
+    auth_file = os.path.realpath(os.path.join(d201_rw[0], "auth.json"))
+    with open(auth_file, "w") as f:
+        f.write('{"token": "DO_NOT_READ_AUTH"}\n')
+
+    data = tmp_path / "data"
+    real_open = _install_no_secret_read_guard(monkeypatch, [data / "logs", *d201_rw])
+    capsys.readouterr()
+
+    def cli(*args):
+        rc = cli_main(["--data-dir", str(data), *args])
+        captured = capsys.readouterr()
+        assert rc == 0, f"{args}: rc={rc}\n{captured.err}\n{captured.out}"
+        return json.loads(captured.out)
+
+    stub_code = (
+        "import json, os, signal, subprocess, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pkt = json.loads(os.environ['SCOPEPILOT_PACKET'])\n"
+        "with open('canary.py', 'w') as f: f.write('def add(a, b): return a + b\\n')\n"
+        "os.makedirs('tests', exist_ok=True)\n"
+        "with open('tests/test_canary.py', 'w') as f:\n"
+        "    f.write('import canary\\ndef test_add(): assert canary.add(2, 3) == 5\\n')\n"
+        "subprocess.run(['git', 'add', 'canary.py', 'tests/test_canary.py'], check=True)\n"
+        "subprocess.run(['git', '-c', 'user.name=Canary', '-c', 'user.email=canary@example.invalid',\n"
+        "                'commit', '-m', 'canary'], check=True)\n"
+        "dl = time.monotonic() + 15.0\n"
+        "while not os.path.exists('.proceed') and time.monotonic() < dl:\n"
+        "    time.sleep(0.02)\n"
+        "subprocess.run(['git', 'push', 'origin', f\"HEAD:{pkt['candidate_ref']}\"], check=True)\n"
+        "p1 = os.fork()\n"
+        "if p1 == 0:\n"
+        "    os.setsid()\n"
+        "    p2 = os.fork()\n"
+        "    if p2 == 0:\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "        with open('grandchild.pid', 'w') as f: f.write(str(os.getpid()))\n"
+        "        time.sleep(300)\n"
+        "        os._exit(0)\n"
+        "    os._exit(0)\n"
+        "os.waitpid(p1, 0)\n"
+        "with open('worker.pid', 'w') as f: f.write(str(os.getpid()))\n"
+        "time.sleep(300)\n"
+    )
+    stub_launcher = f"{_WORKER_PYTHON} -c {shlex.quote(stub_code)}"
+
+    observed_scopes = []
+    mapped_pre_stop = {}
+
+    def release_stub_push(aid, workdir):
+        observed_scopes.append(aid)
+        with real_open(os.path.join(workdir, ".proceed"), "w") as f:
+            f.write("go\n")
+
+    def verify_double_fork_pre_stop(aid, workdir, runner, scope_meta):
+        worker_ns_pid = _wait_int_file(os.path.join(workdir, "worker.pid"), timeout=15)
+        grandchild_ns_pid = _wait_int_file(os.path.join(workdir, "grandchild.pid"), timeout=15)
+        _, mapped, ns_map = _verify_ns_pids_in_host_pool(
+            runner, aid, (worker_ns_pid, grandchild_ns_pid), scope_meta=scope_meta,
+        )
+        mapped_pre_stop[aid] = (mapped, ns_map)
+
+    summary = _run_d233_w3_flow(
+        data=data, seed=tmp_path / "seed", cli=cli,
+        d201_ro=d201_ro, d201_rw=d201_rw, home=str(home),
+        provider_account_id="stub-canary", provider_name="local",
+        harness="local", provider_launcher=stub_launcher,
+        is_provider_run=False, candidate_timeout=20.0, candidate_poll=0.05,
+        scope_timeout=15.0, on_candidate_scope_observed=release_stub_push,
+        on_pre_stop=verify_double_fork_pre_stop, monkeypatch=monkeypatch,
+    )
+    assert observed_scopes == [summary["attempt"]]
+    assert summary["attempt"] in mapped_pre_stop
+    assert summary["mountinfo_d201"] is True
+    assert summary["scope_unit"] == f"sp-att-{summary['attempt']}.scope"
+    assert summary["pre_stop_pids"] >= 3
+    assert summary["attempt_state_after_stop"] == "submitted"
+    assert summary["total_attempts"] == 1
+
+    # Idempotent repeat attempt stop preserves submitted/approved artifacts.
+    assert cli("attempt", "stop", "--id", summary["attempt"]) == {
+        "attempt_id": summary["attempt"], "state": "stopped",
+    }
+    conn = connect(str(data))
+    try:
+        assert conn.execute(
+            "SELECT status FROM tasks WHERE task_id='canary-task' AND task_revision=1"
+        ).fetchone()[0] == "approved"
+        assert conn.execute(
+            "SELECT state FROM attempts WHERE attempt_id=?", (summary["attempt"],)
+        ).fetchone()[0] == "submitted"
+        staged = promotion.integrate(
+            conn, canon=str(data / "repos" / "canary.git"),
+            workdirs_dir=str(data / "workdirs"),
+            project_id="canary", task_id="canary-task", task_revision=1, now=1.0,
+        )
+        assert staged == summary["candidate_sha"]
+    finally:
+        conn.close()
+
+    # Freed slot accepts a subsequent task cleanly via CLI.
+    cli("task", "add", "--id", "canary-followup", "--project", "canary",
+        "--goal-rev", "G1", "--milestone-rev", "M2", "--outcome-id", "O2",
+        "--role", "worker", "--backend", "local", "--selector",
+        json.dumps({"mode": "exact", "id": "stub-canary"}), "--base-sha", staged,
+        "--allowed-paths", json.dumps(["canary.py"]),
+        "--checks", '["pytest-canary@1"]', "--criteria", '["AC-add"]')
+    cli("plan", "approve", "--project", "canary", "--milestone-rev", "M2")
+    followup = cli("run", "start", "--project", "canary", "--worker-slots", "1")
+    assert len(followup["launched"]) == 1, followup
+    next_att = followup["launched"][0]
+    try:
+        assert next_att != summary["attempt"]
+    finally:
+        cli("attempt", "stop", "--id", next_att)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(_BWRAP is None or _SYSTEMD_RUN is None or _SYSTEMCTL is None,
+                    reason="requires bwrap and systemd-run user scopes")
+def test_ac_live_integration_w3_early_provider_exit_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    """AC-LIVE / D-233 real bwrap + systemd-run integration: if a worker pushes
+    its candidate and exits early instead of remaining alive until stopped,
+    _run_d233_w3_flow runs submit -> SHA-bound check -> verdict and then fails
+    explicitly as an early-exit limitation without faking a second attempt or
+    reading worker logs/auth files."""
+    probe = subprocess.run([_SYSTEMD_RUN, "--user", "--scope", "--quiet",
+                            "--unit", f"sp-att-earlyprobe-{os.getpid()}", "--", "/bin/true"],
+                           capture_output=True, text=True, timeout=10)
+    if probe.returncode != 0:
+        pytest.skip("systemd-run --user --scope unavailable")
+
+    home, d201_ro, d201_rw = _setup_d201_home(tmp_path, monkeypatch)
+    auth_file = os.path.realpath(os.path.join(d201_rw[0], "auth.json"))
+    with open(auth_file, "w") as f:
+        f.write('{"token": "DO_NOT_READ_AUTH"}\n')
+
+    data = tmp_path / "data"
+    real_open = _install_no_secret_read_guard(monkeypatch, [data / "logs", *d201_rw])
+    capsys.readouterr()
+
+    def cli(*args):
+        rc = cli_main(["--data-dir", str(data), *args])
+        captured = capsys.readouterr()
+        assert rc == 0, f"{args}: rc={rc}\n{captured.err}\n{captured.out}"
+        return json.loads(captured.out)
+
+    early_exit_code = (
+        "import json, os, subprocess, time\n"
+        "pkt = json.loads(os.environ['SCOPEPILOT_PACKET'])\n"
+        "with open('canary.py', 'w') as f: f.write('def add(a, b): return a + b\\n')\n"
+        "os.makedirs('tests', exist_ok=True)\n"
+        "with open('tests/test_canary.py', 'w') as f:\n"
+        "    f.write('import canary\\ndef test_add(): assert canary.add(2, 3) == 5\\n')\n"
+        "subprocess.run(['git', 'add', 'canary.py', 'tests/test_canary.py'], check=True)\n"
+        "subprocess.run(['git', '-c', 'user.name=Canary', '-c', 'user.email=canary@example.invalid',\n"
+        "                'commit', '-m', 'canary'], check=True)\n"
+        "dl = time.monotonic() + 15.0\n"
+        "while not os.path.exists('.proceed') and time.monotonic() < dl:\n"
+        "    time.sleep(0.02)\n"
+        "subprocess.run(['git', 'push', 'origin', f\"HEAD:{pkt['candidate_ref']}\"], check=True)\n"
+    )
+    stub_launcher = f"{_WORKER_PYTHON} -c {shlex.quote(early_exit_code)}"
+    observed = []
+
+    def release_push(aid, workdir):
+        observed.append(aid)
+        with real_open(os.path.join(workdir, ".proceed"), "w") as f:
+            f.write("go\n")
+
+    with pytest.raises(pytest.fail.Exception, match="early provider exit"):
+        _run_d233_w3_flow(
+            data=data, seed=tmp_path / "seed", cli=cli,
+            d201_ro=d201_ro, d201_rw=d201_rw, home=str(home),
+            provider_account_id="early-exit-stub", provider_name="local",
+            harness="local", provider_launcher=stub_launcher,
+            is_provider_run=False, candidate_timeout=20.0, candidate_poll=0.05,
+            scope_timeout=15.0, on_candidate_scope_observed=release_push,
+            monkeypatch=monkeypatch,
+        )
+
+    assert len(observed) == 1
+    db_path = str(next(data.glob("*.db")))
+    with contextlib.closing(_open_db_ro(db_path)) as db:
+        total_attempts = db.execute("SELECT COUNT(*) FROM attempts WHERE project_id='canary'").fetchone()[0]
+        verdicts = db.execute("SELECT verdict FROM verdicts WHERE project_id='canary'").fetchall()
+    assert total_attempts == 1
+    assert [v[0] for v in verdicts] == ["PASS"]
+
+
+# ---------------------------------------------------------------------------
+# Single Live Canary (D-201 + D-233 + M22 AC-S1 + AC-LIVE) — NEVER run by workers
 # ---------------------------------------------------------------------------
 
 @pytest.mark.live
 @pytest.mark.skipif(os.environ.get("SCOPEPILOT_LIVE_WORKER") != "1",
                     reason="set SCOPEPILOT_LIVE_WORKER=1 to run the real worker")
-def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
-    """Single final-commit live canary (D-201 + D-228 + M22 AC-S1):
-    launches `run start` once, waits for a live D-201 sandboxed worker inside
-    its transient cgroup scope, calls `attempt stop`, and proves the scope
-    empty/gone and captured PIDs dead before slot release without reading logs."""
+def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path, monkeypatch):
+    """Single final-commit live canary (D-201 + D-228 + D-233 + M22-SUBMISSION-SCOPE + M22-F1):
+    at most one provider launch (devin swe-2-1-high, D-201 mounts) instructed to
+    push the candidate then remain alive until stopped: verifies D-201 mounts &
+    transient scope while running, waits log-free for candidate, submits (slots
+    held), runs SHA-bound trusted check and records PASS verdict, then calls
+    attempt stop on THAT SAME live provider attempt and proves sp-att-<id>.scope
+    empty/gone before slot release (or fails explicitly on early provider exit),
+    without reading logs or auth files."""
     data = tmp_path / "data"
     d201_ro, d201_rw = _d201_paths()
+    _install_no_secret_read_guard(monkeypatch, [data / "logs", *d201_rw])
 
     def cli(*args):
         proc = subprocess.run([sys.executable, "-m", "scopepilot", "--data-dir",
@@ -1013,77 +2453,24 @@ def test_ac_w3_real_local_worker_candidate_and_trusted_check(tmp_path):
         assert proc.returncode == 0, f"{args}: {proc.stderr}\n{proc.stdout}"
         return json.loads(proc.stdout)
 
-    goal = ("Add canary.py containing def add(a, b) that returns a + b, "
-            "and tests/test_canary.py with pytest tests for add. "
-            "Only change those two files, commit them, then push the candidate.")
-    cli("project", "create", "--id", "canary", "--owner", "operator",
-        "--goal-rev", "G1", "--outcome", goal)
-    canon, seed = data / "repos" / "canary.git", tmp_path / "seed"
-    subprocess.run(["git", "clone", str(canon), str(seed)], check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=Canary", "-c", "user.email=canary@example.invalid",
-                    "commit", "--allow-empty", "-m", "base"], cwd=seed, check=True, capture_output=True)
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
-    subprocess.run(["git", "fetch", str(seed), "HEAD:refs/heads/staging"], cwd=canon,
-                   check=True, capture_output=True)
-    cli("account", "enroll", "--id", "devin-canary", "--alias", "devin-canary",
-        "--provider", "cognition", "--harness", "devin", "--owner", "operator",
-        "--grant", "canary:worker:local", "--launcher",
-        "devin --model swe-2-1-high --permission-mode dangerous --respect-workspace-trust false --print {packet}",
-        "--sandbox-ro", d201_ro[0],
-        *[arg for p in d201_rw for arg in ("--sandbox-rw", p)])
-    cli("account", "verify", "--id", "devin-canary", "--assurance", "operator-attested")
-    cli("check", "define", "--id", "pytest-canary", "--project", "canary",
-        "--argv", json.dumps(CANARY_CHECK))
-    cli("task", "add", "--id", "canary-task", "--project", "canary",
-        "--goal-rev", "G1", "--milestone-rev", "M1", "--outcome-id", "O1",
-        "--role", "worker", "--backend", "local", "--selector",
-        json.dumps({"mode": "exact", "id": "devin-canary"}), "--base-sha", base,
-        "--allowed-paths", json.dumps(["canary.py", "tests/test_canary.py"]),
-        "--checks", '["pytest-canary@1"]', "--criteria", '["AC-add"]')
-    cli("plan", "approve", "--project", "canary", "--milestone-rev", "M1")
-
-    db_path = str(next(data.glob("*.db")))
-    runner = LocalRunner(str(data / "local-runner.json"))
-    attempt = None
-    scope_meta, tracked = {}, {}
-    try:
-        launch = cli("run", "start", "--project", "canary", "--worker-slots", "1")
-        assert len(launch["launched"]) == 1, launch
-        attempt = launch["launched"][0]
-
-        home = os.path.expanduser("~")
-        scope_meta, minfo, tracked = _wait_live_worker_in_scope(
-            runner, attempt, db_path=db_path, data_dir=str(data), home=home, timeout=45)
-        _assert_d201_mountinfo(
-            minfo, data_dir=str(data), home=home,
-            cwd=str(data / "workdirs" / attempt),
-            inbox=str(data / "inbox" / f"{attempt}.git"),
-            ro_paths=d201_ro, rw_paths=d201_rw,
-        )
-        with contextlib.closing(_open_db_ro(db_path)) as db:
-            acc = db.execute(
-                "SELECT sandbox_ro_paths, sandbox_rw_paths FROM accounts WHERE account_id='devin-canary'"
-            ).fetchone()
-        assert json.loads(acc[0]) == d201_ro and json.loads(acc[1]) == d201_rw
-
-        assert_worker_running_no_log(runner, attempt, db_path=db_path,
-                                     context="immediately before attempt stop")
-        post_obs, post_slots = _run_stop_with_external_observer(
-            lambda: cli("attempt", "stop", "--id", attempt),
-            db_path=db_path, attempt_id=attempt,
-            unit=scope_meta["unit"], cgroup_fs=scope_meta["cgroup_fs"],
-            tracked_pids=tracked, require_cgroup_scope=True,
-        )
-        assert runner.inspect(runner.handle_for(attempt))["status"] in _TERMINAL_STATUSES
-        assert post_obs["cgroup_empty_or_gone"] and post_obs["all_tracked_dead"]
-        assert post_slots["worker_slots_free"] == 1
-        print(f"attempt={attempt} scope_unit={scope_meta['unit']} pre_stop_pids={len(tracked)} "
-              f"mountinfo_d201=True scope_empty_before_slot_release=True slots_free=1")
-    finally:
-        if attempt is not None:
-            try:
-                if not _read_slots_ro(db_path, attempt)["slots_released"]:
-                    cli("attempt", "stop", "--id", attempt)
-            except Exception:
-                pass
-        _cleanup_scope_and_pids(scope_meta.get("cgroup_fs"), tracked)
+    summary = _run_d233_w3_flow(
+        data=data, seed=tmp_path / "seed", cli=cli,
+        d201_ro=d201_ro, d201_rw=d201_rw, home=os.path.expanduser("~"),
+        provider_account_id="devin-canary", provider_name="cognition",
+        harness="devin",
+        provider_launcher="devin --model swe-2-1-high --permission-mode dangerous --respect-workspace-trust false --print {packet}",
+        is_provider_run=True, candidate_timeout=1200.0, candidate_poll=5.0,
+        scope_timeout=45.0,
+    )
+    assert summary["mountinfo_d201"] is True
+    assert summary["total_attempts"] == 1
+    assert summary["attempt_state_after_stop"] == "submitted"
+    print(
+        f"attempt={summary['attempt']} scope_unit={summary['scope_unit']} "
+        f"candidate={summary['candidate_sha']} trusted_check=passed "
+        f"verdict={summary['verdict_id']} "
+        f"pre_stop_pids={summary['pre_stop_pids']} "
+        f"mountinfo_d201={summary['mountinfo_d201']} "
+        f"attempt_state_after_stop={summary['attempt_state_after_stop']} "
+        f"same_attempt_stop_empty_before_slot_release=True slots_free=1"
+    )

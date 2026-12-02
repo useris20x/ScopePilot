@@ -1,6 +1,7 @@
 """M22 AC-L1/AC-C3: recovery of pre-cgroup local worker rows."""
 
 import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -11,14 +12,15 @@ import time
 
 import pytest
 
-from scopepilot import accounts, gitops, scheduler
+from scopepilot import accounts, gitops, handoff, scheduler
 from scopepilot.cli import main as cli_main
 from scopepilot.db import tx
+from scopepilot.errors import Conflict
 from scopepilot.runners import (LocalRunner, _ProcTable, _owned_pid,
                                 _proc_identity, _read_process_info)
 
 from helpers import (attempt_row, exact, free_account_slots, make_account,
-                     make_task, task_row)
+                     make_task, pool, task_row)
 
 
 def _wait_for(path, timeout=10):
@@ -878,45 +880,79 @@ def test_ac_l1_integration_malformed_runner_state_fails_closed(env):
         (aid, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 0
 
 
+def _seed_running_successor(env, attempt_id, account_id, task_id, *,
+                            slot_ordinal=0, worker_ordinal=0):
+    now = str(env.clock.now())
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id,"
+        " task_revision, role, backend, account_id, state, fence,"
+        " external_handle, runner, created_at, updated_at)"
+        " VALUES (?, 'p1', ?, 1, 'worker', 'local', ?, 'running', 999,"
+        " ?, 'local', ?, ?)",
+        (attempt_id, task_id, account_id, f"local-{attempt_id}", now, now))
+    env.conn.execute(
+        "UPDATE account_slots SET attempt_id=?"
+        " WHERE account_id=? AND ordinal=?",
+        (attempt_id, account_id, slot_ordinal))
+    if worker_ordinal is not None:
+        env.conn.execute(
+            "UPDATE worker_slots SET attempt_id=? WHERE ordinal=?",
+            (attempt_id, worker_ordinal))
+
+
+class _LaunchStubRunner:
+    name = "local"
+
+    def __init__(self, state_path):
+        self.state_path = state_path
+        self.started = []
+
+    def start(self, packet):
+        self.started.append(packet["attempt_id"])
+        return f"local-{packet['attempt_id']}"
+
+    def handle_for(self, attempt_id):
+        return None
+
+
 @pytest.mark.integration
 def test_ac_l1_integration_occupied_successor_slots_are_not_clobbered(
         env, tmp_path):
-    """AC-L1: quarantine never steals a live successor's slot rows. When
-    capacity is already occupied the legacy hold stays pending instead of
-    clobbering the successor."""
+    """AC-L1 / D-233 M22-F2: when a live legacy attempt cannot regain its
+    account slot because a successor holds it, the running successor is
+    never killed or stripped, the account carries a durable capacity
+    deficit, and no new reservation on that account succeeds until the
+    legacy attempt is resolved and the deficit is cleared."""
     aid, _, handle = _seed_terminal_attempt(env)
     proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    succ_proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
     successor = "att-successor"
     try:
         ident = _proc_identity(proc.pid)
         pgid = os.getpgid(proc.pid)
+        succ_ident = _proc_identity(succ_proc.pid)
         proof_path = tmp_path / "proof-successor.json"
         nonce_hash = _proof(proof_path, proc.pid)
-        _write_local_state(env, handle, _legacy_row(
+        runner = _write_local_state(env, handle, _legacy_row(
             aid, proc.pid, ident, pgid, proof_path, nonce_hash))
-        env.conn.execute(
-            "INSERT INTO attempts (attempt_id, project_id, task_id,"
-            " task_revision, role, backend, account_id, state, fence,"
-            " external_handle, runner, created_at, updated_at)"
-            " VALUES (?, 'p1', 'task-successor', 1, 'worker', 'local',"
-            " 'acct-legacy', 'running', 999, ?, 'local', ?, ?)",
-            (successor, f"local-{successor}", str(env.clock.now()),
-             str(env.clock.now())))
-        env.conn.execute(
-            "UPDATE account_slots SET attempt_id=? WHERE account_id=?",
-            (successor, "acct-legacy"))
-        env.conn.execute(
-            "UPDATE worker_slots SET attempt_id=? WHERE ordinal=0",
-            (successor,))
+        state = runner._load()
+        state["handles"][f"local-{successor}"] = {
+            "attempt_id": successor,
+            "pid": succ_proc.pid,
+            "proc_identity": list(succ_ident),
+            "pgid": os.getpgid(succ_proc.pid),
+            "status": "running",
+        }
+        runner._save(state)
+        _seed_running_successor(env, successor, "acct-legacy", "task-successor")
 
         report = scheduler.reconcile(
-            env.conn,
-            {"local": LocalRunner(os.path.join(env.data_dir,
-                                               "local-runner.json"))},
-            now=env.clock.now(), project_id="p1")
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
 
         assert aid in report["legacy_quarantined"]
         assert attempt_row(env, aid)["state"] == "quarantined"
+        assert attempt_row(env, successor)["state"] == "running"
+        assert _owned_pid(succ_proc.pid, succ_ident) == "ours"
         assert env.conn.execute(
             "SELECT attempt_id FROM account_slots WHERE account_id=?",
             ("acct-legacy",)).fetchone()[0] == successor
@@ -926,12 +962,117 @@ def test_ac_l1_integration_occupied_successor_slots_are_not_clobbered(
         assert env.conn.execute(
             "SELECT COUNT(*) FROM account_slots WHERE attempt_id=?",
             (aid,)).fetchone()[0] == 0
-    finally:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+
+        assert any(d["account_id"] == "acct-legacy" and d["attempt_id"] == aid
+                   for d in report["legacy_capacity_deficits"])
+        deficits = scheduler.account_capacity_deficits(
+            env.conn, "acct-legacy", project_id="p1")
+        assert len(deficits) == 1
+        assert deficits[0]["attempt_id"] == aid
+        assert deficits[0]["slot_holders"] == [successor]
+        assert scheduler.status(env.conn, "p1")["capacity_deficits"] == deficits
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+            (aid, scheduler._CAPACITY_DEFICIT_EVENT)).fetchone()[0] == 1
+
+        make_task(env, "task-after-deficit", selector=exact("acct-legacy"),
+                  backend="local")
+        stub = _LaunchStubRunner(runner.state_path)
+
+        out_while_succ = scheduler.dispatch_pass(
+            env.conn, "p1", {"local": stub}, now=env.clock.now())
+        assert out_while_succ["launched"] == []
+        assert ("task-after-deficit", "capacity-deficit") in (
+            out_while_succ["waiting"])
+        assert task_row(env, "task-after-deficit")["status"] == "eligible"
+        assert stub.started == []
+        assert _owned_pid(succ_proc.pid, succ_ident) == "ours"
+
+        # Successor completes normally without being killed; legacy attempt
+        # re-claims the freed slot, while the deficit stays active until
+        # legacy resolution.
+        succ_proc.kill()
+        succ_proc.wait(timeout=5)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped', updated_at=?"
+                " WHERE attempt_id=?",
+                (str(env.clock.now()), successor))
+            scheduler.release_slots(env.conn, successor)
+
+        assert free_account_slots(env, "acct-legacy") == 0
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id=?",
+            ("acct-legacy",)).fetchone()[0] == aid
+        assert len(scheduler.account_capacity_deficits(
+            env.conn, "acct-legacy")) == 1
+
+        out_after_succ = scheduler.dispatch_pass(
+            env.conn, "p1", {"local": stub}, now=env.clock.now())
+        assert out_after_succ["launched"] == []
+        assert ("task-after-deficit", "capacity-deficit") in (
+            out_after_succ["waiting"])
+
+        with pytest.raises(Conflict, match="still live"):
+            scheduler.resolve_legacy_quarantine(
+                env.conn, aid, runners={"local": runner},
+                now=env.clock.now())
+        assert attempt_row(env, aid)["state"] == "quarantined"
+        assert len(scheduler.account_capacity_deficits(
+            env.conn, "acct-legacy")) == 1
+
+        proc.kill()
         proc.wait(timeout=5)
+        _wait_pid_gone(proc.pid, ident)
+
+        # AC-C3: automatic reconcile still never releases a legacy quarantine
+        # or clears its capacity deficit without explicit resolution.
+        rep2 = scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        assert aid not in rep2["released"]
+        assert attempt_row(env, aid)["state"] == "quarantined"
+        assert len(rep2["capacity_deficits"]) == 1
+        out_before_resolve = scheduler.dispatch_pass(
+            env.conn, "p1", {"local": stub}, now=env.clock.now())
+        assert out_before_resolve["launched"] == []
+        assert ("task-after-deficit", "capacity-deficit") in (
+            out_before_resolve["waiting"])
+
+        resolved = scheduler.resolve_legacy_quarantine(
+            env.conn, aid, runners={"local": runner}, now=env.clock.now())
+        assert resolved["state"] == "stopped"
+        assert resolved["classification"] == "unproven"
+        assert resolved["deficit_cleared"] is True
+        assert attempt_row(env, aid)["state"] == "stopped"
+        assert free_account_slots(env, "acct-legacy") == 1
+        assert scheduler.account_capacity_deficits(
+            env.conn, "acct-legacy") == []
+        status_resolved = scheduler.status(env.conn, "p1")
+        assert status_resolved["capacity_deficits"] == []
+        assert [w["warning"] for w in status_resolved["legacy_warnings"]] == [
+            "legacy-unproven"]
+
+        rep3 = scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        assert aid in rep3["legacy_unproven"]
+        assert aid not in rep3["legacy_quarantined"]
+        assert attempt_row(env, aid)["state"] == "stopped"
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+            (aid, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 1
+
+        out_resolved = scheduler.dispatch_pass(
+            env.conn, "p1", {"local": stub}, now=env.clock.now())
+        assert len(out_resolved["launched"]) == 1
+        assert attempt_row(
+            env, out_resolved["launched"][0])["task_id"] == "task-after-deficit"
+    finally:
+        for p in (proc, succ_proc):
+            try:
+                p.kill()
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=5)
 
 
 @pytest.mark.integration
@@ -1279,3 +1420,1193 @@ def test_ac_c3_integration_legacy_quarantine_is_never_probe_released(
         except ProcessLookupError:
             pass
         proc.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_capacity_deficit_blocks_multi_slot_account_until_resolved(
+        env, tmp_path):
+    """AC-L1 / D-233 M22-F2 unit: even on an account with capacity=2 where
+    both successors later finish and leave one slot NULL in account_slots,
+    the active deficit blocks new reservations until the legacy attempt is
+    resolved and the deficit is cleared."""
+    make_account(env, "acct-cap2", grants=[("p1", "worker", "local")],
+                 capacity=2)
+    make_task(env, "task-cap2-old", selector=exact("acct-cap2"),
+              backend="local")
+    env.conn.execute(
+        "UPDATE tasks SET status='in_progress' WHERE task_id='task-cap2-old'")
+    aid = "att-cap2-legacy"
+    now = str(env.clock.now())
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
+        " role, backend, account_id, state, base_sha, packet_digest, fence,"
+        " external_handle, runner, deadline_at, created_at, updated_at)"
+        " VALUES (?, 'p1', 'task-cap2-old', 1, 'worker', 'local',"
+        " 'acct-cap2', 'stopped', NULL, 'digest', 1, ?, 'local', ?, ?, ?)",
+        (aid, f"local-{aid}", env.clock.now() + 3600, now, now))
+    env.conn.execute(
+        "INSERT INTO dispatch_intents (intent_id, attempt_id, packet_digest,"
+        " status, created_at) VALUES (?, ?, 'digest', 'launched', ?)",
+        (f"di-{aid}", aid, now))
+
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        ident = _proc_identity(proc.pid)
+        pgid = os.getpgid(proc.pid)
+        proof_path = tmp_path / "proof-cap2.json"
+        nonce_hash = _proof(proof_path, proc.pid)
+        runner = _write_local_state(env, f"local-{aid}", _legacy_row(
+            aid, proc.pid, ident, pgid, proof_path, nonce_hash))
+        _seed_running_successor(env, "succ-0", "acct-cap2", "t-s0",
+                                slot_ordinal=0, worker_ordinal=0)
+        _seed_running_successor(env, "succ-1", "acct-cap2", "t-s1",
+                                slot_ordinal=1, worker_ordinal=1)
+
+        report = scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        assert aid in report["legacy_quarantined"]
+        assert len(scheduler.account_capacity_deficits(env.conn, "acct-cap2")) == 1
+
+        # Both successors finish -> aid takes slot 0, slot 1 is free (NULL).
+        with tx(env.conn):
+            for s in ("succ-0", "succ-1"):
+                env.conn.execute(
+                    "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                    (s,))
+                scheduler.release_slots(env.conn, s)
+
+        assert free_account_slots(env, "acct-cap2") == 1
+        assert len(scheduler.account_capacity_deficits(env.conn, "acct-cap2")) == 1
+
+        make_task(env, "task-cap2-new", selector=exact("acct-cap2"),
+                  backend="local")
+        with tx(env.conn):
+            att, reason = scheduler.reserve(
+                env.conn, task_row(env, "task-cap2-new"), now=env.clock.now())
+        assert att is None
+        assert reason == "capacity-deficit"
+        assert task_row(env, "task-cap2-new")["status"] == "eligible"
+
+        proc.kill()
+        proc.wait(timeout=5)
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid, runners={"local": runner}, now=env.clock.now())
+
+        with tx(env.conn):
+            att2, reason2 = scheduler.reserve(
+                env.conn, task_row(env, "task-cap2-new"), now=env.clock.now())
+        assert att2 is not None
+        assert reason2 is None
+        assert att2["account_id"] == "acct-cap2"
+    finally:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_reserve_path_detects_occupied_successor_deficit_directly(
+        env, tmp_path):
+    """AC-L1 / D-233 M22-F2 unit: even without a prior reconcile() call,
+    reserve() -> _restore_pending_quarantines() detects the live legacy
+    attempt, refuses to clobber the running successor, records the deficit,
+    and rejects new reservations with capacity-deficit."""
+    aid, _, handle = _seed_terminal_attempt(
+        env, attempt_id="att-direct-res", account_id="acct-direct-res")
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    successor = "succ-direct"
+    try:
+        ident = _proc_identity(proc.pid)
+        pgid = os.getpgid(proc.pid)
+        proof_path = tmp_path / "proof-direct.json"
+        nonce_hash = _proof(proof_path, proc.pid)
+        _write_local_state(env, handle, _legacy_row(
+            aid, proc.pid, ident, pgid, proof_path, nonce_hash))
+        _seed_running_successor(env, successor, "acct-direct-res",
+                                "task-succ-direct")
+        make_task(env, "task-direct-new", selector=exact("acct-direct-res"),
+                  backend="local")
+
+        with tx(env.conn):
+            att, reason = scheduler.reserve(
+                env.conn, task_row(env, "task-direct-new"),
+                now=env.clock.now())
+
+        assert att is None
+        assert reason == "capacity-deficit"
+        assert attempt_row(env, aid)["state"] == "quarantined"
+        assert attempt_row(env, successor)["state"] == "running"
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id=?",
+            ("acct-direct-res",)).fetchone()[0] == successor
+        deficits = scheduler.account_capacity_deficits(
+            env.conn, "acct-direct-res")
+        assert len(deficits) == 1
+        assert deficits[0]["attempt_id"] == aid
+    finally:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_pool_selector_avoids_deficit_account_and_blocks_when_alone(
+        env):
+    """AC-L1 / D-233 M22-F2 unit: pool selection skips an account carrying
+    an active capacity deficit (even if it has a free slot on capacity=2)
+    in favor of a healthy pool member, and fails with capacity-deficit if
+    no non-deficit member is available."""
+    make_account(env, "acct-a-deficit", pools=["w"],
+                 grants=[("p1", "worker", "local")], capacity=2)
+    make_account(env, "acct-b-healthy", pools=["w"],
+                 grants=[("p1", "worker", "local")], capacity=1)
+    now = str(env.clock.now())
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
+        " role, backend, account_id, state, created_at, updated_at)"
+        " VALUES ('att-leg-pool', 'p1', 't-leg', 1, 'worker', 'local',"
+        " 'acct-a-deficit', 'quarantined', ?, ?)", (now, now))
+    with tx(env.conn):
+        scheduler._record_capacity_deficit(
+            env.conn, attempt_row(env, "att-leg-pool"),
+            reason="legacy-live-identity-slot-occupied", now=env.clock.now())
+
+    make_task(env, "t-pool-1", selector=pool("w"), backend="local")
+    make_task(env, "t-pool-2", selector=pool("w"), backend="local")
+    with tx(env.conn):
+        a1, r1 = scheduler.reserve(
+            env.conn, task_row(env, "t-pool-1"), now=env.clock.now())
+        a2, r2 = scheduler.reserve(
+            env.conn, task_row(env, "t-pool-2"), now=env.clock.now())
+
+    assert a1 is not None and r1 is None
+    assert a1["account_id"] == "acct-b-healthy"
+    assert a2 is None
+    assert r2 == "capacity-deficit"
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_multiple_deficits_on_same_account_require_all_resolved(
+        env, tmp_path):
+    """AC-L1 / D-233 M22-F2 unit: two live legacy quarantined attempts on
+    the same account each record a deficit; resolving only one keeps the
+    account blocked until both are resolved and cleared."""
+    aid1, _, h1 = _seed_terminal_attempt(
+        env, attempt_id="att-multi-1", account_id="acct-multi")
+    now = str(env.clock.now())
+    make_task(env, "task-att-multi-2", selector=exact("acct-multi"),
+              backend="local")
+    env.conn.execute(
+        "UPDATE tasks SET status='in_progress' WHERE task_id='task-att-multi-2'")
+    aid2 = "att-multi-2"
+    h2 = f"local-{aid2}"
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
+        " role, backend, account_id, state, base_sha, packet_digest, fence,"
+        " external_handle, runner, deadline_at, created_at, updated_at)"
+        " VALUES (?, 'p1', 'task-att-multi-2', 1, 'worker', 'local',"
+        " 'acct-multi', 'stopped', NULL, 'digest', 2, ?, 'local', ?, ?, ?)",
+        (aid2, h2, env.clock.now() + 3600, now, now))
+    env.conn.execute(
+        "INSERT INTO dispatch_intents (intent_id, attempt_id, packet_digest,"
+        " status, created_at) VALUES (?, ?, 'digest', 'launched', ?)",
+        (f"di-{aid2}", aid2, now))
+
+    p1 = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    p2 = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        id1, pg1 = _proc_identity(p1.pid), os.getpgid(p1.pid)
+        id2, pg2 = _proc_identity(p2.pid), os.getpgid(p2.pid)
+        pf1 = tmp_path / "proof-m1.json"
+        pf2 = tmp_path / "proof-m2.json"
+        runner = _write_local_state(
+            env, h1, _legacy_row(aid1, p1.pid, id1, pg1, pf1, _proof(pf1, p1.pid)))
+        state = runner._load()
+        state["handles"][h2] = _legacy_row(
+            aid2, p2.pid, id2, pg2, pf2, _proof(pf2, p2.pid))
+        runner._save(state)
+        _seed_running_successor(env, "succ-multi", "acct-multi", "t-succ-m")
+
+        rep = scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        assert set(rep["legacy_quarantined"]) == {aid1, aid2}
+        assert {d["attempt_id"] for d in scheduler.account_capacity_deficits(
+            env.conn, "acct-multi")} == {aid1, aid2}
+
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id='succ-multi'")
+            scheduler.release_slots(env.conn, "succ-multi")
+
+        p1.kill()
+        p1.wait(timeout=5)
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid1, runners={"local": runner}, now=env.clock.now())
+
+        # aid2 now re-claims the freed slot and its deficit remains active.
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id='acct-multi'"
+        ).fetchone()[0] == aid2
+        assert [d["attempt_id"] for d in scheduler.account_capacity_deficits(
+            env.conn, "acct-multi")] == [aid2]
+
+        make_task(env, "task-multi-next", selector=exact("acct-multi"),
+                  backend="local")
+        with tx(env.conn):
+            att, reason = scheduler.reserve(
+                env.conn, task_row(env, "task-multi-next"), now=env.clock.now())
+        assert att is None
+        assert reason == "capacity-deficit"
+
+        p2.kill()
+        p2.wait(timeout=5)
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid2, runners={"local": runner}, now=env.clock.now())
+        assert scheduler.account_capacity_deficits(env.conn, "acct-multi") == []
+
+        with tx(env.conn):
+            att_ok, reason_ok = scheduler.reserve(
+                env.conn, task_row(env, "task-multi-next"), now=env.clock.now())
+        assert att_ok is not None
+        assert reason_ok is None
+    finally:
+        for p in (p1, p2):
+            try:
+                p.kill()
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_deficit_clear_and_resolution_fail_closed_guards(
+        env, tmp_path):
+    """AC-L1 / D-228 / D-233 M22-F2 unit: clearing a deficit refuses while
+    the attempt is quarantined or its process is live; manual state edits
+    without clearing keep blocking and re-quarantine on live evidence;
+    ambiguous quarantines cannot be bypassed with confirm_ambiguous and
+    can only resolve after evidence becomes non-ambiguous."""
+    aid, _, handle = _seed_terminal_attempt(
+        env, attempt_id="att-guard", account_id="acct-guard")
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        ident = _proc_identity(proc.pid)
+        pgid = os.getpgid(proc.pid)
+        proof_path = tmp_path / "proof-guard.json"
+        runner = _write_local_state(env, handle, _legacy_row(
+            aid, proc.pid, ident, pgid, proof_path, _proof(proof_path, proc.pid)))
+        _seed_running_successor(env, "succ-guard", "acct-guard", "t-succ-g")
+        scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+
+        # 1) Cannot clear deficit while attempt is still quarantined.
+        with pytest.raises(Conflict, match="quarantined"):
+            scheduler.clear_account_capacity_deficit(
+                env.conn, "acct-guard", attempt_id=aid,
+                runners={"local": runner}, now=env.clock.now())
+
+        # Free successor slot so only deficit/live-process guards protect it.
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id='succ-guard'")
+            scheduler.release_slots(env.conn, "succ-guard")
+
+        # 2) Even if state is forced to 'stopped' while proc is still live,
+        # clear refuses AND reserve() re-quarantines and keeps deficit.
+        env.conn.execute(
+            "UPDATE attempts SET state='stopped' WHERE attempt_id=?", (aid,))
+        with pytest.raises(Conflict, match="still live"):
+            scheduler.clear_account_capacity_deficit(
+                env.conn, "acct-guard", attempt_id=aid,
+                runners={"local": runner}, now=env.clock.now())
+
+        make_task(env, "task-guard-next", selector=exact("acct-guard"),
+                  backend="local")
+        with tx(env.conn):
+            att, reason = scheduler.reserve(
+                env.conn, task_row(env, "task-guard-next"), now=env.clock.now())
+        assert att is None and reason == "capacity-deficit"
+        assert attempt_row(env, aid)["state"] == "quarantined"
+
+        # 3) Kill proc and force state='stopped' WITHOUT clearing deficit:
+        # reserve() still refuses until deficit is explicitly cleared, and
+        # clearing leaves the stopped legacy row marked legacy-unproven.
+        proc.kill()
+        proc.wait(timeout=5)
+        _wait_pid_gone(proc.pid, ident)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                (aid,))
+            scheduler.release_slots(env.conn, aid)
+        with tx(env.conn):
+            att2, reason2 = scheduler.reserve(
+                env.conn, task_row(env, "task-guard-next"), now=env.clock.now())
+        assert att2 is None and reason2 == "capacity-deficit"
+
+        cleared = scheduler.clear_account_capacity_deficit(
+            env.conn, "acct-guard", attempt_id=aid,
+            runners={"local": runner}, now=env.clock.now())
+        assert cleared["cleared"] == [aid]
+        assert scheduler.account_capacity_deficits(env.conn, "acct-guard") == []
+        assert any(w["attempt_id"] == aid and w["warning"] == "legacy-unproven"
+                   for w in scheduler.status(env.conn, "p1")["legacy_warnings"])
+
+        # 4) Ambiguous quarantine (corrupt exit proof) cannot be confirmed or
+        # cleared while ambiguous; only non-ambiguous evidence allows release.
+        aid_amb, _, h_amb = _seed_terminal_attempt(
+            env, attempt_id="att-amb-guard", account_id="acct-amb-guard")
+        bad_proof = tmp_path / "bad-proof.json"
+        bad_proof.write_text("{broken")
+        runner_amb = _write_local_state(env, h_amb, _legacy_row(
+            aid_amb, 99999999, ("boot", "missing"), 99999999,
+            bad_proof, "deadbeef"))
+        _seed_running_successor(env, "succ-amb", "acct-amb-guard", "t-succ-a")
+        scheduler.reconcile(
+            env.conn, {"local": runner_amb}, now=env.clock.now(),
+            project_id="p1")
+        assert len(scheduler.account_capacity_deficits(
+            env.conn, "acct-amb-guard")) == 1
+
+        with pytest.raises(Conflict, match="ambiguous"):
+            scheduler.resolve_legacy_quarantine(
+                env.conn, aid_amb, runners={"local": runner_amb},
+                now=env.clock.now())
+        with pytest.raises(TypeError):
+            scheduler.resolve_legacy_quarantine(
+                env.conn, aid_amb, runners={"local": runner_amb},
+                now=env.clock.now(), confirm_ambiguous=True)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id='succ-amb'")
+            scheduler.release_slots(env.conn, "succ-amb")
+
+        # Even with a forged legacy_resolved confirm_ambiguous event and
+        # forced stopped state, recovery re-quarantines and retains deficit.
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                (aid_amb,))
+            env.conn.execute(
+                "INSERT INTO events (project_id, attempt_id, kind, actor,"
+                " payload, created_at) VALUES ('p1', ?, ?, 'operator', ?, ?)",
+                (aid_amb, scheduler._LEGACY_RESOLVED_EVENT,
+                 json.dumps({"classification": "ambiguous",
+                             "confirm_ambiguous": True}),
+                 str(env.clock.now())))
+        with pytest.raises(Conflict, match="ambiguous"):
+            scheduler.clear_account_capacity_deficit(
+                env.conn, "acct-amb-guard", attempt_id=aid_amb,
+                runners={"local": runner_amb}, now=env.clock.now())
+
+        rep_amb = scheduler.reconcile(
+            env.conn, {"local": runner_amb}, now=env.clock.now(),
+            project_id="p1")
+        assert aid_amb in rep_amb["legacy_quarantined"]
+        assert attempt_row(env, aid_amb)["state"] == "quarantined"
+        make_task(env, "task-amb-next", selector=exact("acct-amb-guard"),
+                  backend="local")
+        with tx(env.conn):
+            att_amb, reason_amb = scheduler.reserve(
+                env.conn, task_row(env, "task-amb-next"), now=env.clock.now())
+        assert att_amb is None and reason_amb == "capacity-deficit"
+
+        # Once the exit proof is valid and non-ambiguous (no live recorded
+        # identity -> unproven), authorized resolution succeeds and keeps the
+        # AC-L1 legacy-unproven warning across restarts.
+        state_amb = runner_amb._load()
+        state_amb["handles"][h_amb]["exit_proof_nonce_sha256"] = _proof(
+            bad_proof, 99999999)
+        runner_amb._save(state_amb)
+        res_amb = scheduler.resolve_legacy_quarantine(
+            env.conn, aid_amb, runners={"local": runner_amb},
+            now=env.clock.now())
+        assert res_amb["state"] == "stopped"
+        assert res_amb["classification"] == "unproven"
+        assert res_amb["deficit_cleared"] is True
+        assert any(w["attempt_id"] == aid_amb and w["warning"] == "legacy-unproven"
+                   for w in scheduler.status(env.conn, "p1")["legacy_warnings"])
+
+        rep_amb2 = scheduler.reconcile(
+            env.conn, {"local": runner_amb}, now=env.clock.now(),
+            project_id="p1")
+        assert aid_amb in rep_amb2["legacy_unproven"]
+        assert aid_amb not in rep_amb2["legacy_quarantined"]
+        assert attempt_row(env, aid_amb)["state"] == "stopped"
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+            (aid_amb, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 1
+        with tx(env.conn):
+            att_amb_ok, reason_amb_ok = scheduler.reserve(
+                env.conn, task_row(env, "task-amb-next"), now=env.clock.now())
+        assert att_amb_ok is not None and reason_amb_ok is None
+
+        # 5) Same-task successor fence and in_progress status are preserved
+        # when an earlier legacy attempt on that task is resolved.
+        aid_same, task_same, h_same = _seed_terminal_attempt(
+            env, attempt_id="att-same-task-leg", account_id="acct-same-task")
+        make_account(env, "acct-same-other",
+                     grants=[("p1", "worker", "local")])
+        proof_same = tmp_path / "proof-same.json"
+        runner_same = _write_local_state(env, h_same, _legacy_row(
+            aid_same, 99999999, ("boot", "missing"), 99999999,
+            proof_same, _proof(proof_same, 99999999)))
+        env.conn.execute(
+            "UPDATE attempts SET state='quarantined' WHERE attempt_id=?",
+            (aid_same,))
+        env.conn.execute(
+            "UPDATE tasks SET active_fence=999, status='in_progress'"
+            " WHERE task_id=?", (task_same,))
+        _seed_running_successor(env, "succ-same", "acct-same-other", task_same,
+                                worker_ordinal=1)
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid_same, runners={"local": runner_same},
+            now=env.clock.now())
+        assert task_row(env, task_same)["active_fence"] == 999
+        assert task_row(env, task_same)["status"] == "in_progress"
+        assert attempt_row(env, "succ-same")["state"] == "running"
+    finally:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.integration
+def test_ac_l1_integration_cli_start_status_simulate_and_handoff_blocked_by_deficit(
+        env, tmp_path, monkeypatch, capsys):
+    """AC-L1 / D-233 M22-F2 end-to-end boundary: real CLI `run start` and
+    `run status`, `simulate_pass`, and `handoff.attach` all observe the
+    account capacity deficit created by a live legacy worker whose slot a
+    live LocalRunner successor holds; successor stays alive, handoff cannot
+    steal the freed slot after successor stop, and only explicit resolution
+    after process death restores dispatch."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    account_id = "acct-cli-deficit"
+    runner, aid, handle, row, workdir = _start_group_tree_attempt(
+        env, tmp_path, monkeypatch, account_id)
+    supervisor_pid = row["pid"]
+    supervisor_ident = tuple(row["proc_identity"])
+    launcher_pid = _pid_file(os.path.join(workdir, "launcher.pid"))
+    child_pid = _pid_file(os.path.join(workdir, "child.pid"))
+    launcher_ident = _proc_identity(launcher_pid)
+    child_ident = _proc_identity(child_pid)
+    succ_proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    succ_ident = _proc_identity(succ_proc.pid)
+    try:
+        proof_path = tmp_path / "proof-cli-deficit.json"
+        nonce_hash = _proof(proof_path, supervisor_pid)
+        members = {
+            str(supervisor_pid): _member(supervisor_pid),
+            str(launcher_pid): _member(launcher_pid),
+            str(child_pid): _member(child_pid),
+        }
+        state = runner._load()
+        state["handles"][handle] = _legacy_row(
+            aid, supervisor_pid, supervisor_ident, row["pgid"],
+            proof_path, nonce_hash, members=members)
+        successor = "att-cli-succ"
+        state["handles"][f"local-{successor}"] = {
+            "attempt_id": successor,
+            "pid": succ_proc.pid,
+            "proc_identity": list(succ_ident),
+            "pgid": os.getpgid(succ_proc.pid),
+            "status": "running",
+        }
+        runner._save(state)
+        _kill_verified(supervisor_pid, supervisor_ident)
+        _wait_pid_gone(supervisor_pid, supervisor_ident)
+        assert _owned_pid(child_pid, child_ident) == "ours"
+
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                (aid,))
+            env.conn.execute(
+                "UPDATE tasks SET status='closed' WHERE task_id=?",
+                (f"t-{account_id}",))
+            scheduler.release_slots(env.conn, aid)
+            make_task(env, "task-cli-succ", selector=exact(account_id),
+                      backend="local")
+            env.conn.execute(
+                "UPDATE tasks SET status='in_progress'"
+                " WHERE task_id='task-cli-succ'")
+            _seed_running_successor(env, successor, account_id, "task-cli-succ")
+
+        make_task(env, "task-cli-next", selector=exact(account_id),
+                  backend="local", base_sha=task_row(env, f"t-{account_id}")["base_sha"])
+
+        rc = cli_main(["--data-dir", env.data_dir, "run", "start",
+                       "--project", "p1"])
+        assert rc == 0
+        start_out = json.loads(capsys.readouterr().out)
+        assert start_out["launched"] == []
+        assert ("task-cli-next", "capacity-deficit") in [
+            tuple(w) for w in start_out["waiting"]]
+        assert len(start_out["capacity_deficits"]) == 1
+        assert start_out["capacity_deficits"][0]["attempt_id"] == aid
+        assert _owned_pid(succ_proc.pid, succ_ident) == "ours"
+        assert attempt_row(env, successor)["state"] == "running"
+
+        sim = scheduler.simulate_pass(
+            env.conn, {"local": runner}, now=env.clock.now())
+        assert sim["p1"]["decisions"][0]["outcome"] == "wait"
+        assert sim["p1"]["decisions"][0]["wait_reason"] == "capacity-deficit"
+
+        rc = cli_main(["--data-dir", env.data_dir, "run", "status",
+                       "--project", "p1"])
+        assert rc == 0
+        status_out = json.loads(capsys.readouterr().out)
+        assert len(status_out["capacity_deficits"]) == 1
+        assert status_out["capacity_deficits"][0]["slot_holders"] == [successor]
+
+        # When successor finishes and releases slots, handoff.attach cannot
+        # steal the slot on account_id because release_slots re-binds aid.
+        succ_proc.kill()
+        succ_proc.wait(timeout=5)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                (successor,))
+            scheduler.release_slots(env.conn, successor)
+
+        make_account(env, f"{account_id}-ao",
+                     grants=[("p1", "worker", "ao")])
+        accounts.grant(env.conn, account_id, "p1", "worker", "ao")
+        make_task(env, "task-handoff-probe", selector=exact(account_id),
+                  backend="ao")
+        with tx(env.conn):
+            env.conn.execute(
+                "INSERT INTO fences (attempt_id, created_at) VALUES ('ho-src', ?)",
+                (str(env.clock.now()),))
+            ho_fence = env.conn.execute(
+                "SELECT last_insert_rowid()").fetchone()[0]
+            env.conn.execute(
+                "UPDATE tasks SET active_fence=? WHERE task_id='task-handoff-probe'",
+                (ho_fence,))
+            env.conn.execute(
+                "INSERT INTO attempts (attempt_id, project_id, task_id,"
+                " task_revision, role, backend, state, fence,"
+                " created_at, updated_at)"
+                " VALUES ('ho-queued', 'p1', 'task-handoff-probe', 1,"
+                " 'worker', 'ao', 'queued', ?, ?, ?)",
+                (ho_fence, str(env.clock.now()), str(env.clock.now())))
+        with pytest.raises(Conflict, match=r"capacity-(?:full|deficit)"):
+            handoff.attach(
+                env.conn, attempt_id="ho-queued", external_session="ao-s1",
+                account_id=account_id, now=env.clock.now())
+        env.conn.execute("DELETE FROM attempts WHERE attempt_id='ho-queued'")
+        env.conn.execute(
+            "UPDATE tasks SET status='closed' WHERE task_id='task-handoff-probe'")
+
+        _kill_verified(child_pid, child_ident)
+        _kill_verified(launcher_pid, launcher_ident)
+        _wait_pid_gone(child_pid, child_ident)
+        _wait_pid_gone(launcher_pid, launcher_ident)
+
+        resolved_cli = scheduler.resolve_legacy_quarantine(
+            env.conn, aid, runners={"local": runner}, now=env.clock.now())
+        assert resolved_cli["classification"] == "unproven"
+        assert any(
+            w["attempt_id"] == aid and w["warning"] == "legacy-unproven"
+            for w in scheduler.status(env.conn, "p1")["legacy_warnings"])
+
+        rc = cli_main(["--data-dir", env.data_dir, "run", "start",
+                       "--project", "p1"])
+        assert rc == 0
+        final_out = json.loads(capsys.readouterr().out)
+        assert len(final_out["launched"]) == 1
+        launched_att = final_out["launched"][0]
+        assert attempt_row(env, launched_att)["task_id"] == "task-cli-next"
+        launched_handle = attempt_row(env, launched_att)["external_handle"]
+        try:
+            runner.cancel(launched_handle)
+        except Exception:
+            pass
+    finally:
+        try:
+            succ_proc.kill()
+        except ProcessLookupError:
+            pass
+        succ_proc.wait(timeout=5)
+        _kill_verified(child_pid, child_ident)
+        _kill_verified(launcher_pid, launcher_ident)
+        _kill_verified(supervisor_pid, supervisor_ident)
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_ambiguous_legacy_hold_cannot_be_confirmed_or_cleared(
+        env, tmp_path, monkeypatch):
+    """D-228 / AC-L1 unit: ambiguity always quarantines and retains
+    capacity. confirm_ambiguous is completely absent, persistent
+    confirmation events cannot bypass recovery, and ambiguous rows are
+    never conflated with legacy-unproven or dead."""
+    for fn in (scheduler.resolve_legacy_quarantine,
+               scheduler.clear_account_capacity_deficit,
+               scheduler._assert_legacy_resolvable):
+        assert "confirm_ambiguous" not in inspect.signature(fn).parameters
+    assert not hasattr(scheduler, "_confirmed_ambiguous_resolution")
+
+    # Case 1: incomplete /proc scan is ambiguous even with dead PID.
+    aid1, _, h1 = _seed_terminal_attempt(
+        env, attempt_id="att-amb-proc", account_id="acct-amb-1")
+    p1_proof = tmp_path / "proof-amb-1.json"
+    r1 = _write_local_state(env, h1, _legacy_row(
+        aid1, 99999999, ("boot", "missing"), 99999999,
+        p1_proof, _proof(p1_proof, 99999999)))
+    _seed_running_successor(env, "succ-amb-1", "acct-amb-1", "t-succ-a1",
+                            worker_ordinal=0)
+
+    monkeypatch.setattr(
+        scheduler, "_read_proc_table",
+        lambda: _ProcTable({}, errors=["pid 1: permission denied"]))
+    rep1 = scheduler.reconcile(
+        env.conn, {"local": r1}, now=env.clock.now(), project_id="p1")
+    assert aid1 in rep1["legacy_quarantined"]
+    assert aid1 not in rep1["legacy_unproven"]
+    assert attempt_row(env, aid1)["state"] == "quarantined"
+    assert len(scheduler.account_capacity_deficits(env.conn, "acct-amb-1")) == 1
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+        (aid1, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 0
+
+    with pytest.raises(Conflict, match="ambiguous"):
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid1, runners={"local": r1}, now=env.clock.now())
+    with pytest.raises(TypeError):
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid1, runners={"local": r1}, now=env.clock.now(),
+            confirm_ambiguous=True)
+    with pytest.raises(TypeError):
+        scheduler.clear_account_capacity_deficit(
+            env.conn, "acct-amb-1", attempt_id=aid1, runners={"local": r1},
+            now=env.clock.now(), confirm_ambiguous=True)
+
+    # Forged confirm_ambiguous resolution event + forced 'stopped' still fails
+    # closed on clear_account_capacity_deficit and re-quarantines on recovery.
+    with tx(env.conn):
+        env.conn.execute(
+            "UPDATE attempts SET state='stopped' WHERE attempt_id=?", (aid1,))
+        env.conn.execute(
+            "INSERT INTO events (project_id, attempt_id, kind, actor,"
+            " payload, created_at) VALUES ('p1', ?, ?, 'operator', ?, ?)",
+            (aid1, scheduler._LEGACY_RESOLVED_EVENT,
+             json.dumps({"classification": "ambiguous",
+                         "confirm_ambiguous": True}),
+             str(env.clock.now())))
+    with pytest.raises(Conflict, match="ambiguous"):
+        scheduler.clear_account_capacity_deficit(
+            env.conn, "acct-amb-1", attempt_id=aid1, runners={"local": r1},
+            now=env.clock.now())
+
+    rep_forged = scheduler.reconcile(
+        env.conn, {"local": r1}, now=env.clock.now(), project_id="p1")
+    assert aid1 in rep_forged["legacy_quarantined"]
+    assert attempt_row(env, aid1)["state"] == "quarantined"
+    assert len(scheduler.account_capacity_deficits(env.conn, "acct-amb-1")) == 1
+
+    # Case 2: unrecognized PGID member and runner start-intent residue are both
+    # ambiguous and cannot be released until evidence clears.
+    aid2, _, h2 = _seed_terminal_attempt(
+        env, attempt_id="att-amb-pgid", account_id="acct-amb-2")
+    p2_proof = tmp_path / "proof-amb-2.json"
+    _write_local_state(env, h2, _legacy_row(
+        aid2, 99999999, ("boot", "missing"), 424242,
+        p2_proof, _proof(p2_proof, 99999999)))
+    monkeypatch.setattr(
+        scheduler, "_read_proc_table",
+        lambda: _ProcTable({
+            77777: {"ppid": 1, "pgid": 424242, "sid": 424242, "state": "S",
+                    "identity": ("boot", "other-start")}}))
+    rep2 = scheduler.reconcile(
+        env.conn, {"local": r1}, now=env.clock.now(), project_id="p1")
+    assert aid2 in rep2["legacy_quarantined"]
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+        (aid2, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 0
+    with pytest.raises(Conflict, match="ambiguous"):
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid2, runners={"local": r1}, now=env.clock.now())
+
+    # Once /proc scan is clean (aid1) and PGID is empty (aid2), resolution
+    # succeeds as 'unproven' and marks legacy-unproven under AC-L1.
+    monkeypatch.setattr(scheduler, "_read_proc_table", lambda: _ProcTable({}))
+    with tx(env.conn):
+        env.conn.execute(
+            "UPDATE attempts SET state='stopped' WHERE attempt_id='succ-amb-1'")
+        scheduler.release_slots(env.conn, "succ-amb-1")
+    res1 = scheduler.resolve_legacy_quarantine(
+        env.conn, aid1, runners={"local": r1}, now=env.clock.now())
+    res2 = scheduler.resolve_legacy_quarantine(
+        env.conn, aid2, runners={"local": r1}, now=env.clock.now())
+    assert res1["classification"] == "unproven" and res1["deficit_cleared"]
+    assert res2["classification"] == "unproven"
+    assert scheduler.account_capacity_deficits(env.conn, "acct-amb-1") == []
+    warnings = {w["attempt_id"]: w["warning"]
+                for w in scheduler.status(env.conn, "p1")["legacy_warnings"]}
+    assert warnings[aid1] == "legacy-unproven"
+    assert warnings[aid2] == "legacy-unproven"
+
+
+@pytest.mark.integration
+def test_ac_l1_integration_ambiguous_restart_retains_deficit_until_non_ambiguous_resolution(
+        env, tmp_path, monkeypatch, capsys):
+    """D-228 / D-233 / AC-L1 integration: an ambiguous legacy attempt with
+    an occupied successor holds a deficit across restarts and refused release
+    attempts; successor keeps running undisturbed and rebinds on completion;
+    authorized resolution works only once evidence becomes non-ambiguous,
+    preserving legacy-unproven status for the stopped pre-cgroup row."""
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    _, head = _canonical(env)
+    tools = tmp_path / "tools-amb-restart"
+    tools.mkdir()
+    launcher = tools / "launcher.sh"
+    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.chmod(stat.S_IRWXU)
+    account_id = "acct-amb-restart"
+    _local_account(env, account_id, shlex.quote(str(launcher)))
+    make_task(env, "task-amb-old", selector=exact(account_id),
+              backend="local", base_sha=head)
+    env.conn.execute(
+        "UPDATE tasks SET status='closed' WHERE task_id='task-amb-old'")
+    aid = "att-amb-restart"
+    now = str(env.clock.now())
+    env.conn.execute(
+        "INSERT INTO fences (attempt_id, created_at) VALUES (?, ?)",
+        (aid, now))
+    fence = env.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    env.conn.execute(
+        "INSERT INTO attempts (attempt_id, project_id, task_id, task_revision,"
+        " role, backend, account_id, state, base_sha, packet_digest, fence,"
+        " external_handle, runner, deadline_at, created_at, updated_at)"
+        " VALUES (?, 'p1', 'task-amb-old', 1, 'worker', 'local', ?,"
+        " 'stopped', ?, 'digest', ?, ?, 'local', ?, ?, ?)",
+        (aid, account_id, head, fence, f"local-{aid}",
+         env.clock.now() + 3600, now, now))
+    env.conn.execute(
+        "INSERT INTO dispatch_intents (intent_id, attempt_id, packet_digest,"
+        " status, created_at) VALUES (?, ?, 'digest', 'launched', ?)",
+        (f"di-{aid}", aid, now))
+
+    torn_proof = tmp_path / "torn-amb-restart.json"
+    torn_proof.write_text("{truncated")
+    runner = _write_local_state(env, f"local-{aid}", _legacy_row(
+        aid, 99999999, ("boot", "missing"), 99999999,
+        torn_proof, "deadbeef"))
+
+    succ_proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    succ_ident = _proc_identity(succ_proc.pid)
+    successor = "att-amb-succ"
+    try:
+        state = runner._load()
+        state["handles"][f"local-{successor}"] = {
+            "attempt_id": successor, "pid": succ_proc.pid,
+            "proc_identity": list(succ_ident),
+            "pgid": os.getpgid(succ_proc.pid), "status": "running",
+        }
+        runner._save(state)
+        make_task(env, "task-amb-succ", selector=exact(account_id),
+                  backend="local", base_sha=head)
+        env.conn.execute(
+            "UPDATE tasks SET status='in_progress' WHERE task_id='task-amb-succ'")
+        _seed_running_successor(env, successor, account_id, "task-amb-succ")
+        make_task(env, "task-amb-after", selector=exact(account_id),
+                  backend="local", base_sha=head)
+
+        # First startup/restart: quarantines aid as ambiguous, leaves successor
+        # untouched, records deficit, blocks new dispatch.
+        rc = cli_main(["--data-dir", env.data_dir, "run", "start",
+                       "--project", "p1"])
+        assert rc == 0
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["launched"] == []
+        assert ("task-amb-after", "capacity-deficit") in [
+            tuple(w) for w in out1["waiting"]]
+        assert attempt_row(env, aid)["state"] == "quarantined"
+        assert attempt_row(env, successor)["state"] == "running"
+        assert _owned_pid(succ_proc.pid, succ_ident) == "ours"
+        assert len(out1["capacity_deficits"]) == 1
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+            (aid, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 0
+
+        # Attempted release fails while ambiguous; simulate_pass sees block.
+        with pytest.raises(Conflict, match="ambiguous"):
+            scheduler.resolve_legacy_quarantine(
+                env.conn, aid, runners={"local": runner}, now=env.clock.now())
+        sim = scheduler.simulate_pass(
+            env.conn, {"local": runner}, now=env.clock.now())
+        assert sim["p1"]["decisions"][0]["wait_reason"] == "capacity-deficit"
+
+        # Successor stops normally; aid rebinds freed slot but stays
+        # quarantined with active deficit across another restart reconcile.
+        succ_proc.kill()
+        succ_proc.wait(timeout=5)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped', updated_at=?"
+                " WHERE attempt_id=?", (str(env.clock.now()), successor))
+            scheduler.release_slots(env.conn, successor)
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id=?",
+            (account_id,)).fetchone()[0] == aid
+        rep_restart = scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        assert aid not in rep_restart["released"]
+        assert attempt_row(env, aid)["state"] == "quarantined"
+        assert len(rep_restart["capacity_deficits"]) == 1
+
+        # Evidence becomes non-ambiguous (valid exit proof, no live identity).
+        state = runner._load()
+        state["handles"][f"local-{aid}"]["exit_proof_nonce_sha256"] = _proof(
+            torn_proof, 99999999)
+        runner._save(state)
+        resolved = scheduler.resolve_legacy_quarantine(
+            env.conn, aid, runners={"local": runner}, now=env.clock.now())
+        assert resolved["state"] == "stopped"
+        assert resolved["classification"] == "unproven"
+        assert resolved["deficit_cleared"] is True
+
+        # CLI status immediately surfaces AC-L1 legacy-unproven; restart keeps
+        # aid stopped + unproven (not quarantined, no duplicate event) and
+        # allows task-amb-after to launch.
+        rc = cli_main(["--data-dir", env.data_dir, "run", "status",
+                       "--project", "p1"])
+        assert rc == 0
+        st = json.loads(capsys.readouterr().out)
+        assert st["capacity_deficits"] == []
+        assert [w["warning"] for w in st["legacy_warnings"]] == [
+            "legacy-unproven"]
+
+        rc = cli_main(["--data-dir", env.data_dir, "run", "start",
+                       "--project", "p1"])
+        assert rc == 0
+        out2 = json.loads(capsys.readouterr().out)
+        assert len(out2["launched"]) == 1
+        assert attempt_row(env, aid)["state"] == "stopped"
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+            (aid, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 1
+        launched_handle = attempt_row(
+            env, out2["launched"][0])["external_handle"]
+        try:
+            runner.cancel(launched_handle)
+        except Exception:
+            pass
+    finally:
+        try:
+            succ_proc.kill()
+        except ProcessLookupError:
+            pass
+        succ_proc.wait(timeout=5)
+
+
+@pytest.mark.integration
+def test_ac_l1_integration_ambiguous_modern_scope_resolution_and_restart(
+        env, tmp_path, monkeypatch):
+    """D-228 / AC-L1 integration: a scoped local attempt transiently
+    quarantined with ambiguous scope/launch evidence while a successor holds
+    capacity cannot be released while ambiguous; once scope death is observed
+    cleanly ('modern'), authorized resolution clears the deficit without
+    marking legacy-unproven."""
+    aid, _, handle = _seed_terminal_attempt(
+        env, attempt_id="att-mod-amb", account_id="acct-mod-amb")
+    row = _scoped_process_row(
+        aid, scope_exit_proof="systemd-unit-gone-v1",
+        tree_exit_proof="systemd-unit-gone-v1")
+    runner = _write_local_state(env, handle, row)
+    scheduler._write_launch_intent(env.conn, aid)
+    _seed_running_successor(env, "succ-mod-amb", "acct-mod-amb", "t-succ-m")
+
+    scope_state = {"obs": "ambiguous"}
+    monkeypatch.setattr(
+        scheduler, "_observe_scope_state",
+        lambda rec: (scope_state["obs"], {"reason": "transient"}))
+
+    rep = scheduler.reconcile(
+        env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+    assert aid in rep["legacy_quarantined"]
+    assert attempt_row(env, aid)["state"] == "quarantined"
+    assert len(scheduler.account_capacity_deficits(
+        env.conn, "acct-mod-amb")) == 1
+
+    with pytest.raises(Conflict, match="ambiguous"):
+        scheduler.resolve_legacy_quarantine(
+            env.conn, aid, runners={"local": runner}, now=env.clock.now())
+
+    with tx(env.conn):
+        env.conn.execute(
+            "UPDATE attempts SET state='stopped' WHERE attempt_id='succ-mod-amb'")
+        scheduler.release_slots(env.conn, "succ-mod-amb")
+
+    # Still blocked while launch intent is unsettled and scope is ambiguous.
+    make_task(env, "task-mod-amb-next", selector=exact("acct-mod-amb"),
+              backend="local")
+    stub = _LaunchStubRunner(runner.state_path)
+    wait_out = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": stub}, now=env.clock.now())
+    assert ("task-mod-amb-next", "capacity-deficit") in wait_out["waiting"]
+
+    # Evidence becomes non-ambiguous modern: launch intent settled + scope gone.
+    scheduler._settle_launch_intent(env.conn, aid)
+    scope_state["obs"] = "gone"
+    resolved = scheduler.resolve_legacy_quarantine(
+        env.conn, aid, runners={"local": runner}, now=env.clock.now())
+    assert resolved["state"] == "stopped"
+    assert resolved["classification"] == "modern"
+    assert resolved["deficit_cleared"] is True
+    assert env.conn.execute(
+        "SELECT COUNT(*) FROM events WHERE attempt_id=? AND kind=?",
+        (aid, scheduler._LEGACY_UNPROVEN_EVENT)).fetchone()[0] == 0
+
+    rep2 = scheduler.reconcile(
+        env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+    assert aid in rep2["legacy_modern"]
+    assert aid not in rep2["legacy_quarantined"]
+    assert scheduler.status(env.conn, "p1")["legacy_warnings"] == []
+
+    ok_out = scheduler.dispatch_pass(
+        env.conn, "p1", {"local": stub}, now=env.clock.now())
+    assert len(ok_out["launched"]) == 1
+
+
+@pytest.mark.unit
+def test_ac_l1_unit_deficit_clear_rebind_and_rollback_races(
+        env, tmp_path, monkeypatch):
+    """D-233 M22-F2 race & rollback unit tests:
+    1) Resolving one deficit attempt holding slot 0 atomically rebinds a
+       second waiting quarantined deficit attempt on the same account without
+       clearing the second attempt's deficit.
+    2) Multi-attempt clear_account_capacity_deficit rolls back all-or-nothing
+       when any attempt fails verification.
+    3) Nested transaction savepoint rollback preserves outer tx on Conflict.
+    4) reserve() worker-slots-full rollback restores pre-reserve state cleanly.
+    5) simulate_pass() on in-memory snapshot before reconcile() reads the real
+       runner/intent files rather than falsely seeing unavailable paths."""
+    # 1) Rebind race during resolve_legacy_quarantine across two deficits.
+    make_account(env, "acct-race", grants=[("p1", "worker", "local")],
+                 capacity=1)
+    now = str(env.clock.now())
+    for idx, aid in enumerate(("att-race-1", "att-race-2"), start=1):
+        make_task(env, f"t-race-{idx}", selector=exact("acct-race"),
+                  backend="local")
+        env.conn.execute(
+            "UPDATE tasks SET status='closed' WHERE task_id=?",
+            (f"t-race-{idx}",))
+        env.conn.execute(
+            "INSERT INTO attempts (attempt_id, project_id, task_id,"
+            " task_revision, role, backend, account_id, state, fence,"
+            " external_handle, runner, created_at, updated_at)"
+            " VALUES (?, 'p1', ?, 1, 'worker', 'local', 'acct-race',"
+            " 'stopped', ?, ?, 'local', ?, ?)",
+            (aid, f"t-race-{idx}", idx, f"local-{aid}", now, now))
+        env.conn.execute(
+            "INSERT INTO dispatch_intents (intent_id, attempt_id,"
+            " packet_digest, status, created_at)"
+            " VALUES (?, ?, 'digest', 'launched', ?)",
+            (f"di-{aid}", aid, now))
+
+    p1 = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    p2 = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        id1, pg1 = _proc_identity(p1.pid), os.getpgid(p1.pid)
+        id2, pg2 = _proc_identity(p2.pid), os.getpgid(p2.pid)
+        pf1 = tmp_path / "proof-r1.json"
+        pf2 = tmp_path / "proof-r2.json"
+        runner = _write_local_state(env, "local-att-race-1", _legacy_row(
+            "att-race-1", p1.pid, id1, pg1, pf1, _proof(pf1, p1.pid)))
+        st = runner._load()
+        st["handles"]["local-att-race-2"] = _legacy_row(
+            "att-race-2", p2.pid, id2, pg2, pf2, _proof(pf2, p2.pid))
+        runner._save(st)
+
+        # att-race-1 claims slot 0; att-race-2 gets deficit. Give att-race-1
+        # an explicit deficit row too (as if both had been blocked by a
+        # predecessor and att-race-1 rebound earlier).
+        scheduler.reconcile(
+            env.conn, {"local": runner}, now=env.clock.now(), project_id="p1")
+        with tx(env.conn):
+            scheduler._record_capacity_deficit(
+                env.conn, attempt_row(env, "att-race-1"),
+                reason="legacy-live-identity-slot-occupied", now=env.clock.now())
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id='acct-race'"
+        ).fetchone()[0] == "att-race-1"
+
+        # 2) All-or-nothing rollback on clear_account_capacity_deficit:
+        # kill p1 and manually stop att-race-1, while att-race-2 stays
+        # quarantined -> clearing account-wide must fail and clear neither.
+        p1.kill()
+        p1.wait(timeout=5)
+        _wait_pid_gone(p1.pid, id1)
+
+        # 3) Savepoint rollback inside an outer transaction preserves outer work
+        # and rolls back partial writes when a nested call raises mid-flight.
+        orig_release = scheduler.release_slots
+
+        def boom_release(conn, aid):
+            raise Conflict("injected-release-error")
+
+        with tx(env.conn):
+            env.conn.execute(
+                "INSERT INTO events (project_id, kind, actor, payload,"
+                " created_at) VALUES ('p1', 'test.marker', 't', '{}', ?)",
+                (now,))
+            with pytest.raises(Conflict, match="quarantined"):
+                scheduler.clear_account_capacity_deficit(
+                    env.conn, "acct-race", runners={"local": runner},
+                    now=env.clock.now())
+            with pytest.raises(Conflict, match="still live"):
+                scheduler.resolve_legacy_quarantine(
+                    env.conn, "att-race-2", runners={"local": runner},
+                    now=env.clock.now())
+            monkeypatch.setattr(scheduler, "release_slots", boom_release)
+            try:
+                with pytest.raises(Conflict, match="injected-release-error"):
+                    scheduler.resolve_legacy_quarantine(
+                        env.conn, "att-race-1", runners={"local": runner},
+                        now=env.clock.now())
+            finally:
+                monkeypatch.setattr(scheduler, "release_slots", orig_release)
+        assert env.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='test.marker'"
+        ).fetchone()[0] == 1
+        assert attempt_row(env, "att-race-1")["state"] == "quarantined"
+        assert {d["attempt_id"] for d in scheduler.account_capacity_deficits(
+            env.conn, "acct-race")} == {"att-race-1", "att-race-2"}
+
+        # Resolving att-race-1 atomically frees slot 0, rebinds att-race-2,
+        # clears ONLY att-race-1's deficit, and keeps acct-race blocked.
+        res1 = scheduler.resolve_legacy_quarantine(
+            env.conn, "att-race-1", runners={"local": runner},
+            now=env.clock.now())
+        assert res1["deficit_cleared"] is True
+        assert env.conn.execute(
+            "SELECT attempt_id FROM account_slots WHERE account_id='acct-race'"
+        ).fetchone()[0] == "att-race-2"
+        assert [d["attempt_id"] for d in scheduler.account_capacity_deficits(
+            env.conn, "acct-race")] == ["att-race-2"]
+
+        make_task(env, "t-race-new", selector=exact("acct-race"),
+                  backend="local")
+        with tx(env.conn):
+            att_blk, r_blk = scheduler.reserve(
+                env.conn, task_row(env, "t-race-new"), now=env.clock.now())
+        assert att_blk is None and r_blk == "capacity-deficit"
+
+        # 4) reserve() worker-slots-full rollback cleanly rolls back legacy
+        # quarantine/deficit mutations inside the same tx, leaving recovery
+        # intact for the next call once worker slots free.
+        aid_wf, _, h_wf = _seed_terminal_attempt(
+            env, attempt_id="att-wfull-leg", account_id="acct-wfull-leg")
+        pf_wf = tmp_path / "proof-wfull.json"
+        pf_wf.write_text("{bad")
+        st_wf = runner._load()
+        st_wf["handles"][h_wf] = _legacy_row(
+            aid_wf, 99999999, ("boot", "missing"), 99999999,
+            pf_wf, "deadbeef")
+        runner._save(st_wf)
+        env.conn.execute(
+            "INSERT INTO attempts (attempt_id, project_id, task_id,"
+            " task_revision, role, backend, account_id, state, fence,"
+            " external_handle, runner, created_at, updated_at)"
+            " VALUES ('succ-wf', 'p1', 't-succ-wf', 1, 'worker', 'local',"
+            " 'acct-wfull-leg', 'running', 998, 'local-succ-wf', 'local', ?, ?)",
+            (now, now))
+        env.conn.execute(
+            "UPDATE account_slots SET attempt_id='succ-wf'"
+            " WHERE account_id='acct-wfull-leg' AND ordinal=0")
+        for row_ws in env.conn.execute(
+                "SELECT ordinal FROM worker_slots WHERE attempt_id IS NULL"
+        ).fetchall():
+            env.conn.execute(
+                "UPDATE worker_slots SET attempt_id='succ-wf' WHERE ordinal=?",
+                (row_ws["ordinal"],))
+            break
+        make_account(env, "acct-wfull", grants=[("p1", "worker", "local")])
+        make_task(env, "t-wfull-new", selector=exact("acct-wfull"),
+                  backend="local")
+        with pytest.raises(Conflict, match="worker-slots-full"):
+            with tx(env.conn):
+                scheduler.reserve(
+                    env.conn, task_row(env, "t-wfull-new"), now=env.clock.now())
+        assert task_row(env, "t-wfull-new")["status"] == "eligible"
+        assert attempt_row(env, aid_wf)["state"] == "stopped"
+        assert scheduler.account_capacity_deficits(
+            env.conn, "acct-wfull-leg") == []
+        env.conn.execute(
+            "UPDATE worker_slots SET attempt_id=NULL WHERE attempt_id='succ-wf'")
+        p2.kill()
+        p2.wait(timeout=5)
+        _wait_pid_gone(p2.pid, id2)
+        scheduler.resolve_legacy_quarantine(
+            env.conn, "att-race-2", runners={"local": runner},
+            now=env.clock.now())
+        with tx(env.conn):
+            att_wf_ok, r_wf_ok = scheduler.reserve(
+                env.conn, task_row(env, "t-wfull-new"), now=env.clock.now())
+        assert att_wf_ok is not None and r_wf_ok is None
+        assert attempt_row(env, aid_wf)["state"] == "quarantined"
+        assert len(scheduler.account_capacity_deficits(
+            env.conn, "acct-wfull-leg")) == 1
+
+        # 5) simulate_pass() on in-memory snapshot BEFORE reconcile() reads
+        # real runner/intent files without corrupting source DB.
+        scheduler.ensure_worker_slots(env.conn, 3)
+        with tx(env.conn):
+            env.conn.execute(
+                "UPDATE tasks SET status='closed' WHERE task_id='t-race-new'")
+            env.conn.execute(
+                "UPDATE dispatch_intents SET status='abandoned'"
+                " WHERE attempt_id=?", (att_wf_ok["attempt_id"],))
+            env.conn.execute(
+                "UPDATE attempts SET state='stopped' WHERE attempt_id=?",
+                (att_wf_ok["attempt_id"],))
+            scheduler.release_slots(env.conn, att_wf_ok["attempt_id"])
+        aid_sim, _, h_sim = _seed_terminal_attempt(
+            env, attempt_id="att-sim-mod", account_id="acct-sim-mod",
+            task_id="t-sim-old", task_status="closed")
+        _write_local_state(env, h_sim, _scoped_process_row(
+            aid_sim, scope_exit_proof="systemd-unit-gone-v1",
+            tree_exit_proof="systemd-unit-gone-v1"))
+        scheduler._write_launch_intent(env.conn, aid_sim)
+        scheduler._settle_launch_intent(env.conn, aid_sim)
+        aid_sim_u, _, h_sim_u = _seed_terminal_attempt(
+            env, attempt_id="att-sim-unset", account_id="acct-sim-unset",
+            task_id="t-sim-uold", task_status="closed")
+        _write_local_state(env, h_sim_u, _scoped_process_row(
+            aid_sim_u, scope_exit_proof="systemd-unit-gone-v1",
+            tree_exit_proof="systemd-unit-gone-v1"))
+        scheduler._write_launch_intent(env.conn, aid_sim_u)
+        make_task(env, "t-sim-next", selector=exact("acct-sim-mod"),
+                  backend="local")
+        make_task(env, "t-sim-unsettled", selector=exact("acct-sim-unset"),
+                  backend="local")
+        make_task(env, "t-sim-deficit", selector=exact("acct-wfull-leg"),
+                  backend="local")
+        monkeypatch.setattr(
+            scheduler, "_observe_scope_state",
+            lambda rec: ("gone", {"load_state": "not-found",
+                                  "active_state": "inactive"}))
+        sim = scheduler.simulate_pass(
+            env.conn, {"local": _LaunchStubRunner(None)}, now=env.clock.now())
+        dec_by_task = {d["task_id"]: d for d in sim["p1"]["decisions"]}
+        assert dec_by_task["t-sim-next"]["outcome"] == "dispatch"
+        assert dec_by_task["t-sim-unsettled"]["outcome"] == "wait"
+        assert dec_by_task["t-sim-unsettled"]["wait_reason"] == "capacity-full"
+        assert dec_by_task["t-sim-deficit"]["outcome"] == "wait"
+        assert dec_by_task["t-sim-deficit"]["wait_reason"] == "capacity-deficit"
+        assert attempt_row(env, aid_sim)["state"] == "stopped"
+        assert attempt_row(env, aid_sim_u)["state"] == "stopped"
+    finally:
+        for p in (p1, p2):
+            try:
+                p.kill()
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=5)
