@@ -339,9 +339,10 @@ def test_ac_r2_malformed_json_with_secret_refused_without_secret_is_unparsable(
     p2.mkdir()
     runner2, _inbox2 = _seeded_runner(p2, write_report="{not valid json")
     col2 = runner2.collect("local-att")
-    assert col2["output"] == "{not valid json"
-    assert "report_error" not in col2
-    res2 = outputs.parse_worker_report(col2["output"])
+    assert col2["output"] is None
+    assert col2["report_error"] == "unparsable"
+    assert "{not valid json" not in repr(col2)
+    res2 = outputs.parse_output("worker", col2["output"])
     failure2 = outputs.classify_failure(res2, col2["log"], exit_code=0)
     assert failure2.error_class == "incorrect_result"
     assert failure2.counts_against_budget is True
@@ -398,19 +399,21 @@ def test_ac_r2_lead_reproducer_prefix_escaped_secret_refused_end_to_end(tmp_path
     "",
     "   \n\t ",
 ])
-def test_ac_r2_non_strict_report_returned_and_rejected_by_strict_parser(
+def test_ac_r2_non_strict_report_refused_without_returning_content(
         tmp_path, payload):
     assert outputs.worker_report_secret_shaped(payload) is False
     runner, _inbox = _seeded_runner(tmp_path, write_report=payload)
     col = runner.collect("local-att")
-    assert col["output"] == payload
-    assert "report_error" not in col
-    assert col["log"] == outputs.worker_report_channel_log()
+    assert col["output"] is None
+    assert col["report_error"] == "unparsable"
+    assert col["log"] == outputs.worker_report_channel_log("unparsable")
+    if payload.strip():
+        assert payload not in repr(col)
     strict_res = outputs.parse_worker_report(payload)
     assert not strict_res.ok
     assert strict_res.doc is None
     failure = outputs.classify_failure(
-        outputs.parse_worker_report(col["output"]), col["log"], exit_code=0)
+        outputs.parse_output("worker", col["output"]), col["log"], exit_code=0)
     assert failure.error_class == "incorrect_result"
     assert failure.counts_against_budget is True
     assert failure.evidence.startswith("worker report unparsable: ")
@@ -448,9 +451,8 @@ def test_ac_r2_d291_escaped_glued_residual_and_literal_backslash(tmp_path):
     assert outputs.worker_report_secret_shaped(glued_prefixed) is False
     runner, _inbox = _seeded_runner(tmp_path, write_report=glued_prefixed)
     col = runner.collect("local-att")
-    assert col["output"] == glued_prefixed
-    assert "report_error" not in col
-    assert not outputs.parse_worker_report(col["output"]).ok
+    assert col["output"] is None
+    assert col["report_error"] == "unparsable"
 
     literal_backslash = json.dumps(
         _report(summary=r"\u0073k-abcdefghijklmnop")
@@ -465,7 +467,7 @@ def test_ac_r2_invalid_utf8_refused_and_scanned_for_secrets(tmp_path):
         p1, write_report=lambda target: target.write_bytes(b'{"a": "\xff\xfe"}'))
     col1 = runner1.collect("local-att")
     assert col1["output"] is None
-    assert col1["report_error"] == "unreadable"
+    assert col1["report_error"] == "unparsable"
 
     p2 = tmp_path / "bad_utf8_secret"
     p2.mkdir()
@@ -747,8 +749,8 @@ def test_ac_r4_missing_report_is_incorrect_result(env, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("mode", "expected_error", "expected_evidence"),
     [
-        ("prefix_clean", None, "worker report unparsable: report must be one strict JSON object"),
-        ("suffix_clean", None, "worker report unparsable: report must be one strict JSON object"),
+        ("prefix_clean", "unparsable", "worker report unparsable: invalid JSON"),
+        ("suffix_clean", "unparsable", "worker report unparsable: invalid JSON"),
         ("prefix_escaped_secret", "secret-shaped", "worker report secret-shaped"),
         ("malformed_escaped_secret", "secret-shaped", "worker report secret-shaped"),
     ],
@@ -760,12 +762,8 @@ def test_ac_r4_non_strict_or_escaped_secret_not_persisted_in_autopilot(
     submissions, or leaked via collect output/events."""
     report, attempt_id, _runner, terminal = _run_integration(
         env, tmp_path, monkeypatch, mode)
-    if expected_error is None:
-        assert terminal["output"] is not None
-        assert "report_error" not in terminal
-    else:
-        assert terminal["output"] is None
-        assert terminal["report_error"] == expected_error
+    assert terminal["output"] is None
+    assert terminal["report_error"] == expected_error
     assert report.submitted == []
     assert env.conn.execute(
         "SELECT COUNT(*) FROM submissions WHERE attempt_id=?",
@@ -779,7 +777,7 @@ def test_ac_r4_non_strict_or_escaped_secret_not_persisted_in_autopilot(
     assert payload["counts_against_budget"] is True
     assert task_row(env, "t1")["repair_count"] == 1
     direct = outputs.classify_failure(
-        outputs.parse_worker_report(terminal["output"]),
+        outputs.parse_output("worker", terminal["output"]),
         terminal["log"], exit_code=0)
     assert direct.error_class == "incorrect_result"
     assert direct.counts_against_budget is True

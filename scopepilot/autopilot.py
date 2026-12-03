@@ -1319,11 +1319,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         collected_diagnostics[att["attempt_id"]] = diagnostics
         scheduler.record_attempt_end(conn, att["attempt_id"], now=now,
                                      diagnostics=diagnostics)
-        if (att["role"] == "worker" and isinstance(log_text, str)
-                and log_text.startswith(outputs.WORKER_REPORT_CHANNEL)):
-            res = outputs.parse_worker_report(output_text)
-        else:
-            res = outputs.parse_output(att["role"], output_text)
+        res = outputs.parse_output(att["role"], output_text)
         if att["role"] == "worker":
             entry = _collect_worker(conn, att, res, col, log_text, policy,
                                     project_id, now, pending_workers,

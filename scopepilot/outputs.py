@@ -288,10 +288,11 @@ def read_worker_report(path, *, canary_values=(),
     """Read the fixed worker-report file under the T1/T2 constraints.
 
     Returns ``(text, None)`` on success or ``(None, reason)`` with reason
-    one of missing|not-regular|oversize|secret-shaped|unreadable.
+    one of missing|not-regular|oversize|secret-shaped|unreadable|unparsable.
     The path is opened with O_NOFOLLOW and validated by fstat before a
-    bounded read. D-291 secret scanning precedes returning content; strict
-    JSON validation occurs when the worker report is parsed.
+    bounded read. The entire payload must be one strict JSON object and pass
+    D-291 secret scanning; rejected content is never returned, stored or
+    logged by the coordinator.
     """
     # O_NONBLOCK matters for hostile FIFOs: the regular-file fstat check
     # happens only after open, and a blocking FIFO open would otherwise hang
@@ -337,9 +338,10 @@ def read_worker_report(path, *, canary_values=(),
         fallback = data.decode("utf-8", "replace")
         if worker_report_secret_shaped(fallback, canary_values=canary_values):
             return None, "secret-shaped"
-        return None, "unreadable"
-    if worker_report_secret_shaped(text, canary_values=canary_values):
-        return None, "secret-shaped"
+        return None, "unparsable"
+    _doc, err = _strict_worker_report_dict(text, canary_values=canary_values)
+    if err is not None:
+        return None, err
     return text, None
 
 
@@ -568,6 +570,9 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
         if log_text.startswith(WORKER_REPORT_CHANNEL + ":"):
             report_error = log_text.split(":", 1)[1]
         if result is None or result.error == EMPTY:
+            if report_error == "unparsable":
+                return Failure("incorrect_result", True,
+                               "worker report unparsable: invalid JSON")
             if report_error:
                 return Failure("incorrect_result", True,
                                "worker report " + report_error)
