@@ -79,7 +79,8 @@ _BLOCKING_SEVERITIES = ("P1", "P2")
 
 # Coordinator-read worker report channel (M27C/D-290, D-291): a fixed file
 # in the attempt inbox, never worker stdout. Strict JSON string values are
-# scanned at every depth for the D-268/D-291 key shapes (never property names);
+# scanned at every depth for the D-268/D-291 key shapes; D-293 also scans
+# property names not declared anywhere in the worker-report schema.
 # matching content is refused whole rather than redacted because the report
 # itself is authority-bearing structured output.
 WORKER_REPORT_MAX_BYTES = 64 * 1024
@@ -97,6 +98,22 @@ WORKER_REPORT_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 WORKER_REPORT_CHANNEL = "scopepilot-worker-report/v1"
+
+
+def _declared_report_names():
+    names = set()
+    stack = [schemas.load_schema("worker_report")]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            names.update(node.get("properties", {}))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return frozenset(names)
+
+
+_REPORT_DECLARED_NAMES = _declared_report_names()
 
 
 class _SecretFound(Exception):
@@ -199,7 +216,8 @@ def _decode_json_escapes(text):
 def worker_report_secret_shaped(text, *, canary_values=()):
     """True when strict JSON string values carry a D-291 key shape.
 
-    Property names are never scanned (unknown keys fail schema validation).
+    Names declared in the worker-report schema are exempt; other names are
+    scanned under D-293 because free-form maps can be stored in a submission.
     When ``text`` is not valid strict JSON, scans both raw ``text`` and
     JSON-escape-decoded ``text`` for the same key shapes so malformed,
     prefixed/suffixed, or truncated escaped-secret payloads are still refused.
@@ -213,7 +231,10 @@ def worker_report_secret_shaped(text, *, canary_values=()):
     def _pairs_hook(pairs):
         # Inspect every pair value before dict() collapses duplicate keys;
         # nested dicts have already been checked bottom-up.
-        for _k, v in pairs:
+        for key, v in pairs:
+            if (key not in _REPORT_DECLARED_NAMES
+                    and _string_has_secret_shape(key, canary_lower)):
+                raise _SecretFound()
             if isinstance(v, (str, list)) and _value_has_secret_shape(
                     v, canary_lower):
                 raise _SecretFound()
@@ -581,7 +602,8 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
         if result.error == NOT_JSON and result.detail == "secret-shaped":
             return Failure("incorrect_result", True,
                            "worker report secret-shaped")
-        detail = result.detail or result.error
+        detail = ("invalid JSON" if result.error == NOT_JSON
+                  else "invalid schema")
         return Failure("incorrect_result", True,
                        f"worker report unparsable: {detail}")
     if log_text is None:

@@ -536,6 +536,17 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
                      payload=json.dumps({
                          "attempt_id": att["attempt_id"],
                          "error_class": failure.error_class,
+                         **({"reason": failure.evidence}
+                            if failure.evidence in {
+                                "worker report missing",
+                                "worker report not-regular",
+                                "worker report oversize",
+                                "worker report secret-shaped",
+                                "worker report unreadable",
+                                "worker report unparsable: invalid JSON",
+                                "worker report unparsable: invalid schema",
+                                "worker report unparsable: no output",
+                            } else {}),
                          "counts_against_budget":
                              failure.counts_against_budget,
                          "failed_account": att["account_id"],

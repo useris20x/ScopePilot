@@ -59,7 +59,7 @@ def _seeded_runner(tmp_path, *, exit_code=0, write_report=None, report_name="wor
 def test_ac_r1_prompt_renders_report_contract():
     packet = {
         "task_id": "t1", "task_revision": 2, "project_id": "p1",
-        "goal_revision": "G1", "milestone_revision": "M1", "role": "worker",
+        "goal_revision": "G1", "milestone_revision": "M1", "role": "worker", "backend": "local",
         "outcome_id": "O1", "candidate_ref": "refs/scopepilot/attempts/a/candidate",
         "base_sha": "b" * 40, "allowed_paths": ["canary.py"],
         "criterion_ids": [], "check_specs": [], "deadline_at": 123,
@@ -72,6 +72,13 @@ def test_ac_r1_prompt_renders_report_contract():
                 "checks", "risks"):
         assert key in prompt
     assert "stdout is not the worker report channel" in prompt
+    acpx = scheduler._prompt({**packet, "backend": "acpx"})
+    assert "$SCOPEPILOT_REPORT_PATH" not in acpx
+    assert "reply with the candidate git SHA and a worker report" in acpx
+    critic = scheduler._prompt({**packet, "role": "critic"})
+    assert "$SCOPEPILOT_REPORT_PATH" in critic
+    assert "critic_verdict" in critic
+    assert "worker_report object" not in critic
 
 
 class _FakeProc:
@@ -152,6 +159,18 @@ def test_ac_r2_valid_report_is_collect_output(tmp_path):
     col = runner.collect("local-att")
     assert col["outcome"] == "completed"
     assert col["output"] == text
+
+
+def test_local_critic_uses_same_file_channel_with_verdict_schema(tmp_path):
+    verdict = {"schema_version": 1, "review_job_id": "review-1",
+               "gate": "task", "project_id": "p1",
+               "subject_revision": "t1-r1", "criteria_revision": "1",
+               "verdict": "PASS", "findings": [], "assumptions": []}
+    text = json.dumps(verdict)
+    runner, _ = _seeded_runner(tmp_path, write_report=text)
+    col = runner.collect("local-att")
+    assert col["output"] == text
+    assert outputs.parse_output("critic", col["output"]).ok
     assert "report_error" not in col
 
 
@@ -283,20 +302,21 @@ def test_ac_r2_d291_valid_task_paths_and_keys_pass(tmp_path):
     assert parsed.ok
 
 
-def test_ac_r2_d291_property_names_not_scanned_unknown_keys_fail_schema(tmp_path):
-    """D-291: property names are not scanned as secret values; unknown keys
-    instead fail strict schema validation as unparsable."""
-    doc = _report(**{"sk_0123456789abcdef": "benign"})
-    payload = json.dumps(doc)
-    runner, _inbox = _seeded_runner(tmp_path, write_report=payload)
+def test_d293_freeform_property_names_are_scanned(tmp_path):
+    good = tmp_path / "good"
+    good.mkdir()
+    payload = json.dumps(_report(threat_map={"T1": "mitigated"}))
+    runner, _ = _seeded_runner(good, write_report=payload)
+    assert runner.collect("local-att")["output"] == payload
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    secret = "sk_0123456789abcdef"
+    runner, _ = _seeded_runner(
+        bad, write_report=json.dumps(_report(threat_map={secret: "mitigated"})))
     col = runner.collect("local-att")
-    assert col["output"] == payload
-    assert "report_error" not in col
-    res = outputs.parse_output("worker", col["output"])
-    assert res.error == outputs.SCHEMA_INVALID
-    failure = outputs.classify_failure(res, col["log"], exit_code=0)
-    assert failure.error_class == "incorrect_result"
-    assert failure.evidence.startswith("worker report unparsable: ")
+    assert col["output"] is None
+    assert col["report_error"] == "secret-shaped"
+    assert secret not in repr(col)
 
 
 def test_ac_r2_d291_duplicate_key_earlier_secret_value_refused(tmp_path):
@@ -739,6 +759,7 @@ def test_ac_r4_missing_report_is_incorrect_result(env, tmp_path, monkeypatch):
     payload = json.loads(rows[-1]["payload"])
     assert payload["error_class"] == "incorrect_result"
     assert payload["counts_against_budget"] is True
+    assert payload["reason"] == "worker report missing"
     assert env.conn.execute(
         "SELECT COUNT(*) FROM submissions WHERE attempt_id=?",
         (attempt_id,)).fetchone()[0] == 0
@@ -775,6 +796,7 @@ def test_ac_r4_non_strict_or_escaped_secret_not_persisted_in_autopilot(
     payload = json.loads(rows[-1]["payload"])
     assert payload["error_class"] == "incorrect_result"
     assert payload["counts_against_budget"] is True
+    assert payload["reason"] == expected_evidence
     assert task_row(env, "t1")["repair_count"] == 1
     direct = outputs.classify_failure(
         outputs.parse_output("worker", terminal["output"]),

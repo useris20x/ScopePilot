@@ -2879,6 +2879,25 @@ def _prompt(packet):
                      + "\n".join(rendered))
     if packet.get("deadline_at") is not None:
         lines.append(f"Deadline: {packet['deadline_at']}.")
+    if packet.get("backend") != "local":
+        lines.append(
+            f"Push your finished commit to {packet['candidate_ref']} "
+            "(git push origin HEAD:<ref>) and reply with the candidate git "
+            "SHA and a worker report.")
+        return "\n".join(lines)
+    if packet["role"] == "critic":
+        lines.append(
+            "Write ONE strict JSON critic_verdict object to "
+            "$SCOPEPILOT_REPORT_PATH and exit. Required keys: "
+            "schema_version, review_job_id, gate, project_id, "
+            "subject_revision, criteria_revision, verdict, findings, "
+            "assumptions. Use schema_version 1 and gate task. The critic "
+            "task ID is critic-<subject>-r<revision>-<attempt>; set "
+            "subject_revision to <subject>-r<revision> and "
+            "criteria_revision to <revision>. Review the base commit. "
+            "Do not rely "
+            "on stdout for the verdict.")
+        return "\n".join(lines)
     required = (
         "schema_version, project_id, task_id, task_revision, attempt_id, "
         "candidate_sha, changed_files, ac_map, checks, risks")
