@@ -610,8 +610,9 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
   against AO 0.15.6, but a supervised `AoRunner` backend handoff is still
   pending: `run start` does not dispatch `ao` tasks; spawn them explicitly
   with `ao spawn-worker`.
-- Verifier executes checks as the current uid with a scrubbed env
-  (recorded shortcut) — needs `setpriv`/`bwrap` + no-network before live.
+- Verifier checks run by default in a rootless bwrap sandbox with no
+  network and a private pid namespace; the same uid is kept (no uid
+  isolation). Mode `off` is an operator opt-out.
 - The worker sandbox shares the host network namespace at the same uid
   (recorded shortcut S-2, carried to P-5) — loopback TCP and host
   abstract AF_UNIX endpoints stay reachable and cannot be masked by
