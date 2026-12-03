@@ -89,8 +89,8 @@ Test layout mirrors spec §9: `smoke`, `unit`, `integration`, `live`.
   `update-ref`/`fetch` inside the canonical repo; pushes land only in
   `refs/scopepilot/attempts/*` or `refs/scopepilot/checkpoints/*`
   (enforced by the canonical repo's update hook).
-- Verifier shortcut (recorded): checks run as the current uid with a
-  scrubbed env, no uid/netns isolation — upgrade before live release.
+- Verifier sandbox: rootless bwrap by default — no network, private pid
+  namespace, same uid (no uid isolation); mode `off` is an operator opt-out.
 - Sandbox shortcut S-2 (recorded, D-243): the worker shares the host
   network namespace at the same uid — loopback TCP and host abstract
   AF_UNIX endpoints stay reachable and cannot be masked by mounts;
