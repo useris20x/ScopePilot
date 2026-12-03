@@ -232,6 +232,8 @@ def main(argv=None):
     c.add_argument("id")
     c = ssub.add_parser("stop")
     c.add_argument("--id", required=True)
+    c = ssub.add_parser("resolve")
+    c.add_argument("--id", required=True)
     c = ssub.add_parser("handoff")
     c.add_argument("--id", required=True)
     c.add_argument("--backend", required=True,
@@ -681,6 +683,10 @@ def _dispatch(args, conn, clock):
             conn, args.id, now=now,
             runner=_attempt_runner(conn, args.id, _all_runners(args)))
         return {"attempt_id": args.id, "state": "stopped"}
+
+    if args.cmd == "attempt" and args.sub == "resolve":
+        return scheduler.resolve_legacy_quarantine(
+            conn, args.id, runners=_all_runners(args), now=now)
 
     if args.cmd == "attempt" and args.sub == "handoff":
         # D-44: handoff releases the source attempt's slots inside

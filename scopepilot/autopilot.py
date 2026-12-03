@@ -224,6 +224,258 @@ def _eligible_fallback_primary(conn, task, policy, *, project_id, tried, now):
     return primary
 
 
+def _task_row_dict(task):
+    return {k: task[k] for k in task.keys()}
+
+
+def _retry_selector_spend_permitted(conn, task, policy, selector):
+    """Whether the task policy authorizes a concrete retry selector.
+
+    Failover runs before the next dispatch pass, but the spend decision must
+    not be deferred until after an incompatible exact selector has been
+    pinned. Reuse the scheduler's canonical gate on a row copy; refusals
+    fail closed here without escalating or writing usage."""
+    if policy is None:
+        return False
+    probe = _task_row_dict(task)
+    probe["account_selector"] = json.dumps(selector)
+    try:
+        scheduler._check_dispatch_spend(conn, policy, probe)
+    except ScopePilotError:
+        return False
+    return True
+
+
+def _retry_model_estimates(task, policy, pool_sel):
+    """Positive-cost estimates already bound to a model by the task or its
+    role route. They are never transferred to a different model."""
+    estimates = {}
+    sels = []
+    try:
+        sels.append(json.loads(task["account_selector"]))
+    except (TypeError, json.JSONDecodeError):
+        pass
+    if isinstance(pool_sel, dict):
+        sels.append(pool_sel)
+    if policy is not None:
+        try:
+            sels.append(policy_mod.route(policy, task["role"]))
+        except ScopePilotError:
+            pass
+    for sel in sels:
+        model = sel.get("model") if isinstance(sel, dict) else None
+        est = sel.get("est_usd") if isinstance(sel, dict) else None
+        if isinstance(model, str) and model and est is not None:
+            estimates.setdefault(model, est)
+    return estimates
+
+
+def _ordered_failover_accounts(conn, pool_sel, failed_account, task, policy,
+                               *, project_id, tried, now):
+    """Untried pool members in failover order, ignoring model constraints.
+
+    The scan selector deliberately drops model/est_usd: model fit is
+    evaluated per candidate below so a cross-provider failover can choose a
+    catalog-compatible model instead of silently discarding the constraint."""
+    if not isinstance(pool_sel, dict) or pool_sel.get("mode") != "pool":
+        return []
+    scan_sel = {k: v for k, v in pool_sel.items()
+                if k not in ("model", "est_usd")}
+    ordered = []
+    seen = set(tried)
+    while True:
+        cand = accounts.next_pool_member(
+            conn, scan_sel, failed_account, project_id=project_id,
+            role=task["role"], backend=task["backend"], tried_accounts=seen,
+            now=now or 0)
+        if cand is None or cand in ordered:
+            break
+        ordered.append(cand)
+        seen.add(cand)
+    return ordered
+
+
+def _account_model_candidates(conn, account_id, preferred=()):
+    """Deterministic concrete-model candidates for an account: preferred
+    first, then free/lower-risk catalog rows before paid or unknown rows."""
+    rows = accounts.get_account_models(conn, account_id)
+    out = []
+    seen = set()
+
+    def add(mid):
+        if (isinstance(mid, str) and mid and mid not in seen
+                and mid != scheduler.DEFAULT_DISPATCH_MODEL):
+            seen.add(mid)
+            out.append(mid)
+
+    for mid in preferred:
+        add(mid)
+
+    def rank(mid):
+        row = rows[mid]
+        risky = row["paid"] or row["tier"] == "unknown"
+        return (risky, mid)
+
+    for mid in sorted(rows, key=rank):
+        add(mid)
+    return out
+
+
+def _retry_selector_for_account(conn, task, policy, account_id, *,
+                                preferred_model=None,
+                                include_alternatives=True, pool_sel=None,
+                                project_id, now):
+    """Exact retry selector for one failover account, or None when no
+    concrete model is both catalog-eligible there and policy-authorized."""
+    tier = threats.task_tier(task["risk"])
+    spend_limit = (policy_mod.spend_limit(policy, project_id)
+                   if policy is not None else None)
+    estimates = _retry_model_estimates(task, policy, pool_sel)
+    preferred = [preferred_model] if preferred_model else []
+    extra = ()
+    if include_alternatives:
+        routed_model = None
+        if policy is not None:
+            try:
+                routed_model = policy_mod.route(policy, task["role"]).get("model")
+            except ScopePilotError:
+                routed_model = None
+        extra = (routed_model,) if routed_model else ()
+    candidates = _account_model_candidates(
+        conn, account_id, preferred=(*preferred, *extra))
+    if not include_alternatives:
+        candidates = [m for m in candidates if m in preferred]
+    offered = accounts.get_account_models(conn, account_id)
+    for model in candidates:
+        if model not in offered:
+            continue
+        selector = {"mode": "exact", "id": account_id, "model": model}
+        if model in estimates:
+            selector["est_usd"] = estimates[model]
+        if accounts.eligibility(
+                conn, account_id, project_id=project_id, role=task["role"],
+                backend=task["backend"], now=now or 0, model=model,
+                tier=tier, spend_limit_usd=spend_limit) is not None:
+            continue
+        if _retry_selector_spend_permitted(conn, task, policy, selector):
+            return selector
+    return None
+
+
+def _modelless_retry_permitted(conn, task, policy, account_id):
+    """True only when dropping the model really means the authorized,
+    policy-declared backend-default classification — never when a routed
+    concrete model would silently replace it."""
+    if policy is None:
+        return False
+    selector = {"mode": "exact", "id": account_id}
+    probe = _task_row_dict(task)
+    probe["account_selector"] = json.dumps(selector)
+    try:
+        _model, _projected, is_default = scheduler._dispatch_cost(policy, probe)
+        if not is_default:
+            return False
+        scheduler._check_dispatch_spend(conn, policy, probe)
+    except ScopePilotError:
+        return False
+    return True
+
+
+def _failover_retry(conn, task, policy, pool_sel, failed_account, *,
+                    project_id, tried, now):
+    """Choose the failover account and exact retry selector.
+
+    A model on an exact-origin selector survives failover; a pool task's
+    routed model injection is not an exact-selector constraint. The original
+    exact model is preferred; cross-provider retries may use another
+    catalog-offered model only when the same task policy/spend gate
+    authorizes it. Dropping the model is a last resort and only for a
+    policy-permitted backend default."""
+    ordered = _ordered_failover_accounts(
+        conn, pool_sel, failed_account, task, policy, project_id=project_id,
+        tried=tried, now=now)
+    if not ordered:
+        return None, None
+    try:
+        task_sel = json.loads(task["account_selector"])
+    except (TypeError, json.JSONDecodeError):
+        task_sel = {}
+    started_as_pool = _primary_pool_selector(conn, task) is not None
+    preferred_model = None
+    if not started_as_pool:
+        preferred_model = (task_sel.get("model")
+                           if isinstance(task_sel, dict) else None)
+        if preferred_model is None and isinstance(pool_sel, dict):
+            preferred_model = pool_sel.get("model")
+    if preferred_model is None:
+        account_id = ordered[0]
+        return account_id, {"mode": "exact", "id": account_id}
+
+    for account_id in ordered:
+        selector = _retry_selector_for_account(
+            conn, task, policy, account_id, preferred_model=preferred_model,
+            include_alternatives=False, pool_sel=pool_sel,
+            project_id=project_id, now=now)
+        if selector is not None:
+            return account_id, selector
+    for account_id in ordered:
+        selector = _retry_selector_for_account(
+            conn, task, policy, account_id, preferred_model=preferred_model,
+            include_alternatives=True, pool_sel=pool_sel,
+            project_id=project_id, now=now)
+        if selector is not None:
+            return account_id, selector
+    for account_id in ordered:
+        if _modelless_retry_permitted(conn, task, policy, account_id):
+            return account_id, {"mode": "exact", "id": account_id}
+    return None, None
+
+
+_NO_SIGNATURE_EVIDENCE = "no failure signature found"
+
+
+def _signatureless_classification(failure, result=None):
+    """Whether classification failed to find provider-side evidence.
+
+    Unknown remains signatureless even when output is absent, because the
+    classifier never established either a provider cause or the report-channel
+    artifact failure. Once classification reaches incorrect_result, structured
+    artifact evidence — including binding mismatch or a missing/unparsable
+    worker report — outranks the provider diagnostic. Without the structured
+    Result context, only the exact terminal evidence emitted by
+    outputs.classify_failure for a valid artifact with no signature is treated
+    as signatureless; free-form incorrect_result evidence is never enough.
+    """
+    if failure.error_class == "unknown":
+        return True
+    if failure.error_class != "incorrect_result":
+        return False
+    if result is not None:
+        return result.error is None
+    return failure.evidence == _NO_SIGNATURE_EVIDENCE
+
+
+def _diagnostic_quota_failure(failure, runner, attempt_id, *, result=None):
+    """Use the trusted local-provider diagnostic only as a fallback for an
+    unknown/no-signature failure. It never reclassifies structured artifact
+    failure evidence such as worker-report failure or BINDING_MISMATCH."""
+    if runner is None or not _signatureless_classification(failure, result):
+        return failure
+    reader = getattr(runner, "read_provider_diagnostic", None)
+    if reader is None:
+        return failure
+    try:
+        diag = reader(attempt_id)
+    except Exception:
+        return failure
+    quota_diag = diag.get("quota_classifier") if isinstance(diag, dict) else None
+    if isinstance(quota_diag, dict) and quota_diag.get("outcome") == "quota":
+        return outputs.Failure(
+            "quota", False,
+            "provider diagnostic quota_classifier outcome=quota")
+    return failure
+
+
 def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
                   diagnostics=None, runner=None, failure=None):
     """Classify a terminal but unusable attempt, charge or spare the task
@@ -233,6 +485,8 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
         failure = outputs.classify_failure(
             res, log_text, exit_code=d.get("exit_code"),
             exit_signal=d.get("exit_signal"))
+        failure = _diagnostic_quota_failure(
+            failure, runner, att["attempt_id"], result=res)
     if att["account_id"]:
         if failure.error_class == "quota":
             accounts.set_health(conn, att["account_id"], "cooldown",
@@ -253,11 +507,11 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
     pool_sel = _primary_pool_selector(conn, task) or _failover_selector(
         task, policy)
     next_acc = None
+    retry_selector = None
     if pool_sel is not None:
-        next_acc = accounts.next_pool_member(
-            conn, pool_sel, att["account_id"], project_id=project_id,
-            role=task["role"], backend=task["backend"],
-            tried_accounts=tried, now=now or 0)
+        next_acc, retry_selector = _failover_retry(
+            conn, task, policy, pool_sel, att["account_id"],
+            project_id=project_id, tried=tried, now=now or 0)
     project_policy = json.loads(conn.execute(
         "SELECT policy FROM projects WHERE project_id=?",
         (project_id,)).fetchone()["policy"] or "{}")
@@ -298,7 +552,7 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
             conn.execute(
                 "UPDATE tasks SET account_selector=? WHERE task_id=?"
                 " AND task_revision=?",
-                (json.dumps({"mode": "exact", "id": next_acc}),
+                (json.dumps(retry_selector or {"mode": "exact", "id": next_acc}),
                  task["task_id"], task["task_revision"]))
         elif fallback_sel is not None:
             if json.loads(task["account_selector"]) != fallback_sel:
@@ -1065,7 +1319,11 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         collected_diagnostics[att["attempt_id"]] = diagnostics
         scheduler.record_attempt_end(conn, att["attempt_id"], now=now,
                                      diagnostics=diagnostics)
-        res = outputs.parse_output(att["role"], output_text)
+        if (att["role"] == "worker" and isinstance(log_text, str)
+                and log_text.startswith(outputs.WORKER_REPORT_CHANNEL)):
+            res = outputs.parse_worker_report(output_text)
+        else:
+            res = outputs.parse_output(att["role"], output_text)
         if att["role"] == "worker":
             entry = _collect_worker(conn, att, res, col, log_text, policy,
                                     project_id, now, pending_workers,

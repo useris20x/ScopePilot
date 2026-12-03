@@ -2879,10 +2879,18 @@ def _prompt(packet):
                      + "\n".join(rendered))
     if packet.get("deadline_at") is not None:
         lines.append(f"Deadline: {packet['deadline_at']}.")
+    required = (
+        "schema_version, project_id, task_id, task_revision, attempt_id, "
+        "candidate_sha, changed_files, ac_map, checks, risks")
     lines.append(
         f"Push your finished commit to {packet['candidate_ref']} "
-        "(git push origin HEAD:<ref>) and reply with the candidate git "
-        "SHA and a worker report.")
+        "(git push origin HEAD:<ref>). Then write ONE strict JSON "
+        "worker_report object to the file named by "
+        "$SCOPEPILOT_REPORT_PATH and exit. Required keys: "
+        f"{required}. Use schema_version 1, task_revision "
+        f"{packet['task_id']}-r{packet['task_revision']}, the attempt_id "
+        "from this packet, and the pushed candidate_sha. Do not rely on "
+        "stdout for the report; stdout is not the worker report channel.")
     return "\n".join(lines)
 
 

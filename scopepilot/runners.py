@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import quota, sandbox
+from . import outputs, quota, sandbox
 from .db import record_event
 
 OUTCOMES = ("completed", "needs_decision", "retryable_failure",
@@ -375,8 +375,8 @@ def _read_proc_table():
                 "ppid": int(parts[1]), "pgid": int(parts[2]),
                 "sid": int(parts[3]), "state": parts[0],
                 "identity": (boot, parts[19])}
-        except FileNotFoundError:
-            continue                    # exited during the scan
+        except (FileNotFoundError, ProcessLookupError):
+            continue                    # exited during the scan (ENOENT/ESRCH)
         except (OSError, IndexError, ValueError) as e:
             errors.append(f"pid {name}: {e}")
     return _ProcTable(table, errors=errors)
@@ -1416,6 +1416,8 @@ write_diag("launch-authorized", "starting")
 worker_env = {k: os.environ[k]
               for k in ("PATH", "HOME", "TERM", "SCOPEPILOT_PACKET")
               if k in os.environ}
+if "SCOPEPILOT_REPORT_PATH" in os.environ:
+    worker_env["SCOPEPILOT_REPORT_PATH"] = os.environ["SCOPEPILOT_REPORT_PATH"]
 out_r = out_w = err_r = err_w = info_r = info_w = None
 spawn_argv = list(child_argv)
 pass_fds = ()
@@ -2815,7 +2817,14 @@ class LocalRunner:
                         raise RuntimeError(
                             f"local packet {field} must be an existing "
                             f"absolute directory, got {path!r}")
+                # Resolve only the coordinator-owned inbox directory. Never
+                # realpath the report leaf: a preexisting worker symlink must
+                # be refused by O_NOFOLLOW at collection, not retarget the
+                # contracted fixed path outside the inbox.
+                report_path = os.path.join(os.path.realpath(inbox),
+                                           "worker-report.json")
                 env = self._catalog_env(packet, catalog)
+                env["SCOPEPILOT_REPORT_PATH"] = report_path
                 model = self._catalog_model(packet, launcher, catalog)
                 rw_paths = self._prepare_catalog_rw(catalog)
                 sandbox_ro, sandbox_rw = self._account_sandbox_paths(packet)
@@ -2937,6 +2946,7 @@ class LocalRunner:
                     "HOME": os.environ.get("HOME", "/tmp"),
                     "TERM": env.get("TERM", os.environ.get("TERM", "xterm")),
                     "SCOPEPILOT_PACKET": env["SCOPEPILOT_PACKET"],
+                    "SCOPEPILOT_REPORT_PATH": report_path,
                 }
             else:
                 worker_base_env = {
@@ -2947,6 +2957,7 @@ class LocalRunner:
                         env["SCOPEPILOT_PACKET"]
                         if env and "SCOPEPILOT_PACKET" in env
                         else json.dumps(packet)),
+                    "SCOPEPILOT_REPORT_PATH": report_path,
                 }
                 if not sandbox_off:
                     argv = self._sandbox_argv(
@@ -3900,6 +3911,15 @@ class LocalRunner:
                 "local cancel: pre-scope intent cannot prove termination")
         self._cancel_legacy_handle(handle, state, h)
 
+    @staticmethod
+    def _read_worker_report(h):
+        """Read only the fixed report path inside the attempt inbox."""
+        inbox = h.get("inbox")
+        if not isinstance(inbox, str) or not inbox:
+            return None, "missing"
+        path = os.path.join(os.path.realpath(inbox), "worker-report.json")
+        return outputs.read_worker_report(path)
+
     def collect(self, handle: str) -> dict:
         h = self._load()["handles"].get(handle)
         if not h:
@@ -3990,14 +4010,23 @@ class LocalRunner:
             })
 
         outcome = "completed" if rc == 0 else "unknown"
-        return _with_diag({
+        report_text, report_error = self._read_worker_report(h)
+        out = {
             "outcome": outcome,
             "handle": handle,
             "status": "exited",
             "pid": h.get("pid"),
             "exit_code": rc,
             "exit_signal": exit_signal,
-        })
+            "output": report_text,
+        }
+        if report_error is not None:
+            out["report_error"] = report_error
+        if rc == 0:
+            # Fixed coordinator-generated channel evidence, never worker
+            # stdout or bytes read from the worker log.
+            out["log"] = outputs.worker_report_channel_log(report_error)
+        return _with_diag(out)
 
     def probe(self, attempt_id: str) -> str:
         """Reconciliation evidence: 'launched', 'never' or 'unknown'.
@@ -4023,7 +4052,8 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _ENV_SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.I)
 # Names the constructed environment owns outright; extra_env may never
 # override them even when env_allowlisted (F2).
-_ENV_PROTECTED = {"PATH", "HOME", "TERM", "LANG", "SCOPEPILOT_PACKET"}
+_ENV_PROTECTED = {"PATH", "HOME", "TERM", "LANG", "SCOPEPILOT_PACKET",
+                "SCOPEPILOT_REPORT_PATH"}
 
 # The ONLY allowlist a worker environment may draw from (F2): the fixed
 # ScopePilot-owned TRUSTED_ENV minus the names the runner itself owns.

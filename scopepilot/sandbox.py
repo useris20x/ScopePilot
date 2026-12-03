@@ -95,8 +95,8 @@ SANDBOX_GID = "1500"
 # The only names a sandboxed worker may receive. ScopePilot-owned.
 TRUSTED_ENV = frozenset({
     "PATH", "HOME", "TERM", "LANG", "TZ",
-    # the attempt wire packet
-    "SCOPEPILOT_PACKET",
+    # the attempt wire packet and fixed worker report path
+    "SCOPEPILOT_PACKET", "SCOPEPILOT_REPORT_PATH",
     # uid 1500 has no passwd entry: `git commit` cannot auto-detect an
     # identity, so the worker gets one explicitly.
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",

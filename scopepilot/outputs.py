@@ -41,9 +41,12 @@ causes return counts_against_budget=False; an unusable, misbound,
 unexplained or unconfirmed failure counts against the budget.
 """
 
+import errno
 import json
+import os
 import re
 import signal
+import stat
 from dataclasses import dataclass, replace
 
 from . import schemas
@@ -73,6 +76,271 @@ _BINDING_KEYS = {
 }
 
 _BLOCKING_SEVERITIES = ("P1", "P2")
+
+# Coordinator-read worker report channel (M27C/D-290, D-291): a fixed file
+# in the attempt inbox, never worker stdout. Strict JSON string values are
+# scanned at every depth for the D-268/D-291 key shapes (never property names);
+# matching content is refused whole rather than redacted because the report
+# itself is authority-bearing structured output.
+WORKER_REPORT_MAX_BYTES = 64 * 1024
+WORKER_REPORT_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk[-_][a-z0-9_-]{16,}"
+    r"|gh[pousr]_[a-z0-9]{20,}"
+    r"|github_pat_"
+    r"|xox[abposr]-"
+    r"|(?:akia|asia)[a-z0-9]{16}"
+    r"|eyj[a-z0-9_-]{10,}\."
+    r"|glpat-[a-z0-9_-]{16,}"
+    r"|-----begin"
+    r")",
+    re.IGNORECASE,
+)
+WORKER_REPORT_CHANNEL = "scopepilot-worker-report/v1"
+
+
+class _SecretFound(Exception):
+    pass
+
+
+def worker_report_channel_log(report_error=None):
+    """Coordinator-generated evidence token for the report channel.
+
+    LocalRunner must not read worker logs, so it uses the existing log slot
+    for this fixed non-provider token; it carries no worker-controlled bytes.
+    """
+    return (WORKER_REPORT_CHANNEL + ":" + report_error
+            if report_error else WORKER_REPORT_CHANNEL)
+
+
+def _string_has_secret_shape(text, canary_lower):
+    if WORKER_REPORT_SECRET_RE.search(text):
+        return True
+    if canary_lower:
+        low = text.lower()
+        for value in canary_lower:
+            if value in low:
+                return True
+    return False
+
+
+def _value_has_secret_shape(node, canary_lower):
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if _string_has_secret_shape(cur, canary_lower):
+                return True
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+    return False
+
+
+def _decode_json_escapes(text):
+    """Best-effort single-pass decoder for JSON string escape sequences.
+
+    Used only when strict ``json.loads`` rejects non-strict/malformed report
+    text so ``\\uXXXX`` (including UTF-16 surrogate pairs) and ``\\/`` escapes
+    cannot hide D-291 secret shapes inside prefix/suffix/truncated payloads.
+    """
+    out = []
+    i = 0
+    n = len(text)
+    simple = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    while i < n:
+        ch = text[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+            continue
+        if nxt == "u" and i + 6 <= n:
+            hex4 = text[i + 2:i + 6]
+            try:
+                code = int(hex4, 16)
+            except ValueError:
+                out.append(ch)
+                i += 1
+                continue
+            if 0xD800 <= code <= 0xDBFF and i + 12 <= n and text[i + 6:i + 8] == "\\u":
+                low_hex = text[i + 8:i + 12]
+                try:
+                    low = int(low_hex, 16)
+                except ValueError:
+                    low = -1
+                if 0xDC00 <= low <= 0xDFFF:
+                    cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    out.append(chr(cp))
+                    i += 12
+                    continue
+            out.append("\ufffd" if 0xD800 <= code <= 0xDFFF else chr(code))
+            i += 6
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def worker_report_secret_shaped(text, *, canary_values=()):
+    """True when strict JSON string values carry a D-291 key shape.
+
+    Property names are never scanned (unknown keys fail schema validation).
+    When ``text`` is not valid strict JSON, scans both raw ``text`` and
+    JSON-escape-decoded ``text`` for the same key shapes so malformed,
+    prefixed/suffixed, or truncated escaped-secret payloads are still refused.
+    """
+    if not isinstance(text, str):
+        return False
+    canary_lower = tuple(
+        v.lower() for v in (canary_values or ())
+        if isinstance(v, str) and v)
+
+    def _pairs_hook(pairs):
+        # Inspect every pair value before dict() collapses duplicate keys;
+        # nested dicts have already been checked bottom-up.
+        for _k, v in pairs:
+            if isinstance(v, (str, list)) and _value_has_secret_shape(
+                    v, canary_lower):
+                raise _SecretFound()
+        return dict(pairs)
+
+    try:
+        doc = json.loads(
+            text, parse_constant=_reject_constant,
+            object_pairs_hook=_pairs_hook)
+    except _SecretFound:
+        return True
+    except (ValueError, RecursionError):
+        if _string_has_secret_shape(text, canary_lower):
+            return True
+        return _string_has_secret_shape(
+            _decode_json_escapes(text), canary_lower)
+    if not isinstance(doc, dict):
+        return _value_has_secret_shape(doc, canary_lower)
+    return False
+
+
+def _strict_worker_report_dict(text, *, canary_values=()):
+    """Verify report-channel text is secret-free and ONE strict JSON object.
+
+    Returns ``(doc, None)`` when valid strict JSON object with no secret
+    shapes, or ``(None, reason)`` where reason is ``secret-shaped`` or
+    ``unparsable`` (empty/non-strict/non-object). Secret scanning always runs
+    before any strictness error so escaped secrets in malformed inputs are
+    classified as ``secret-shaped`` and never echoed.
+    """
+    if worker_report_secret_shaped(text, canary_values=canary_values):
+        return None, "secret-shaped"
+    if not isinstance(text, str) or not text.strip():
+        return None, "unparsable"
+    try:
+        doc = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None, "unparsable"
+    if not isinstance(doc, dict):
+        return None, "unparsable"
+    return doc, None
+
+
+def parse_worker_report(text, *, canary_values=()):
+    """Parse report-channel content requiring the ENTIRE input to be one
+    strict JSON object and scanning all decoded string values per D-291
+    before returning any parsed document or error detail."""
+    schema = ROLE_SCHEMAS["worker"]
+    if not isinstance(text, str) or not text.strip():
+        if isinstance(text, str) and worker_report_secret_shaped(
+                text, canary_values=canary_values):
+            return Result("worker", schema, error=NOT_JSON,
+                          detail="secret-shaped")
+        return Result("worker", schema, error=EMPTY, detail="no output")
+    doc, err = _strict_worker_report_dict(text, canary_values=canary_values)
+    if err == "secret-shaped":
+        return Result("worker", schema, error=NOT_JSON,
+                      detail="secret-shaped")
+    if err is not None:
+        return Result("worker", schema, error=NOT_JSON,
+                      detail="report must be one strict JSON object")
+    try:
+        validated = schemas.validate(schema, doc)
+    except schemas.ValidationError as e:
+        return Result("worker", schema, error=SCHEMA_INVALID,
+                      detail=str(e), doc=doc)
+    return Result("worker", schema, doc=validated)
+
+
+def read_worker_report(path, *, canary_values=(),
+                       max_bytes=WORKER_REPORT_MAX_BYTES):
+    """Read the fixed worker-report file under the T1/T2 constraints.
+
+    Returns ``(text, None)`` on success or ``(None, reason)`` with reason
+    one of missing|not-regular|oversize|secret-shaped|unreadable.
+    The path is opened with O_NOFOLLOW and validated by fstat before a
+    bounded read. D-291 secret scanning precedes returning content; strict
+    JSON validation occurs when the worker report is parsed.
+    """
+    # O_NONBLOCK matters for hostile FIFOs: the regular-file fstat check
+    # happens only after open, and a blocking FIFO open would otherwise hang
+    # collection before the file type is known.
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None, "not-regular"
+        return None, "unreadable"
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None, "unreadable"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not-regular"
+        if st.st_size > max_bytes:
+            return None, "oversize"
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            try:
+                chunk = os.read(fd, min(8192, max_bytes + 1 - total))
+            except OSError:
+                return None, "unreadable"
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        return None, "oversize"
+    try:
+        text = data.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        fallback = data.decode("utf-8", "replace")
+        if worker_report_secret_shaped(fallback, canary_values=canary_values):
+            return None, "secret-shaped"
+        return None, "unreadable"
+    if worker_report_secret_shaped(text, canary_values=canary_values):
+        return None, "secret-shaped"
+    return text, None
 
 
 @dataclass(frozen=True)
@@ -292,6 +560,25 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
     if result is not None and result.error == BINDING_MISMATCH:
         return Failure("incorrect_result", True,
                        "output binds a different subject")
+    if (type(exit_code) is int and exit_code == 0
+            and isinstance(log_text, str)
+            and log_text.startswith(WORKER_REPORT_CHANNEL)
+            and (result is None or result.error is not None)):
+        report_error = ""
+        if log_text.startswith(WORKER_REPORT_CHANNEL + ":"):
+            report_error = log_text.split(":", 1)[1]
+        if result is None or result.error == EMPTY:
+            if report_error:
+                return Failure("incorrect_result", True,
+                               "worker report " + report_error)
+            return Failure("incorrect_result", True,
+                           "worker report unparsable: no output")
+        if result.error == NOT_JSON and result.detail == "secret-shaped":
+            return Failure("incorrect_result", True,
+                           "worker report secret-shaped")
+        detail = result.detail or result.error
+        return Failure("incorrect_result", True,
+                       f"worker report unparsable: {detail}")
     if log_text is None:
         return Failure("unknown", True, "unavailable backend log")
     if not exit_signal and type(exit_code) is int and exit_code < 0:
