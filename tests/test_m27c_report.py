@@ -611,7 +611,7 @@ def main():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     run("git", "push", "origin", "HEAD:" + packet["candidate_ref"])
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode in ("valid", "prefix_clean", "suffix_clean",
+    if mode in ("valid", "prefix_clean", "suffix_clean", "empty", "whitespace", "non_object",
                 "prefix_escaped_secret", "malformed_escaped_secret", "malformed_glued_secret"):
         report = {
             "schema_version": 1,
@@ -627,6 +627,8 @@ def main():
         }
         if mode == "valid":
             payload = json.dumps(report)
+        elif mode in ("empty", "whitespace", "non_object"):
+            payload = {"empty": "", "whitespace": "  \n\t", "non_object": "[1, 2]"}[mode]
         elif mode == "prefix_clean":
             payload = "prefix " + json.dumps(report)
         elif mode == "suffix_clean":
@@ -730,6 +732,22 @@ def _run_integration(env, tmp_path, monkeypatch, mode):
     report = autopilot.tick(env.conn, "p1", {"local": runner},
                             now=env.clock.now() + 1)
     return report, attempt_id, runner, terminal
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("empty", "worker report unparsable: Empty at 0"),
+    ("whitespace", "worker report unparsable: Empty at 0"),
+    ("non_object", "worker report unparsable: NotObject at 0"),
+])
+def test_f5_empty_and_non_object_reasons_persist(env, tmp_path, monkeypatch, mode, reason):
+    report, attempt_id, _runner, terminal = _run_integration(env, tmp_path, monkeypatch, mode)
+    assert not report.submitted
+    assert terminal["output"] is None
+    failed = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='attempt.failed' AND attempt_id=?",
+        (attempt_id,)).fetchone()
+    assert json.loads(failed["payload"])["reason"] == reason
 
 
 @pytest.mark.integration

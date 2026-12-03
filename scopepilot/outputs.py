@@ -268,12 +268,12 @@ def _strict_worker_report_dict(text, *, canary_values=()):
     if worker_report_secret_shaped(text, canary_values=canary_values):
         return None, "secret-shaped"
     if not isinstance(text, str) or not text.strip():
-        return None, "unparsable"
+        return None, "unparsable: Empty at 0"
     try:
         doc = json.loads(text, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as e: return None, f"unparsable: {type(e).__name__} at {getattr(e, 'pos', 'unknown')}"
     if not isinstance(doc, dict):
-        return None, "unparsable"
+        return None, "unparsable: NotObject at 0"
     return doc, None
 
 
@@ -358,7 +358,7 @@ def read_worker_report(path, *, canary_values=(),
         fallback = data.decode("utf-8", "replace")
         if worker_report_secret_shaped(fallback, canary_values=canary_values):
             return None, "secret-shaped"
-        return None, "unparsable"
+        return None, "unparsable: UnicodeDecodeError at unknown"
     _doc, err = _strict_worker_report_dict(text, canary_values=canary_values)
     if err is not None:
         return None, err
@@ -592,7 +592,7 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
         if result is None or result.error == EMPTY:
             if report_error == "unparsable" or report_error.startswith("unparsable:"):
                 return Failure("incorrect_result", True,
-                               "worker report " + (report_error if ':' in report_error else "unparsable: invalid JSON"))
+                               "worker report " + (report_error if ':' in report_error else "unparsable: Unknown at unknown"))
             if report_error:
                 return Failure("incorrect_result", True,
                                "worker report " + report_error)
@@ -601,7 +601,7 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
         if result.error == NOT_JSON and result.detail == "secret-shaped":
             return Failure("incorrect_result", True,
                            "worker report secret-shaped")
-        detail = ("invalid JSON" if result.error == NOT_JSON
+        detail = ("Unknown at unknown" if result.error == NOT_JSON
                   else "invalid schema")
         return Failure("incorrect_result", True,
                        f"worker report unparsable: {detail}")
