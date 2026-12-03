@@ -271,8 +271,7 @@ def _strict_worker_report_dict(text, *, canary_values=()):
         return None, "unparsable"
     try:
         doc = json.loads(text, parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
-        return None, "unparsable"
+    except (ValueError, RecursionError) as e: return None, f"unparsable: {type(e).__name__} at {getattr(e, 'pos', 'unknown')}"
     if not isinstance(doc, dict):
         return None, "unparsable"
     return doc, None
@@ -591,9 +590,9 @@ def classify_failure(result, log_text, *, exit_code=None, exit_signal=None):
         if log_text.startswith(WORKER_REPORT_CHANNEL + ":"):
             report_error = log_text.split(":", 1)[1]
         if result is None or result.error == EMPTY:
-            if report_error == "unparsable":
+            if report_error == "unparsable" or report_error.startswith("unparsable:"):
                 return Failure("incorrect_result", True,
-                               "worker report unparsable: invalid JSON")
+                               "worker report " + (report_error if ':' in report_error else "unparsable: invalid JSON"))
             if report_error:
                 return Failure("incorrect_result", True,
                                "worker report " + report_error)

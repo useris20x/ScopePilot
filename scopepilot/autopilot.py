@@ -546,7 +546,7 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
                                 "worker report unparsable: invalid JSON",
                                 "worker report unparsable: invalid schema",
                                 "worker report unparsable: no output",
-                            } else {}),
+                            } or re.fullmatch(r"worker report unparsable: (?:JSONDecodeError|ValueError|RecursionError) at (?:[0-9]+|unknown)", failure.evidence) else {}),
                          "counts_against_budget":
                              failure.counts_against_budget,
                          "failed_account": att["account_id"],

@@ -4021,7 +4021,7 @@ class LocalRunner:
             "output": report_text,
         }
         if report_error is not None:
-            out["report_error"] = report_error
+            out["report_error"] = report_error.split(":", 1)[0]
         if rc == 0:
             # Fixed coordinator-generated channel evidence, never worker
             # stdout or bytes read from the worker log.

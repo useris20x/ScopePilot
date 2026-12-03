@@ -4,6 +4,7 @@ import builtins
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -426,7 +427,7 @@ def test_ac_r2_non_strict_report_refused_without_returning_content(
     col = runner.collect("local-att")
     assert col["output"] is None
     assert col["report_error"] == "unparsable"
-    assert col["log"] == outputs.worker_report_channel_log("unparsable")
+    assert col["log"].startswith(outputs.worker_report_channel_log("unparsable"))
     if payload.strip():
         assert payload not in repr(col)
     strict_res = outputs.parse_worker_report(payload)
@@ -611,7 +612,7 @@ def main():
     run("git", "push", "origin", "HEAD:" + packet["candidate_ref"])
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode in ("valid", "prefix_clean", "suffix_clean",
-                "prefix_escaped_secret", "malformed_escaped_secret"):
+                "prefix_escaped_secret", "malformed_escaped_secret", "malformed_glued_secret"):
         report = {
             "schema_version": 1,
             "project_id": packet["project_id"],
@@ -634,6 +635,8 @@ def main():
             report["summary"] = "sk-abcdefghijklmnop"
             payload = "prefix " + json.dumps(report).replace(
                 "sk-abcdefghijklmnop", r"\u0073k-abcdefghijklmnop")
+        elif mode == "malformed_glued_secret":
+            payload = 'xsk-AAAAAAAAAAAAAAAAAAAA {broken'
         else:
             payload = '{"summary": "\\u0073k-abcdefghijklmnop"'
         tmp = report_path + ".tmp"
@@ -730,6 +733,24 @@ def _run_integration(env, tmp_path, monkeypatch, mode):
 
 
 @pytest.mark.integration
+def test_f5_malformed_report_reason_contains_only_exception_and_position(
+        env, tmp_path, monkeypatch):
+    report, attempt_id, _runner, terminal = _run_integration(
+        env, tmp_path, monkeypatch, "malformed_glued_secret")
+    assert not report.submitted
+    assert terminal["output"] is None
+    reason = outputs.classify_failure(
+        outputs.parse_output("worker", None), terminal["log"], exit_code=0).evidence
+    assert reason == "worker report unparsable: JSONDecodeError at 0"
+    events = env.conn.execute("SELECT payload FROM events").fetchall()
+    failed = env.conn.execute(
+        "SELECT payload FROM events WHERE kind='attempt.failed' AND attempt_id=?",
+        (attempt_id,)).fetchone()
+    assert json.loads(failed["payload"])["reason"] == reason
+    assert "sk-AAAAAAAAAAAAAAAAAAAA" not in reason + repr(terminal) + repr([tuple(e) for e in events])
+
+
+@pytest.mark.integration
 def test_ac_r4_valid_report_reaches_submitted(env, tmp_path, monkeypatch):
     report, attempt_id, _runner, terminal = _run_integration(
         env, tmp_path, monkeypatch, "valid")
@@ -770,8 +791,8 @@ def test_ac_r4_missing_report_is_incorrect_result(env, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("mode", "expected_error", "expected_evidence"),
     [
-        ("prefix_clean", "unparsable", "worker report unparsable: invalid JSON"),
-        ("suffix_clean", "unparsable", "worker report unparsable: invalid JSON"),
+        ("prefix_clean", "unparsable", "worker report unparsable: JSONDecodeError at 0"),
+        ("suffix_clean", "unparsable", None),
         ("prefix_escaped_secret", "secret-shaped", "worker report secret-shaped"),
         ("malformed_escaped_secret", "secret-shaped", "worker report secret-shaped"),
     ],
@@ -796,6 +817,9 @@ def test_ac_r4_non_strict_or_escaped_secret_not_persisted_in_autopilot(
     payload = json.loads(rows[-1]["payload"])
     assert payload["error_class"] == "incorrect_result"
     assert payload["counts_against_budget"] is True
+    if expected_evidence is None:
+        assert re.fullmatch(r"worker report unparsable: JSONDecodeError at [0-9]+", payload["reason"])
+        expected_evidence = payload["reason"]
     assert payload["reason"] == expected_evidence
     assert task_row(env, "t1")["repair_count"] == 1
     direct = outputs.classify_failure(
