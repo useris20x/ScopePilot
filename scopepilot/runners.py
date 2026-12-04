@@ -818,6 +818,250 @@ _LOCAL_CAPTURE_AUTH_RES = tuple(
     re.compile(p, re.I) for p in quota._AUTH_PATTERNS
 )
 
+# Closed stderr-diagnostic vocabulary (M27-DIAG / D-304). The embedded local
+# supervisor runs isolated (-I -S -c) and cannot import this module, so these
+# shared tables are also rendered into _LOCAL_SUPERVISOR_SCRIPT below.
+_STDERR_DIAG_VOCABULARY = tuple(sorted((
+    "error", "fatal", "failed", "refusing", "cannot", "could", "not",
+    "no", "such", "file", "directory", "read-only", "system",
+    "permission", "denied", "untrusted", "workspace", "trust", "lock",
+    "session", "model", "unknown", "invalid", "unsupported", "timeout",
+    "network", "connection", "refused", "exited", "panic", "errno",
+    "open", "eacces", "enoent", "eperm", "erofs", "enospc",
+)))
+_STDERR_DIAG_PATH_BASENAMES = tuple(sorted((
+    "session.lock", "config.json", "settings.json", "auth.lock",
+    "resolv.conf",
+)))
+_STDERR_DIAG_HOME_ROOTS = (
+    ("/.config/devin", "devin-config"),
+    ("/.local/share/devin", "devin-data"),
+    ("/.cache/devin", "devin-cache"),
+    ("/.devin", "devin-home"),
+)
+_STDERR_DIAG_ROOT_LABELS = tuple(sorted(
+    [label for _, label in _STDERR_DIAG_HOME_ROOTS]
+    + ["tmp", "home", "other"]))
+_STDERR_DIAG_PUNCTUATION = "\"'`.,;:()[]{}<>"
+_STDERR_DIAG_LABEL_PATTERN = r"<path:([a-z0-9-]+)(?:/([^/<>]+))?>\Z"
+_STDERR_DIAG_LABEL_RE = re.compile(_STDERR_DIAG_LABEL_PATTERN)
+
+
+def _closed_stderr_ascii_lower(text):
+    """Lowercase ASCII letters only so string offsets stay identical."""
+    return "".join(
+        chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+
+def _closed_stderr_path_label(path, home):
+    """Map an input path to a closed <path:ROOT[/BASENAME]> label using child HOME."""
+    home_clean = home if isinstance(home, str) else ""
+    while home_clean.startswith("//"):
+        home_clean = home_clean[1:]
+    home_norm = os.path.normpath(home_clean) if home_clean else ""
+    if not home_norm.startswith(os.sep):
+        home_norm = ""
+    expanded = path
+    if path == "~" or path.startswith("~/"):
+        if home_norm:
+            if path == "~":
+                expanded = home_norm
+            else:
+                expanded = (
+                    ("" if home_norm == os.sep else home_norm)
+                    + os.sep + path[2:]
+                )
+    while expanded.startswith("//"):
+        expanded = expanded[1:]
+    normalized = os.path.normpath(expanded)
+
+    roots = []
+    if home_norm:
+        for suffix, label in _STDERR_DIAG_HOME_ROOTS:
+            roots.append((
+                os.path.normpath(os.path.join(home_norm, suffix.lstrip("/"))),
+                label, 0))
+        roots.append((home_norm, "home", 2))
+    roots.append(("/tmp", "tmp", 1))
+    # Match longest prefix first so child HOME under /tmp still classifies as home;
+    # when child HOME is literally /tmp, prefer the fixed tmp root (tie 1 < 2).
+    roots.sort(key=lambda item: (-len(item[0]), item[2]))
+
+    root_label = "other"
+    for root, label, _ in roots:
+        prefix = root if root == os.sep else root + os.sep
+        if normalized == root or normalized.startswith(prefix):
+            root_label = label
+            break
+
+    basename = normalized.rstrip(os.sep).rsplit(os.sep, 1)[-1]
+    if basename in _STDERR_DIAG_PATH_BASENAMES:
+        return "<path:%s/%s>" % (root_label, basename)
+    return "<path:%s>" % root_label
+
+
+def _closed_stderr_classification_spans(
+    low, class_subs, tokens, token_starts, token_ends, protected_tokens
+):
+    """Find classification phrases matching whole-token boundaries without leaking
+    embedded substrings or bare numeric tokens."""
+    import bisect
+
+    spans = []
+    claimed = bytearray(len(low))
+    for sub in class_subs:
+        if not isinstance(sub, str):
+            continue
+        needle = _closed_stderr_ascii_lower(sub).strip()
+        # Never emit bare numeric "429" from input numbers (D-304); "http 429"
+        # remains matched as a fixed multi-word classification label.
+        if not needle or needle == "429":
+            continue
+        pos = 0
+        while True:
+            start = low.find(needle, pos)
+            if start < 0:
+                break
+            end = start + len(needle)
+            accepted = False
+            covered = ()
+            if claimed.find(1, start, end) < 0:
+                first = bisect.bisect_right(token_ends, start)
+                last = bisect.bisect_left(token_starts, end) - 1
+                if first <= last:
+                    covered = range(first, last + 1)
+                    if not any(i in protected_tokens for i in covered):
+                        cores = [tokens[i][3] for i in covered]
+                        if needle == "temporar":
+                            accepted = (
+                                len(cores) == 1
+                                and cores[0].isalpha()
+                                and cores[0].startswith("temporar")
+                            )
+                        else:
+                            accepted = " ".join(cores) == needle
+            if accepted:
+                spans.append((start, end, needle))
+                claimed[start:end] = b"\x01" * (end - start)
+                pos = end
+            else:
+                pos = start + 1
+    spans.sort(key=lambda item: item[0])
+    return spans
+
+
+def _closed_stderr_sanitize(
+    line, class_subs, *, home, line_bytes, line_truncated=False
+):
+    """Sanitize a stderr line to the closed vocabulary, path labels, and <redacted>."""
+    import bisect
+
+    low = _closed_stderr_ascii_lower(line)
+    tokens = []
+    protected_tokens = set()
+    for match in re.finditer(r"\S+", line):
+        raw = match.group(0)
+        core = raw.strip(_STDERR_DIAG_PUNCTUATION)
+        core_low = _closed_stderr_ascii_lower(core)
+        index = len(tokens)
+        tokens.append((match.start(), match.end(), raw, core_low, core))
+        labelled = _STDERR_DIAG_LABEL_RE.fullmatch(raw)
+        valid_label = bool(
+            labelled
+            and labelled.group(1) in _STDERR_DIAG_ROOT_LABELS
+            and (labelled.group(2) is None
+                 or labelled.group(2) in _STDERR_DIAG_PATH_BASENAMES)
+        )
+        if valid_label or core.startswith(("/", "~")):
+            protected_tokens.add(index)
+    # A line truncated before trailing whitespace may cut a token mid-lexeme
+    # (e.g. '4299' -> '429', 'errorXYZ' -> 'error', '/tmp2' -> '/tmp'); never
+    # classify or match a boundary-cut trailing token.
+    truncated_token = (
+        len(tokens) - 1
+        if line_truncated and tokens and tokens[-1][1] == len(line)
+        else None
+    )
+    if truncated_token is not None:
+        protected_tokens.add(truncated_token)
+    token_starts = [token[0] for token in tokens]
+    token_ends = [token[1] for token in tokens]
+
+    classified_tokens = set()
+    seen_phrases = set()
+    for start, end, phrase in _closed_stderr_classification_spans(
+            low, class_subs, tokens, token_starts, token_ends,
+            protected_tokens):
+        first = bisect.bisect_right(token_ends, start)
+        last = bisect.bisect_left(token_starts, end) - 1
+        if first > last:
+            continue
+        classified_tokens.update(range(first, last + 1))
+        seen_phrases.add(phrase)
+
+    out = []
+    out_len = 0
+    output_closed = False
+
+    def add(piece):
+        nonlocal out_len, output_closed
+        if output_closed:
+            return False
+        if not piece:
+            return True
+        if piece == "<redacted>" and out and out[-1] == "<redacted>":
+            return True
+        extra = len(piece) + (1 if out else 0)
+        if out_len + extra > line_bytes:
+            output_closed = True
+            return False
+        out.append(piece)
+        out_len += extra
+        return True
+
+    ordered_phrases = []
+    for sub in class_subs:
+        if not isinstance(sub, str):
+            continue
+        phrase = _closed_stderr_ascii_lower(sub).strip()
+        if phrase in seen_phrases and phrase not in ordered_phrases:
+            ordered_phrases.append(phrase)
+    for phrase in ordered_phrases:
+        add(phrase)
+
+    index = 0
+    while index < len(tokens) and not output_closed:
+        if index in classified_tokens:
+            index += 1
+            continue
+        if index == truncated_token:
+            add("<redacted>")
+            index += 1
+            continue
+
+        _, _, raw, core_low, core = tokens[index]
+        piece = None
+        labelled = _STDERR_DIAG_LABEL_RE.fullmatch(raw)
+        if labelled:
+            root, basename = labelled.groups()
+            if root in _STDERR_DIAG_ROOT_LABELS and (
+                    basename is None
+                    or basename in _STDERR_DIAG_PATH_BASENAMES):
+                piece = "<path:%s%s>" % (
+                    root, "/" + basename if basename is not None else "")
+        if piece is None:
+            if not core:
+                piece = "<redacted>"
+            elif core.startswith(("/", "~")):
+                piece = _closed_stderr_path_label(core, home)
+            elif core_low in _STDERR_DIAG_VOCABULARY:
+                piece = core_low
+            else:
+                piece = "<redacted>"
+        add(piece)
+        index += 1
+    return " ".join(out)
+
 
 def _classify_local_capture_stderr(
     text: str, *, exit_code: int | None = None, exit_observed: bool = True
@@ -879,14 +1123,14 @@ def _local_diag_unavailable(attempt_id, path, error):
         },
         "secrecy": {
             "raw_stderr_persisted": False,
-            "sanitizer": "existing classification-token allowlist",
+            "sanitizer": "closed-set stderr vocabulary v1",
         },
         "diagnostic_path": path,
         "error": error,
     }
 
 
-def _normalize_local_provider_diag(diag, *, attempt_id, path):
+def _normalize_local_provider_diag(diag, *, attempt_id, path, child_home=""):
     """Bound and re-sanitize a diagnostic object before coordinator use.
 
     The file is written by the trusted supervisor outside worker-writable
@@ -944,9 +1188,13 @@ def _normalize_local_provider_diag(diag, *, attempt_id, path):
         for item in raw_lines[-LOCAL_PROVIDER_DIAG_TAIL_LINES:]:
             if not isinstance(item, str):
                 continue
+            line_truncated = len(item) > LOCAL_PROVIDER_DIAG_LINE_CHARS
             bounded = item[:LOCAL_PROVIDER_DIAG_LINE_CHARS]
             lines.append(
-                _sanitize_err_line(bounded)[:LOCAL_PROVIDER_DIAG_LINE_CHARS])
+                _sanitize_err_line(
+                    bounded,
+                    child_home=child_home,
+                    line_truncated=line_truncated))
     out["stderr_tail_sanitized"] = lines
 
     cap = diag.get("capture") if isinstance(diag.get("capture"), dict) else {}
@@ -974,7 +1222,7 @@ def _normalize_local_provider_diag(diag, *, attempt_id, path):
 # child's status. stderr is the already-open attempt log fd. Worker stdout
 # and stderr are forwarded byte-for-byte to that fd while a bounded,
 # sanitized, structured diagnostic is captured in parallel.
-_LOCAL_SUPERVISOR_SCRIPT = r"""
+_LOCAL_SUPERVISOR_SCRIPT_TEMPLATE = r"""
 import ctypes, json, os, re, select, signal, subprocess, sys, time
 
 def _boot_id():
@@ -1113,7 +1361,13 @@ launch_fd = int(sys.argv[4])
 cancel_path = sys.argv[5]
 attempt_id = sys.argv[6]
 diag_path = sys.argv[7]
-class_subs = json.loads(sys.argv[8])
+_raw_class_cfg = json.loads(sys.argv[8])
+if isinstance(_raw_class_cfg, dict):
+    class_subs = _raw_class_cfg.get("subs") or []
+    child_home = _raw_class_cfg.get("child_home") or ""
+else:
+    class_subs = _raw_class_cfg
+    child_home = ""
 quota_patterns = json.loads(sys.argv[9])
 auth_patterns = json.loads(sys.argv[10])
 attempt_dir = sys.argv[11]
@@ -1132,6 +1386,215 @@ ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 class_seen = {"quota": False, "auth": False}
 CLASSIFIER_CAPTURE_BYTES = 65536
 
+import bisect, os, re
+_STDERR_DIAG_VOCABULARY = __SCOPEPILOT_STDERR_VOCABULARY__
+_STDERR_DIAG_PATH_BASENAMES = __SCOPEPILOT_STDERR_PATH_BASENAMES__
+_STDERR_DIAG_HOME_ROOTS = __SCOPEPILOT_STDERR_HOME_ROOTS__
+_STDERR_DIAG_ROOT_LABELS = __SCOPEPILOT_STDERR_ROOT_LABELS__
+_STDERR_DIAG_PUNCTUATION = __SCOPEPILOT_STDERR_PUNCTUATION__
+_STDERR_DIAG_LABEL_PATTERN = __SCOPEPILOT_STDERR_LABEL_PATTERN__
+_STDERR_DIAG_LABEL_RE = re.compile(_STDERR_DIAG_LABEL_PATTERN)
+
+def _closed_stderr_ascii_lower(text):
+    return "".join(
+        chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+def _closed_stderr_path_label(path, home):
+    home_clean = home if isinstance(home, str) else ""
+    while home_clean.startswith("//"):
+        home_clean = home_clean[1:]
+    home_norm = os.path.normpath(home_clean) if home_clean else ""
+    if not home_norm.startswith(os.sep):
+        home_norm = ""
+    expanded = path
+    if path == "~" or path.startswith("~/"):
+        if home_norm:
+            if path == "~":
+                expanded = home_norm
+            else:
+                expanded = (
+                    ("" if home_norm == os.sep else home_norm)
+                    + os.sep + path[2:]
+                )
+    while expanded.startswith("//"):
+        expanded = expanded[1:]
+    normalized = os.path.normpath(expanded)
+
+    roots = []
+    if home_norm:
+        for suffix, label in _STDERR_DIAG_HOME_ROOTS:
+            roots.append((
+                os.path.normpath(os.path.join(home_norm, suffix.lstrip("/"))),
+                label, 0))
+        roots.append((home_norm, "home", 2))
+    roots.append(("/tmp", "tmp", 1))
+    roots.sort(key=lambda item: (-len(item[0]), item[2]))
+
+    root_label = "other"
+    for root, label, _ in roots:
+        prefix = root if root == os.sep else root + os.sep
+        if normalized == root or normalized.startswith(prefix):
+            root_label = label
+            break
+
+    basename = normalized.rstrip(os.sep).rsplit(os.sep, 1)[-1]
+    if basename in _STDERR_DIAG_PATH_BASENAMES:
+        return "<path:%s/%s>" % (root_label, basename)
+    return "<path:%s>" % root_label
+
+def _closed_stderr_classification_spans(
+    low, class_subs, tokens, token_starts, token_ends, protected_tokens
+):
+    import bisect
+
+    spans = []
+    claimed = bytearray(len(low))
+    for sub in class_subs:
+        if not isinstance(sub, str):
+            continue
+        needle = _closed_stderr_ascii_lower(sub).strip()
+        if not needle or needle == "429":
+            continue
+        pos = 0
+        while True:
+            start = low.find(needle, pos)
+            if start < 0:
+                break
+            end = start + len(needle)
+            accepted = False
+            covered = ()
+            if claimed.find(1, start, end) < 0:
+                first = bisect.bisect_right(token_ends, start)
+                last = bisect.bisect_left(token_starts, end) - 1
+                if first <= last:
+                    covered = range(first, last + 1)
+                    if not any(i in protected_tokens for i in covered):
+                        cores = [tokens[i][3] for i in covered]
+                        if needle == "temporar":
+                            accepted = (
+                                len(cores) == 1
+                                and cores[0].isalpha()
+                                and cores[0].startswith("temporar")
+                            )
+                        else:
+                            accepted = " ".join(cores) == needle
+            if accepted:
+                spans.append((start, end, needle))
+                claimed[start:end] = b"\x01" * (end - start)
+                pos = end
+            else:
+                pos = start + 1
+    spans.sort(key=lambda item: item[0])
+    return spans
+
+def _closed_stderr_sanitize(
+    line, class_subs, *, home, line_bytes, line_truncated=False
+):
+    import bisect
+
+    low = _closed_stderr_ascii_lower(line)
+    tokens = []
+    protected_tokens = set()
+    for match in re.finditer(r"\S+", line):
+        raw = match.group(0)
+        core = raw.strip(_STDERR_DIAG_PUNCTUATION)
+        core_low = _closed_stderr_ascii_lower(core)
+        index = len(tokens)
+        tokens.append((match.start(), match.end(), raw, core_low, core))
+        labelled = _STDERR_DIAG_LABEL_RE.fullmatch(raw)
+        valid_label = bool(
+            labelled
+            and labelled.group(1) in _STDERR_DIAG_ROOT_LABELS
+            and (labelled.group(2) is None
+                 or labelled.group(2) in _STDERR_DIAG_PATH_BASENAMES)
+        )
+        if valid_label or core.startswith(("/", "~")):
+            protected_tokens.add(index)
+    truncated_token = (
+        len(tokens) - 1
+        if line_truncated and tokens and tokens[-1][1] == len(line)
+        else None
+    )
+    if truncated_token is not None:
+        protected_tokens.add(truncated_token)
+    token_starts = [token[0] for token in tokens]
+    token_ends = [token[1] for token in tokens]
+
+    classified_tokens = set()
+    seen_phrases = set()
+    for start, end, phrase in _closed_stderr_classification_spans(
+            low, class_subs, tokens, token_starts, token_ends,
+            protected_tokens):
+        first = bisect.bisect_right(token_ends, start)
+        last = bisect.bisect_left(token_starts, end) - 1
+        if first > last:
+            continue
+        classified_tokens.update(range(first, last + 1))
+        seen_phrases.add(phrase)
+
+    out = []
+    out_len = 0
+    output_closed = False
+
+    def add(piece):
+        nonlocal out_len, output_closed
+        if output_closed:
+            return False
+        if not piece:
+            return True
+        if piece == "<redacted>" and out and out[-1] == "<redacted>":
+            return True
+        extra = len(piece) + (1 if out else 0)
+        if out_len + extra > line_bytes:
+            output_closed = True
+            return False
+        out.append(piece)
+        out_len += extra
+        return True
+
+    ordered_phrases = []
+    for sub in class_subs:
+        if not isinstance(sub, str):
+            continue
+        phrase = _closed_stderr_ascii_lower(sub).strip()
+        if phrase in seen_phrases and phrase not in ordered_phrases:
+            ordered_phrases.append(phrase)
+    for phrase in ordered_phrases:
+        add(phrase)
+
+    index = 0
+    while index < len(tokens) and not output_closed:
+        if index in classified_tokens:
+            index += 1
+            continue
+        if index == truncated_token:
+            add("<redacted>")
+            index += 1
+            continue
+
+        _, _, raw, core_low, core = tokens[index]
+        piece = None
+        labelled = _STDERR_DIAG_LABEL_RE.fullmatch(raw)
+        if labelled:
+            root, basename = labelled.groups()
+            if root in _STDERR_DIAG_ROOT_LABELS and (
+                    basename is None
+                    or basename in _STDERR_DIAG_PATH_BASENAMES):
+                piece = "<path:%s%s>" % (
+                    root, "/" + basename if basename is not None else "")
+        if piece is None:
+            if not core:
+                piece = "<redacted>"
+            elif core.startswith(("/", "~")):
+                piece = _closed_stderr_path_label(core, home)
+            elif core_low in _STDERR_DIAG_VOCABULARY:
+                piece = core_low
+            else:
+                piece = "<redacted>"
+        add(piece)
+        index += 1
+    return " ".join(out)
+
 def matched_subs(low):
     matched, rem = [], low
     for sub in class_subs:
@@ -1140,15 +1603,21 @@ def matched_subs(low):
             rem = rem.replace(sub, " ")
     return matched, rem
 
-def sanitize_err_line(line):
-    matched, _ = matched_subs(line.lower())
-    return ((" ".join(matched) + " " if matched else "") + "<redacted>")[:LINE_BYTES]
+def sanitize_err_line(line, child_home=None, *, line_truncated=False):
+    effective_home = (
+        globals().get("child_home", "")
+        if child_home is None else child_home
+    )
+    return _closed_stderr_sanitize(
+        line, class_subs, home=effective_home, line_bytes=LINE_BYTES,
+        line_truncated=line_truncated)
 
 class BoundedStderrCapture:
     # Keep a bounded raw classifier tail in memory and a separately bounded
     # sanitized line tail for persistence. Long diagnostic lines are capped.
     def __init__(self):
         self.current = bytearray()
+        self.current_truncated = False
         self.discarding = False
         self.truncated = False
         self.lines_seen = 0
@@ -1159,14 +1628,18 @@ class BoundedStderrCapture:
 
     def finish_line(self):
         raw = bytes(self.current).decode("utf-8", "replace")
+        line_truncated = self.current_truncated
         self.raw_lines.append(raw)
-        self.clean_lines.append(sanitize_err_line(raw))
+        self.clean_lines.append(
+            sanitize_err_line(raw, line_truncated=line_truncated))
         if len(self.raw_lines) > TAIL_LINES:
             self.raw_lines.pop(0)
         if len(self.clean_lines) > TAIL_LINES:
             self.clean_lines.pop(0)
         self.lines_seen += 1
         self.current.clear()
+        self.current_truncated = False
+        self.discarding = False
 
     def feed(self, data):
         self.classifier_capture.extend(data)
@@ -1181,7 +1654,6 @@ class BoundedStderrCapture:
                     return
                 self.finish_line()
                 pos = nl + 1
-                self.discarding = False
                 continue
             nl = data.find(b"\n", pos)
             end = size if nl < 0 else nl
@@ -1194,6 +1666,7 @@ class BoundedStderrCapture:
                 if avail > 0:
                     self.current.extend(data[pos:pos + avail])
                 self.truncated = True
+                self.current_truncated = True
             if nl >= 0:
                 self.finish_line()
                 pos = nl + 1
@@ -1274,7 +1747,7 @@ def diagnostic_object():
         },
         "secrecy": {
             "raw_stderr_persisted": False,
-            "sanitizer": "existing classification-token allowlist",
+            "sanitizer": "closed-set stderr vocabulary v1",
         },
         "updated_at": time.time(),
     }
@@ -1728,6 +2201,24 @@ if rc < 0:
     os.kill(os.getpid(), -rc)
 sys.exit(rc)
 """
+
+_LOCAL_SUPERVISOR_SCRIPT = (
+    _LOCAL_SUPERVISOR_SCRIPT_TEMPLATE
+    .replace("__SCOPEPILOT_STDERR_VOCABULARY__",
+             repr(_STDERR_DIAG_VOCABULARY))
+    .replace("__SCOPEPILOT_STDERR_PATH_BASENAMES__",
+             repr(_STDERR_DIAG_PATH_BASENAMES))
+    .replace("__SCOPEPILOT_STDERR_HOME_ROOTS__",
+             repr(_STDERR_DIAG_HOME_ROOTS))
+    .replace("__SCOPEPILOT_STDERR_ROOT_LABELS__",
+             repr(_STDERR_DIAG_ROOT_LABELS))
+    .replace("__SCOPEPILOT_STDERR_PUNCTUATION__",
+             repr(_STDERR_DIAG_PUNCTUATION))
+    .replace("__SCOPEPILOT_STDERR_LABEL_PATTERN__",
+             repr(_STDERR_DIAG_LABEL_PATTERN))
+)
+if "__SCOPEPILOT_STDERR_" in _LOCAL_SUPERVISOR_SCRIPT:
+    raise RuntimeError("unbound stderr sanitizer table in supervisor script")
 
 
 def _covered_path(path, roots):
@@ -2325,6 +2816,27 @@ class LocalRunner:
         return os.path.join(self.data_dir, "local-diagnostics",
                             f"{attempt_id}.json")
 
+    def _attempt_child_home(self, attempt_id):
+        """Return the recorded child HOME for `attempt_id`, or '' if unknown."""
+        try:
+            handles = self._load().get("handles") or {}
+        except Exception:
+            handles = {}
+        for h in handles.values():
+            if isinstance(h, dict) and h.get("attempt_id") == attempt_id:
+                ch = h.get("child_home")
+                if isinstance(ch, str) and ch:
+                    return ch
+        try:
+            intent = self._intents.read(attempt_id)
+        except Exception:
+            intent = None
+        if isinstance(intent, dict):
+            ch = intent.get("child_home")
+            if isinstance(ch, str) and ch:
+                return ch
+        return ""
+
     def read_provider_diagnostic(self, attempt_id):
         """Read the bounded provider diagnostic without touching worker logs.
 
@@ -2344,8 +2856,9 @@ class LocalRunner:
             return _local_diag_unavailable(attempt_id, path, "oversized")
         try:
             diag = json.loads(raw.decode("utf-8", "replace"))
+            child_home = self._attempt_child_home(attempt_id)
             return _normalize_local_provider_diag(
-                diag, attempt_id=attempt_id, path=path)
+                diag, attempt_id=attempt_id, path=path, child_home=child_home)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError,
                 TypeError):
             return _local_diag_unavailable(attempt_id, path, "malformed")
@@ -2941,6 +3454,7 @@ class LocalRunner:
                     extra_tools=(argv[0],),
                     catalog_account=not catalog.get("manual"),
                     die_with_parent=True) + argv
+                child_home = env["HOME"]
                 systemd_env = {
                     "PATH": validated_path,
                     "HOME": os.environ.get("HOME", "/tmp"),
@@ -2965,6 +3479,7 @@ class LocalRunner:
                         inbox=inbox, env=worker_base_env,
                         packet_file=packet_file,
                         sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
+                child_home = worker_base_env["HOME"]
                 systemd_env = dict(worker_base_env)
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
                 if key in os.environ:
@@ -3037,7 +3552,7 @@ class LocalRunner:
             json.dumps(cwd if cwd_present else None), proof_path,
             str(proof_r), str(launch_r), cancel_path,
             attempt_id, diag_path,
-            json.dumps(list(_CLASS_SUBS)),
+            json.dumps({"subs": list(_CLASS_SUBS), "child_home": child_home}),
             json.dumps(list(_LOCAL_CAPTURE_QUOTA_PATTERNS)),
             json.dumps(list(quota._AUTH_PATTERNS)),
             attempt_dir] + argv
@@ -3157,6 +3672,7 @@ class LocalRunner:
                 "account_id": packet.get("account_id"),
                 "cwd": cwd if cwd_present else None,
                 "inbox": inbox,
+                "child_home": child_home,
                 "attempt_dir": attempt_dir,
                 "scope_unit": scope_meta["scope_unit"],
                 "cgroup_path": scope_meta["cgroup_path"],
@@ -3187,6 +3703,7 @@ class LocalRunner:
                 "pgid": pgid, "sid": sid,
                 "cwd": cwd if cwd_present else None,
                 "inbox": inbox,
+                "child_home": child_home,
                 "attempt_dir": attempt_dir,
                 "scope_unit": scope_meta["scope_unit"],
                 "cgroup_path": scope_meta["cgroup_path"],
@@ -4154,10 +4671,18 @@ def _sanitize_event_line(line):
         return "<redacted-malformed-line>"
 
 
-def _sanitize_err_line(line):
+def _sanitize_err_line(
+    line, *, child_home=None, home=None, line_truncated=False
+):
     """One provider stderr line -> what may persist in stderr.log."""
-    matched, _ = _matched_subs(line.lower())
-    return (" ".join(matched) + " " if matched else "") + "<redacted>"
+    effective_home = (
+        child_home if child_home is not None
+        else (home if home is not None else "")
+    )
+    return _closed_stderr_sanitize(
+        line, _CLASS_SUBS, home=effective_home,
+        line_bytes=LOCAL_PROVIDER_DIAG_LINE_CHARS,
+        line_truncated=line_truncated)
 
 
 def _redact(text):
@@ -4695,7 +5220,7 @@ class AcpxRunner:
         with open(h["err_path"], "a", errors="replace") as err:
             for line in (res.stderr or "").splitlines():
                 if line.strip():
-                    err.write(_sanitize_err_line(line) + "\n")
+                    err.write(_sanitize_err_line(line, child_home=h["home"]) + "\n")
         self._sync_capture(h)
         if res.returncode != 0:
             raise RuntimeError(
