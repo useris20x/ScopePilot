@@ -347,18 +347,45 @@ def test_ac2_child_home_never_uses_coordinator_or_supervisor_env(monkeypatch):
         child_home="/tmp/acct-home",
     ) == "<path:tmp>"
 
-    # Child HOME literally "/" is ignored so root paths stay "other".
-    assert _sanitize_err_line("/etc/resolv.conf", child_home="/") == "<path:other/resolv.conf>"
+    # Child HOME "/" is valid and resolves the full fixed prefix table (including /tmp).
+    ns_root = _supervisor_namespace(child_home="/")
+    root_cases = [
+        ("/.local/share/devin/cli/session.lock", "<path:devin-data/session.lock>"),
+        ("~/.local/share/devin/cli/session.lock", "<path:devin-data/session.lock>"),
+        ("/.config/devin/config.json", "<path:devin-config/config.json>"),
+        ("/.cache/devin/settings.json", "<path:devin-cache/settings.json>"),
+        ("/.devin/auth.lock", "<path:devin-home/auth.lock>"),
+        ("/tmp/x", "<path:tmp>"),
+        ("/tmp/resolv.conf", "<path:tmp/resolv.conf>"),
+        ("~/tmp/x", "<path:tmp>"),
+        ("/etc/resolv.conf", "<path:home/resolv.conf>"),
+        ("/var/log/syslog", "<path:home>"),
+        ("/tmp2/x", "<path:home>"),
+        ("/tmp/../etc/passwd", "<path:home>"),
+        ("/", "<path:home>"),
+        ("~", "<path:home>"),
+        ("~other/.local/share/devin/cli/session.lock", "<path:other/session.lock>"),
+    ]
+    for path, expected in root_cases:
+        host_out = _sanitize_err_line(path, child_home="/")
+        assert host_out == expected, (path, host_out, expected)
+        assert _sanitize_err_line(path, child_home="//") == expected
+        assert ns_root["sanitize_err_line"](path) == host_out
+        _assert_closed_output(host_out)
+
+    # Empty child HOME still keeps root paths under "other" (except /tmp).
+    assert _sanitize_err_line(
+        "/.local/share/devin/cli/session.lock", child_home=""
+    ) == "<path:other/session.lock>"
+    assert _sanitize_err_line(
+        "/etc/resolv.conf", child_home=""
+    ) == "<path:other/resolv.conf>"
+    assert ns_empty["sanitize_err_line"](
+        "/.local/share/devin/cli/session.lock"
+    ) == "<path:other/session.lock>"
 
 
-@pytest.mark.unit
-def test_ac2_localrunner_start_passes_child_home_explicitly_never_coordinator_home(
-        tmp_path, monkeypatch):
-    coord_home = "/home/coordinator"
-    srv_home = tmp_path / "srv" / "account"
-    srv_home.mkdir(parents=True)
-    monkeypatch.setenv("HOME", coord_home)
-
+def _spy_local_start(monkeypatch):
     captured_sup = []
 
     class _FakeProc:
@@ -390,6 +417,17 @@ def test_ac2_localrunner_start_passes_child_home_explicitly_never_coordinator_ho
         LocalRunner, "_authorize_launch",
         staticmethod(lambda fd, path: os.close(fd)),
     )
+    return captured_sup
+
+
+@pytest.mark.unit
+def test_ac2_localrunner_start_passes_child_home_explicitly_never_coordinator_home(
+        tmp_path, monkeypatch):
+    coord_home = "/home/coordinator"
+    srv_home = tmp_path / "srv" / "account"
+    srv_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", coord_home)
+    captured_sup = _spy_local_start(monkeypatch)
 
     data = tmp_path / "data"
     runner = LocalRunner(str(data / "local-runner.json"))
@@ -434,6 +472,58 @@ def test_ac2_localrunner_start_passes_child_home_explicitly_never_coordinator_ho
     assert diag["stderr_tail_sanitized"] == [
         "open <path:devin-data/session.lock>",
         "open <path:other/session.lock>",
+    ]
+
+
+@pytest.mark.unit
+def test_ac2_localrunner_start_sandbox_off_root_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/")
+    monkeypatch.setenv("SCOPEPILOT_WORKER_SANDBOX", "off")
+    captured_sup = _spy_local_start(monkeypatch)
+
+    data = tmp_path / "data"
+    runner = LocalRunner(str(data / "local-runner.json"))
+    packet = _packet(
+        tmp_path, "att-m27-root-home",
+        f"{_WORKER_PYTHON} -c 'pass'",
+        child_home=None, manual=True,
+    )
+    handle = runner.start(packet)
+    assert len(captured_sup) == 1
+    sup_cmd, sup_env = captured_sup[0]
+    i = sup_cmd.index("--") + 1
+    assert sup_env["HOME"] == "/"
+    cfg = json.loads(sup_cmd[i + 12])
+    assert cfg["child_home"] == "/"
+    assert runner._load()["handles"][handle]["child_home"] == "/"
+
+    diag_path = runner.provider_diagnostic_path("att-m27-root-home")
+    os.makedirs(os.path.dirname(diag_path), exist_ok=True)
+    with open(diag_path, "w") as f:
+        json.dump({
+            "schema": LOCAL_PROVIDER_DIAG_SCHEMA,
+            "attempt_id": "att-m27-root-home",
+            "state": "exited",
+            "provider_exit_code": 1,
+            "quota_classifier": {
+                "outcome": "unknown",
+                "rate_limited": False,
+                "input_source": "capture-time bounded provider stderr",
+            },
+            "auth_classification": "no-auth-evidence",
+            "startup_classification": "exited-error",
+            "stderr_tail_sanitized": [
+                "open /.local/share/devin/cli/session.lock",
+                "open /tmp/x",
+                "open /etc/resolv.conf",
+            ],
+            "capture": {},
+        }, f)
+    diag = runner.read_provider_diagnostic("att-m27-root-home")
+    assert diag["stderr_tail_sanitized"] == [
+        "open <path:devin-data/session.lock>",
+        "open <path:tmp>",
+        "open <path:home/resolv.conf>",
     ]
 
 
@@ -569,6 +659,49 @@ def test_ac1_readback_is_idempotent_and_rejects_tampered_labels(tmp_path):
 
 
 @pytest.mark.unit
+def test_ac1_readback_resanitization_rejects_oversized_boundary_tokens(tmp_path):
+    def pad_2000(tail):
+        pad_len = 2000 - len(tail)
+        assert pad_len >= 0
+        return ("x " * (pad_len // 2)) + ("a" if pad_len % 2 else "") + tail
+
+    oversized_cases = [
+        ("x " * 996 + "http 4299", "<redacted>"),
+        ("x " * 996 + "http 429 extra", "<redacted>"),
+        (pad_2000(" error") + "SECRET", "<redacted>"),
+        (pad_2000(" authentication") + "_secret", "<redacted>"),
+        (pad_2000(" <path:devin-data/session.lock>") + "SECRET", "<redacted>"),
+        ("http 429 " + "x " * 1000, "http 429 <redacted>"),
+    ]
+    normalized = _normalize_local_provider_diag(
+        {
+            "schema": LOCAL_PROVIDER_DIAG_SCHEMA,
+            "attempt_id": "att-m27-oversized-readback",
+            "state": "exited",
+            "provider_exit_code": 1,
+            "quota_classifier": {
+                "outcome": "unknown",
+                "rate_limited": False,
+                "input_source": "capture-time bounded provider stderr",
+            },
+            "auth_classification": "no-auth-evidence",
+            "startup_classification": "exited-error",
+            "stderr_tail_sanitized": [raw for raw, _ in oversized_cases],
+            "capture": {},
+        },
+        attempt_id="att-m27-oversized-readback",
+        path=str(tmp_path / "diag.json"),
+        child_home="/srv/account",
+    )
+    assert normalized["stderr_tail_sanitized"] == [exp for _, exp in oversized_cases]
+    for line in normalized["stderr_tail_sanitized"]:
+        _assert_closed_output(line)
+        assert "429" not in line or line.startswith("http 429")
+    assert "429" not in normalized["stderr_tail_sanitized"][0]
+    assert "429" not in normalized["stderr_tail_sanitized"][1]
+
+
+@pytest.mark.unit
 def test_ac3_tail_and_line_bounds_and_capture_classification_are_unchanged():
     namespace = _capture_namespace(child_home="/srv/account")
     capture = namespace["BoundedStderrCapture"]()
@@ -606,33 +739,99 @@ def test_ac3_tail_and_line_bounds_and_capture_classification_are_unchanged():
     assert not expanded.endswith("<path")
 
 
-@pytest.mark.integration
-def test_ac6_fake_provider_under_real_supervisor_diagnostic(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", "/home/coordinator")
-    data = tmp_path / "data"
-    auth_dir = tmp_path / "auth-home"
-    auth_dir.mkdir()
-    (auth_dir / "auth.json").write_text('{"token": "M27_SECRET_NEVER_READ"}\n')
-    live_harness._install_no_secret_read_guard(monkeypatch, [data / "logs", auth_dir])
+@pytest.mark.unit
+def test_ac3_truncation_boundary_never_manufactures_tokens_or_classification():
+    def pad_to_2000(visible):
+        pad_len = 2000 - len(visible)
+        assert pad_len >= 0
+        return ("x " * (pad_len // 2)) + ("a" if pad_len % 2 else "") + visible
 
-    workdir = tmp_path / "work-att-m27-direct"
+    # Exact F1 critic counterexample and partial-token boundary variants.
+    boundary_cases = [
+        (b"x " * 996 + b"http 4299\n", "<redacted>", True, "unknown"),
+        (b"x " * 996 + b"http 429ms\n", "<redacted>", True, "unknown"),
+        (b"x " * 996 + b"http 429\n", "http 429 <redacted>", False, "quota"),
+        (pad_to_2000(" error").encode() + b"XYZ123\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" authentication").encode() + b"_secret\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" temporarily").encode() + b"123\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" invalid api key").encode() + b"_secret\n", "<redacted> invalid <redacted>", True, "unknown"),
+        (pad_to_2000(" /tmp").encode() + b"2/secret\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" /etc/resolv.conf").encode() + b".secret\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" /srv/account/.config/devin").encode() + b"/../../etc/passwd\n", "<redacted>", True, "unknown"),
+        (pad_to_2000(" http 429 ").encode() + b"secret\n", "http 429 <redacted>", True, "quota"),
+        (b"http 429 " + b"x" * 2500 + b"\n", "http 429 <redacted>", True, "quota"),
+    ]
+    for raw_bytes, expected_line, expected_trunc, expected_outcome in boundary_cases:
+        ns = _capture_namespace(child_home="/srv/account")
+        cap = ns["BoundedStderrCapture"]()
+        cap.feed(raw_bytes)
+        cap.finish_eof()
+        assert cap.truncated is expected_trunc, raw_bytes[-40:]
+        assert cap.clean_lines == [expected_line], (raw_bytes[-40:], cap.clean_lines)
+        _assert_closed_output(cap.clean_lines[0])
+        if expected_outcome != "quota":
+            assert not any(ch.isdigit() for ch in cap.clean_lines[0])
+        assert (
+            "quota" if ns["class_seen"]["quota"] else "unknown"
+        ) == expected_outcome
+
+    # Chunk-split across the 2000-byte cliff and EOF without trailing newline.
+    for tail_chunks, expected_line, expected_trunc, expected_quota in [
+        ([b"x " * 996 + b"http 429", b"9\n"], "<redacted>", True, False),
+        ([b"x " * 996 + b"http 429", b"9"], "<redacted>", True, False),
+        ([b"x " * 996 + b"http 429", b"\n"], "http 429 <redacted>", False, True),
+        ([b"x " * 995 + b" http 429\xc3", b"\xa9\n"], "<redacted>", True, False),
+        ([b"x " * 995 + b"http 429 \xc3", b"\xa9\n"], "http 429 <redacted>", True, True),
+    ]:
+        ns = _capture_namespace(child_home="/srv/account")
+        cap = ns["BoundedStderrCapture"]()
+        for chunk in tail_chunks:
+            cap.feed(chunk)
+        cap.finish_eof()
+        assert cap.truncated is expected_trunc
+        assert cap.clean_lines == [expected_line]
+        assert ns["class_seen"]["quota"] is expected_quota
+        _assert_closed_output(cap.clean_lines[0])
+
+    # Subsequent short line after a truncated line is NOT marked truncated.
+    ns = _capture_namespace(child_home="/srv/account")
+    cap = ns["BoundedStderrCapture"]()
+    cap.feed(b"x " * 996 + b"http 4299\nerror\n")
+    cap.finish_eof()
+    assert cap.truncated is True
+    assert cap.lines_seen == 2
+    assert cap.clean_lines == ["<redacted>", "error"]
+
+    # Both sanitizer copies match on explicit line_truncated and full-line inputs.
+    sup_ns = _supervisor_namespace(child_home="/srv/account")
+    for text, trunc in [
+        ("x " * 996 + "http 429", True),
+        ("x " * 996 + "http 4299", False),
+        ("x " * 996 + "http 429 ", True),
+        (pad_to_2000(" error"), True),
+        (pad_to_2000(" /tmp"), True),
+    ]:
+        host_out = _sanitize_err_line(text, child_home="/srv/account", line_truncated=trunc)
+        sup_out = sup_ns["sanitize_err_line"](text, line_truncated=trunc)
+        assert sup_out == host_out
+        _assert_closed_output(host_out)
+    assert _sanitize_err_line("x " * 996 + "http 429", line_truncated=True) == "<redacted>"
+    assert _sanitize_err_line("x " * 996 + "http 4299") == "<redacted>"
+    assert _sanitize_err_line("x " * 996 + "http 429 ", line_truncated=True) == "http 429 <redacted>"
+
+
+def _run_under_real_supervisor(tmp_path, attempt_id, provider_code, *, child_home):
+    data = tmp_path / "data"
+    workdir = tmp_path / f"work-{attempt_id}"
     workdir.mkdir()
     provider = workdir / "fake_provider.py"
-    provider.write_text('''\
-import sys
-print("Error: EROFS: read-only file system, open '/srv/account/.local/share/devin/cli/session.lock'", file=sys.stderr)
-print("open '/home/coordinator/.local/share/devin/cli/session.lock'", file=sys.stderr)
-print("PIN: 1234 token: 12 34 56 78", file=sys.stderr)
-sys.stderr.flush()
-sys.exit(1)
-''')
+    provider.write_text(provider_code)
 
     runner = LocalRunner(str(data / "local-runner.json"))
-    attempt_id = "att-m27-direct"
     diag_path = runner.provider_diagnostic_path(attempt_id)
-    attempt_dir = tmp_path / "attempt-dir"
-    proof_path = tmp_path / "exit-proof.json"
-    cancel_path = tmp_path / "cancel-marker"
+    attempt_dir = tmp_path / f"attempt-dir-{attempt_id}"
+    proof_path = tmp_path / f"exit-proof-{attempt_id}.json"
+    cancel_path = tmp_path / f"cancel-marker-{attempt_id}"
     proof_r, proof_w = os.pipe()
     launch_r, launch_w = os.pipe()
     try:
@@ -643,7 +842,7 @@ sys.exit(1)
         _WORKER_PYTHON, "-I", "-S", "-c", _LOCAL_SUPERVISOR_SCRIPT,
         json.dumps(None), str(proof_path), str(proof_r), str(launch_r),
         str(cancel_path), attempt_id, diag_path,
-        json.dumps({"subs": list(_CLASS_SUBS), "child_home": "/srv/account"}),
+        json.dumps({"subs": list(_CLASS_SUBS), "child_home": child_home}),
         json.dumps(list(_LOCAL_CAPTURE_QUOTA_PATTERNS)),
         json.dumps(list(quota._AUTH_PATTERNS)),
         str(attempt_dir), _WORKER_PYTHON, "-I", str(provider),
@@ -669,10 +868,35 @@ sys.exit(1)
     finally:
         os.close(launch_w)
     _, forwarded = proc.communicate(timeout=10)
-    assert proc.returncode == 1
+    return runner, diag_path, proc.returncode, forwarded
+
+
+@pytest.mark.integration
+def test_ac6_fake_provider_under_real_supervisor_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/coordinator")
+    data = tmp_path / "data"
+    auth_dir = tmp_path / "auth-home"
+    auth_dir.mkdir()
+    (auth_dir / "auth.json").write_text('{"token": "M27_SECRET_NEVER_READ"}\n')
+    live_harness._install_no_secret_read_guard(monkeypatch, [data / "logs", auth_dir])
+
+    runner, diag_path, rc, forwarded = _run_under_real_supervisor(
+        tmp_path,
+        "att-m27-direct",
+        '''\
+import sys
+print("Error: EROFS: read-only file system, open '/srv/account/.local/share/devin/cli/session.lock'", file=sys.stderr)
+print("open '/home/coordinator/.local/share/devin/cli/session.lock'", file=sys.stderr)
+print("PIN: 1234 token: 12 34 56 78", file=sys.stderr)
+sys.stderr.flush()
+sys.exit(1)
+''',
+        child_home="/srv/account",
+    )
+    assert rc == 1
     assert b"session.lock" in forwarded
 
-    diag = runner.read_provider_diagnostic(attempt_id)
+    diag = runner.read_provider_diagnostic("att-m27-direct")
     expected = "error erofs read-only file system open <path:devin-data/session.lock>"
     assert diag["available"] is True
     assert diag["provider_exit_code"] == 1
@@ -694,6 +918,52 @@ sys.exit(1)
     assert expected in persisted
     assert "/srv/account" not in persisted
     assert "1234" not in persisted
+
+
+@pytest.mark.integration
+def test_ac6_real_supervisor_truncation_boundary_and_root_child_home(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/coordinator")
+    data = tmp_path / "data"
+    auth_dir = tmp_path / "auth-home"
+    auth_dir.mkdir()
+    (auth_dir / "auth.json").write_text('{"token": "M27_SECRET_NEVER_READ"}\n')
+    live_harness._install_no_secret_read_guard(monkeypatch, [data / "logs", auth_dir])
+
+    runner, diag_path, rc, _ = _run_under_real_supervisor(
+        tmp_path,
+        "att-m27-f1-f2",
+        '''\
+import sys
+sys.stderr.write("x " * 996 + "http 4299\\n")
+sys.stderr.write("open /.local/share/devin/cli/session.lock /tmp/x /etc/resolv.conf\\n")
+sys.stderr.flush()
+sys.exit(1)
+''',
+        child_home="/",
+    )
+    assert rc == 1
+
+    # Seed handle child_home="/" so read_provider_diagnostic re-sanitizes with "/".
+    runner._save({
+        "handles": {
+            "h-f1-f2": {"attempt_id": "att-m27-f1-f2", "child_home": "/"}
+        }
+    })
+    diag = runner.read_provider_diagnostic("att-m27-f1-f2")
+    assert diag["available"] is True
+    assert diag["capture"]["stderr_truncated"] is True
+    assert diag["quota_classifier"]["outcome"] == "unknown"
+    assert diag["stderr_tail_sanitized"] == [
+        "<redacted>",
+        "open <path:devin-data/session.lock> <path:tmp> <path:home/resolv.conf>",
+    ]
+    for line in diag["stderr_tail_sanitized"]:
+        _assert_closed_output(line)
+    persisted = Path(diag_path).read_text()
+    assert "429" not in persisted
+    assert "http 429" not in persisted
+    assert "M27_SECRET_NEVER_READ" not in persisted
 
 
 @pytest.mark.integration

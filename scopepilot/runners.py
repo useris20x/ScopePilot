@@ -855,14 +855,22 @@ def _closed_stderr_ascii_lower(text):
 
 def _closed_stderr_path_label(path, home):
     """Map an input path to a closed <path:ROOT[/BASENAME]> label using child HOME."""
-    home_norm = os.path.normpath(home) if home else ""
-    if not home_norm.startswith(os.sep) or home_norm == os.sep:
+    home_clean = home if isinstance(home, str) else ""
+    while home_clean.startswith("//"):
+        home_clean = home_clean[1:]
+    home_norm = os.path.normpath(home_clean) if home_clean else ""
+    if not home_norm.startswith(os.sep):
         home_norm = ""
     expanded = path
     if path == "~" or path.startswith("~/"):
         if home_norm:
-            expanded = os.path.join(
-                home_norm, path[2:] if path.startswith("~/") else "")
+            if path == "~":
+                expanded = home_norm
+            else:
+                expanded = (
+                    ("" if home_norm == os.sep else home_norm)
+                    + os.sep + path[2:]
+                )
     while expanded.startswith("//"):
         expanded = expanded[1:]
     normalized = os.path.normpath(expanded)
@@ -881,7 +889,8 @@ def _closed_stderr_path_label(path, home):
 
     root_label = "other"
     for root, label, _ in roots:
-        if normalized == root or normalized.startswith(root + os.sep):
+        prefix = root if root == os.sep else root + os.sep
+        if normalized == root or normalized.startswith(prefix):
             root_label = label
             break
 
@@ -941,7 +950,9 @@ def _closed_stderr_classification_spans(
     return spans
 
 
-def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
+def _closed_stderr_sanitize(
+    line, class_subs, *, home, line_bytes, line_truncated=False
+):
     """Sanitize a stderr line to the closed vocabulary, path labels, and <redacted>."""
     import bisect
 
@@ -963,6 +974,16 @@ def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
         )
         if valid_label or core.startswith(("/", "~")):
             protected_tokens.add(index)
+    # A line truncated before trailing whitespace may cut a token mid-lexeme
+    # (e.g. '4299' -> '429', 'errorXYZ' -> 'error', '/tmp2' -> '/tmp'); never
+    # classify or match a boundary-cut trailing token.
+    truncated_token = (
+        len(tokens) - 1
+        if line_truncated and tokens and tokens[-1][1] == len(line)
+        else None
+    )
+    if truncated_token is not None:
+        protected_tokens.add(truncated_token)
     token_starts = [token[0] for token in tokens]
     token_ends = [token[1] for token in tokens]
 
@@ -1011,6 +1032,10 @@ def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
     index = 0
     while index < len(tokens) and not output_closed:
         if index in classified_tokens:
+            index += 1
+            continue
+        if index == truncated_token:
+            add("<redacted>")
             index += 1
             continue
 
@@ -1163,10 +1188,13 @@ def _normalize_local_provider_diag(diag, *, attempt_id, path, child_home=""):
         for item in raw_lines[-LOCAL_PROVIDER_DIAG_TAIL_LINES:]:
             if not isinstance(item, str):
                 continue
+            line_truncated = len(item) > LOCAL_PROVIDER_DIAG_LINE_CHARS
             bounded = item[:LOCAL_PROVIDER_DIAG_LINE_CHARS]
             lines.append(
                 _sanitize_err_line(
-                    bounded, child_home=child_home)[:LOCAL_PROVIDER_DIAG_LINE_CHARS])
+                    bounded,
+                    child_home=child_home,
+                    line_truncated=line_truncated))
     out["stderr_tail_sanitized"] = lines
 
     cap = diag.get("capture") if isinstance(diag.get("capture"), dict) else {}
@@ -1372,14 +1400,22 @@ def _closed_stderr_ascii_lower(text):
         chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
 
 def _closed_stderr_path_label(path, home):
-    home_norm = os.path.normpath(home) if home else ""
-    if not home_norm.startswith(os.sep) or home_norm == os.sep:
+    home_clean = home if isinstance(home, str) else ""
+    while home_clean.startswith("//"):
+        home_clean = home_clean[1:]
+    home_norm = os.path.normpath(home_clean) if home_clean else ""
+    if not home_norm.startswith(os.sep):
         home_norm = ""
     expanded = path
     if path == "~" or path.startswith("~/"):
         if home_norm:
-            expanded = os.path.join(
-                home_norm, path[2:] if path.startswith("~/") else "")
+            if path == "~":
+                expanded = home_norm
+            else:
+                expanded = (
+                    ("" if home_norm == os.sep else home_norm)
+                    + os.sep + path[2:]
+                )
     while expanded.startswith("//"):
         expanded = expanded[1:]
     normalized = os.path.normpath(expanded)
@@ -1396,7 +1432,8 @@ def _closed_stderr_path_label(path, home):
 
     root_label = "other"
     for root, label, _ in roots:
-        if normalized == root or normalized.startswith(root + os.sep):
+        prefix = root if root == os.sep else root + os.sep
+        if normalized == root or normalized.startswith(prefix):
             root_label = label
             break
 
@@ -1450,7 +1487,9 @@ def _closed_stderr_classification_spans(
     spans.sort(key=lambda item: item[0])
     return spans
 
-def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
+def _closed_stderr_sanitize(
+    line, class_subs, *, home, line_bytes, line_truncated=False
+):
     import bisect
 
     low = _closed_stderr_ascii_lower(line)
@@ -1471,6 +1510,13 @@ def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
         )
         if valid_label or core.startswith(("/", "~")):
             protected_tokens.add(index)
+    truncated_token = (
+        len(tokens) - 1
+        if line_truncated and tokens and tokens[-1][1] == len(line)
+        else None
+    )
+    if truncated_token is not None:
+        protected_tokens.add(truncated_token)
     token_starts = [token[0] for token in tokens]
     token_ends = [token[1] for token in tokens]
 
@@ -1521,6 +1567,10 @@ def _closed_stderr_sanitize(line, class_subs, *, home, line_bytes):
         if index in classified_tokens:
             index += 1
             continue
+        if index == truncated_token:
+            add("<redacted>")
+            index += 1
+            continue
 
         _, _, raw, core_low, core = tokens[index]
         piece = None
@@ -1553,19 +1603,21 @@ def matched_subs(low):
             rem = rem.replace(sub, " ")
     return matched, rem
 
-def sanitize_err_line(line, child_home=None):
+def sanitize_err_line(line, child_home=None, *, line_truncated=False):
     effective_home = (
         globals().get("child_home", "")
         if child_home is None else child_home
     )
     return _closed_stderr_sanitize(
-        line, class_subs, home=effective_home, line_bytes=LINE_BYTES)
+        line, class_subs, home=effective_home, line_bytes=LINE_BYTES,
+        line_truncated=line_truncated)
 
 class BoundedStderrCapture:
     # Keep a bounded raw classifier tail in memory and a separately bounded
     # sanitized line tail for persistence. Long diagnostic lines are capped.
     def __init__(self):
         self.current = bytearray()
+        self.current_truncated = False
         self.discarding = False
         self.truncated = False
         self.lines_seen = 0
@@ -1576,14 +1628,18 @@ class BoundedStderrCapture:
 
     def finish_line(self):
         raw = bytes(self.current).decode("utf-8", "replace")
+        line_truncated = self.current_truncated
         self.raw_lines.append(raw)
-        self.clean_lines.append(sanitize_err_line(raw))
+        self.clean_lines.append(
+            sanitize_err_line(raw, line_truncated=line_truncated))
         if len(self.raw_lines) > TAIL_LINES:
             self.raw_lines.pop(0)
         if len(self.clean_lines) > TAIL_LINES:
             self.clean_lines.pop(0)
         self.lines_seen += 1
         self.current.clear()
+        self.current_truncated = False
+        self.discarding = False
 
     def feed(self, data):
         self.classifier_capture.extend(data)
@@ -1598,7 +1654,6 @@ class BoundedStderrCapture:
                     return
                 self.finish_line()
                 pos = nl + 1
-                self.discarding = False
                 continue
             nl = data.find(b"\n", pos)
             end = size if nl < 0 else nl
@@ -1611,6 +1666,7 @@ class BoundedStderrCapture:
                 if avail > 0:
                     self.current.extend(data[pos:pos + avail])
                 self.truncated = True
+                self.current_truncated = True
             if nl >= 0:
                 self.finish_line()
                 pos = nl + 1
@@ -4615,7 +4671,9 @@ def _sanitize_event_line(line):
         return "<redacted-malformed-line>"
 
 
-def _sanitize_err_line(line, *, child_home=None, home=None):
+def _sanitize_err_line(
+    line, *, child_home=None, home=None, line_truncated=False
+):
     """One provider stderr line -> what may persist in stderr.log."""
     effective_home = (
         child_home if child_home is not None
@@ -4623,7 +4681,8 @@ def _sanitize_err_line(line, *, child_home=None, home=None):
     )
     return _closed_stderr_sanitize(
         line, _CLASS_SUBS, home=effective_home,
-        line_bytes=LOCAL_PROVIDER_DIAG_LINE_CHARS)
+        line_bytes=LOCAL_PROVIDER_DIAG_LINE_CHARS,
+        line_truncated=line_truncated)
 
 
 def _redact(text):
