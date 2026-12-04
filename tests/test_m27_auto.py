@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -503,9 +504,37 @@ def test_ac2_stale_fence_is_reported_without_submission_or_stop(env):
 
 
 @pytest.mark.unit
+def test_ac2_d301_normal_and_auto_submission_rows_match(env):
+    """D-301: identical attempt and report yield identical submission rows."""
+    att, _base = prepare_running_worker(env)
+    sha = push_attempt_candidate(env, att["attempt_id"],
+                                 {"src/x.py": "x = 1\n"})
+    doc = report_for(att, sha)
+    write_inbox_report(env, att["attempt_id"], doc)
+    # Fork the coordinator database before either path handles the report;
+    # both branches retain the same attempt, fence, timestamp and inbox.
+    fork = sqlite3.connect(os.path.join(env.data_dir, "parity-test.sqlite"),
+                           isolation_level=None)
+    fork.row_factory = sqlite3.Row
+    env.conn.backup(fork)
+    try:
+        do_tick(env)
+        env.clock.advance(CANDIDATE_GRACE_S)
+        assert do_tick(env).submitted == [f"sub-{att['attempt_id']}"]
+        auto_row = dict(submission_rows(env.conn, att["attempt_id"])[0])
+
+        finish_fake_runner(env, att, json.dumps(doc))
+        assert do_tick(env, conn=fork).submitted == [f"sub-{att['attempt_id']}"]
+        normal_row = dict(submission_rows(fork, att["attempt_id"])[0])
+        assert auto_row == normal_row
+    finally:
+        fork.close()
+
+
+@pytest.mark.unit
 def test_ac2_scope_rules_still_reject_out_of_scope_candidate(env):
-    """AC-2/T1: auto-submit still enforces ancestry/scope verification; the
-    verifier rejects out-of-scope edits on the following tick."""
+    """AC-2/T1 (D-301): the shared verifier rejects an out-of-scope
+    candidate on the tick after auto-submission."""
     att, _base = prepare_running_worker(env)
     sha = push_attempt_candidate(env, att["attempt_id"], {"evil.py": "bad = 1\n"})
     write_inbox_report(env, att["attempt_id"], report_for(att, sha))
