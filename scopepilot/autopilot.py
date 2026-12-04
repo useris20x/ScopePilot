@@ -132,6 +132,26 @@ def _canonical_repo(data_dir, project_id, *, legacy=True):
     return None
 
 
+def _project_critic_model(conn, project_id):
+    """Return project policy's ``critic_model`` when a non-empty string,
+    else None (absent, empty or non-string omits the model key)."""
+    row = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    if not row or not row["policy"]:
+        return None
+    try:
+        cfg = json.loads(row["policy"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    model = cfg.get("critic_model")
+    if isinstance(model, str) and model:
+        return model
+    return None
+
+
 def _failover_selector(task, policy):
     """The pool a failed task fails over within: its own selector when it
     is a pool, the tier's critic pool for critic tasks, else the policy
@@ -958,6 +978,7 @@ def _queue_critics(conn, project_id, policy, now):
     after an INCONCLUSIVE verdict so the review retry dispatches in the
     same tick."""
     queued = []
+    critic_model = _project_critic_model(conn, project_id)
     for task in conn.execute(
             "SELECT * FROM tasks WHERE project_id=? AND role='worker'"
             " AND status='verified' ORDER BY task_id",
@@ -996,6 +1017,8 @@ def _queue_critics(conn, project_id, policy, now):
                         (critic_id,)).fetchone():
             continue                            # already queued (idempotent)
         selector = {"mode": "pool", "name": pool_name}
+        if critic_model is not None:
+            selector["model"] = critic_model
         if task["reviews_used"]:
             # a review retry prefers a critic that has not yet reviewed
             # this submission; a single-member pool falls back to the
@@ -1010,6 +1033,8 @@ def _queue_critics(conn, project_id, policy, now):
                 backend=task["backend"], tried_accounts=tried, now=now or 0)
             if nxt:
                 selector = {"mode": "exact", "id": nxt}
+                if critic_model is not None:
+                    selector["model"] = critic_model
         with tx(conn):
             contracts.add_task(
                 conn, task_id=critic_id, task_revision=1,
