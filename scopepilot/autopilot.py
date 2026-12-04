@@ -610,8 +610,8 @@ def _latest_candidate_seen(conn, attempt_id):
     return sha, created_at
 
 
-def _candidate_skip_recorded(conn, attempt_id, sha):
-    """True once attempt.auto_submit_skipped has been recorded for sha."""
+def _candidate_skip_recorded(conn, attempt_id, sha, reason):
+    """True once this candidate and reason have been recorded."""
     for row in conn.execute(
             "SELECT payload FROM events WHERE attempt_id=?"
             " AND kind='attempt.auto_submit_skipped'",
@@ -620,16 +620,17 @@ def _candidate_skip_recorded(conn, attempt_id, sha):
             payload = json.loads(row["payload"])
         except (TypeError, json.JSONDecodeError):
             continue
-        if isinstance(payload, dict) and payload.get("sha") == sha:
+        if (isinstance(payload, dict) and payload.get("sha") == sha
+                and payload.get("reason") == reason):
             return True
     return False
 
 
 def _record_auto_submit_skip(conn, att, project_id, sha, reason, now, base):
-    """Record attempt.auto_submit_skipped once per SHA without stopping."""
+    """Record attempt.auto_submit_skipped once per SHA and reason."""
     attempt_id = att["attempt_id"]
     with tx(conn):
-        if _candidate_skip_recorded(conn, attempt_id, sha):
+        if _candidate_skip_recorded(conn, attempt_id, sha, reason):
             return None
         record_event(
             conn, "attempt.auto_submit_skipped", "coordinator",
@@ -781,10 +782,10 @@ def _observe_running_candidate(conn, att, project_id, data_dir, now, runner):
             runner=runner,
         )
     except threats.InvalidThreatMap as e:
+        reason = f"invalid tier-A threat_map: {e}"
         entry = _record_auto_submit_skip(
-            conn, att, project_id, sha,
-            f"invalid tier-A threat_map: {e}", now, base)
-        return entry, None
+            conn, att, project_id, sha, reason, now, base)
+        return entry or dict(base, auto_submit_skipped=reason), None
     except (ScopePilotError, RuntimeError) as e:
         return dict(base, submit_error=str(e)), None
 

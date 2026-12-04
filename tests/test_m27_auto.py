@@ -461,7 +461,7 @@ def test_ac2_tier_a_requires_valid_threat_map_and_submits_it(env):
 
     # Second tick without updating report does not duplicate skip event.
     env.clock.advance(5)
-    assert do_tick(env).collected == []
+    assert "threat_map" in do_tick(env).collected[-1]["auto_submit_skipped"]
     assert len(events_of_kind(
         env.conn, att["attempt_id"], "attempt.auto_submit_skipped")) == 1
 
@@ -478,6 +478,28 @@ def test_ac2_tier_a_requires_valid_threat_map_and_submits_it(env):
     validated = outputs.parse_worker_report(json.dumps(doc)).doc
     assert json.loads(sub["report_json"])["threat_map"] == threat_map
     assert sub["report_digest"] == scheduler.packet_digest(validated)
+
+
+@pytest.mark.unit
+def test_d302_f2_missing_report_then_invalid_threat_map_same_sha(env):
+    att, _ = prepare_running_worker(env, risk="A", threats=["T1", "T2"])
+    sha = push_attempt_candidate(env, att["attempt_id"], {"src/x.py": "x = 1\n"})
+    do_tick(env)
+    env.clock.advance(CANDIDATE_GRACE_S)
+    missing = do_tick(env)
+    assert "missing" in missing.collected[-1]["auto_submit_skipped"]
+    write_inbox_report(env, att["attempt_id"], report_for(att, sha))
+    for _ in range(2):
+        tick = do_tick(env)
+        assert "threat_map" in tick.collected[-1]["auto_submit_skipped"]
+        assert tick.submitted == []
+        assert attempt_row(env, att["attempt_id"])["state"] == "running"
+        assert env.runner.inspect(att["external_handle"])["status"] == "running"
+    skips = events_of_kind(env.conn, att["attempt_id"], "attempt.auto_submit_skipped")
+    assert len(skips) == 2
+    assert all(item[0]["sha"] == sha for item in skips)
+    assert "missing" in skips[0][0]["reason"]
+    assert "threat_map" in skips[1][0]["reason"]
 
 
 @pytest.mark.unit
