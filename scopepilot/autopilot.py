@@ -37,6 +37,7 @@ except ImportError:
 
 _CRITIC_TASK = re.compile(r"^critic-(.+)-r(\d+)-([0-9a-f]{12})(?:-\d+)?$")
 _QUOTA_COOLDOWN_S = 3600
+CANDIDATE_GRACE_S = 120
 _RISK_TIERS = {"high": "A", "critical": "A", "low": "C", "cosmetic": "C"}
 _EMPTY_PROMO = {"applied": [], "unapplied": [], "held": []}
 
@@ -580,6 +581,289 @@ def _fail_attempt(conn, att, res, log_text, policy, project_id, now,
                 " AND task_revision=?",
                 (task["task_id"], task["task_revision"]))
     return failure
+
+
+def _latest_candidate_seen(conn, attempt_id):
+    """Latest active candidate sighting as (sha, created_at), or None.
+
+    An intervening attempt.candidate_cleared event resets any prior sighting
+    when a pushed candidate ref vanishes.
+    """
+    row = conn.execute(
+        "SELECT kind, payload, created_at FROM events WHERE attempt_id=?"
+        " AND kind IN ('attempt.candidate_seen', 'attempt.candidate_cleared')"
+        " ORDER BY event_id DESC LIMIT 1",
+        (attempt_id,)).fetchone()
+    if row is None or row["kind"] == "attempt.candidate_cleared":
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, json.JSONDecodeError):
+        payload = {}
+    try:
+        created_at = float(row["created_at"])
+    except (TypeError, ValueError):
+        created_at = None
+    sha = payload.get("sha") if isinstance(payload, dict) else None
+    if not isinstance(sha, str) or not sha:
+        return None
+    return sha, created_at
+
+
+def _candidate_skip_recorded(conn, attempt_id, sha):
+    """True once attempt.auto_submit_skipped has been recorded for sha."""
+    for row in conn.execute(
+            "SELECT payload FROM events WHERE attempt_id=?"
+            " AND kind='attempt.auto_submit_skipped'",
+            (attempt_id,)).fetchall():
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and payload.get("sha") == sha:
+            return True
+    return False
+
+
+def _record_auto_submit_skip(conn, att, project_id, sha, reason, now, base):
+    """Record attempt.auto_submit_skipped once per SHA without stopping."""
+    attempt_id = att["attempt_id"]
+    with tx(conn):
+        if _candidate_skip_recorded(conn, attempt_id, sha):
+            return None
+        record_event(
+            conn, "attempt.auto_submit_skipped", "coordinator",
+            project_id=project_id, attempt_id=attempt_id,
+            payload=json.dumps({"sha": sha, "reason": reason}),
+            now=now)
+    return dict(base, auto_submit_skipped=reason)
+
+
+def _read_running_worker_report(runner, att, inbox):
+    """Read a still-running local worker's report via the M27C channel."""
+    handle = att["external_handle"]
+    if isinstance(runner, LocalRunner):
+        h = None
+        if handle:
+            try:
+                h = runner._load().get("handles", {}).get(handle)
+            except Exception:
+                h = None
+        if not isinstance(h, dict):
+            return None, "missing"
+        return runner._read_worker_report(h)
+    report_inbox = inbox
+    loader = getattr(runner, "_load", None)
+    if callable(loader) and handle:
+        try:
+            h = loader().get("handles", {}).get(handle)
+            if (isinstance(h, dict) and isinstance(h.get("inbox"), str)
+                    and h["inbox"]):
+                report_inbox = h["inbox"]
+        except Exception:
+            pass
+    if not report_inbox or not os.path.isdir(report_inbox):
+        return None, "missing"
+    path = os.path.join(os.path.realpath(report_inbox), "worker-report.json")
+    return outputs.read_worker_report(path)
+
+
+def _validate_running_worker_report(runner, att, project_id, sha, inbox):
+    """Read, validate, and bind a running local worker's M27C report.
+
+    Returns (doc, None) on success or (None, safe_reason) on failure.
+    """
+    report_text, read_err = _read_running_worker_report(runner, att, inbox)
+    if read_err is not None or report_text is None:
+        return None, f"worker report {read_err or 'missing'}"
+    res = outputs.parse_worker_report(report_text)
+    if not res.ok:
+        if res.error == outputs.NOT_JSON and res.detail == "secret-shaped":
+            return None, "worker report secret-shaped"
+        if res.error == outputs.SCHEMA_INVALID:
+            return None, "worker report unparsable: invalid schema"
+        return None, f"worker report {res.error}"
+    res = res.expect(
+        project_id=project_id,
+        task_id=att["task_id"],
+        task_revision=f"{att['task_id']}-r{att['task_revision']}",
+        attempt_id=att["attempt_id"],
+        candidate_sha=sha,
+    )
+    if not res.ok:
+        return None, "output binds a different subject"
+    return res.doc, None
+
+
+def _stop_submitted_local_attempt(conn, attempt_id, runner, now):
+    """Run post-submit local stop_attempt and return (state, quarantined, err)."""
+    stop_error = None
+    try:
+        scheduler.stop_attempt(conn, attempt_id, now=now, runner=runner)
+    except ScopePilotError as e:
+        stop_error = str(e)
+    row = conn.execute(
+        "SELECT state FROM attempts WHERE attempt_id=?",
+        (attempt_id,)).fetchone()
+    state = row["state"] if row is not None else "missing"
+    return state, state == "quarantined", stop_error
+
+
+def _observe_running_candidate(conn, att, project_id, data_dir, now, runner):
+    """Observe a still-running local worker's pushed candidate ref.
+
+    Reads only the per-attempt inbox ref (gitops no-Git reader) and the
+    M27C worker-report file. Submits with the full validated report and
+    digest after CANDIDATE_GRACE_S, then runs post-submit stop_attempt.
+    """
+    if not data_dir:
+        return None, None
+    attempt_id = att["attempt_id"]
+    inbox = os.path.join(data_dir, "inbox", f"{attempt_id}.git")
+    sha = (gitops.rev_parse_or_none(inbox, gitops.attempt_ref(attempt_id))
+           if os.path.isdir(inbox) else None)
+    seen = _latest_candidate_seen(conn, attempt_id)
+    if sha is None:
+        if seen is not None:
+            with tx(conn):
+                record_event(
+                    conn, "attempt.candidate_cleared", "coordinator",
+                    project_id=project_id, attempt_id=attempt_id,
+                    payload=json.dumps({"sha": seen[0]}), now=now)
+            return {
+                "attempt_id": attempt_id,
+                "task_id": att["task_id"],
+                "role": "worker",
+                "candidate_cleared": seen[0],
+            }, None
+        return None, None
+    base = {
+        "attempt_id": attempt_id,
+        "task_id": att["task_id"],
+        "role": "worker",
+        "candidate_sha": sha,
+    }
+    if seen is None or seen[0] != sha:
+        with tx(conn):
+            record_event(
+                conn, "attempt.candidate_seen", "coordinator",
+                project_id=project_id, attempt_id=attempt_id,
+                payload=json.dumps({"sha": sha}), now=now)
+        return dict(base, candidate_seen=sha), None
+
+    seen_at = seen[1]
+    if seen_at is None:
+        return dict(
+            base, candidate_waiting=sha,
+            waiting_reason="candidate-seen-time-unreadable"), None
+    elapsed = (now or 0) - seen_at
+    if elapsed < CANDIDATE_GRACE_S:
+        return dict(
+            base, candidate_waiting=sha,
+            grace_remaining_s=CANDIDATE_GRACE_S - elapsed), None
+
+    doc, report_err = _validate_running_worker_report(
+        runner, att, project_id, sha, inbox)
+    if report_err is not None:
+        entry = _record_auto_submit_skip(
+            conn, att, project_id, sha, report_err, now, base)
+        return entry, None
+
+    try:
+        sid = scheduler.submit_candidate(
+            conn,
+            attempt_id=attempt_id,
+            candidate_sha=sha,
+            idempotency_key=f"autopilot-{attempt_id}",
+            report_digest=scheduler.packet_digest(doc),
+            report=doc,
+            now=now,
+            runner=runner,
+        )
+    except threats.InvalidThreatMap as e:
+        entry = _record_auto_submit_skip(
+            conn, att, project_id, sha,
+            f"invalid tier-A threat_map: {e}", now, base)
+        return entry, None
+    except (ScopePilotError, RuntimeError) as e:
+        return dict(base, submit_error=str(e)), None
+
+    state, quarantined, stop_error = _stop_submitted_local_attempt(
+        conn, attempt_id, runner, now)
+    entry = dict(base, candidate_submitted=sha, submission_id=sid,
+                 post_submit_state=state)
+    if quarantined:
+        entry["post_submit_stop"] = "quarantined"
+    if stop_error is not None:
+        entry["stop_error"] = stop_error
+    return entry, sid
+
+
+def _just_legacy_live_quarantined(conn, attempt_id):
+    """True when Step 1 reconcile marked a live submitted local attempt as
+    legacy_quarantined(live-identity) before Step 3 post-submit stop ran."""
+    row = conn.execute(
+        "SELECT kind, payload FROM events WHERE attempt_id=?"
+        " AND kind IN ('attempt.legacy_quarantined', 'attempt.quarantined',"
+        " 'attempt.legacy_resolved', 'attempt.stopped')"
+        " ORDER BY event_id DESC LIMIT 1",
+        (attempt_id,)).fetchone()
+    if row is None or row["kind"] != "attempt.legacy_quarantined":
+        return False
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return (isinstance(payload, dict)
+            and payload.get("reason") == "live-identity"
+            and payload.get("prior_state") == "submitted")
+
+
+def _reconcile_submitted_local_attempts(conn, project_id, runners, report,
+                                        *, now, skip_attempts=()):
+    """T4 crash safety: finish post-submit stop for any submitted local
+    attempt still reported live or still holding slots."""
+    deferred = set()
+    for att in conn.execute(
+            "SELECT * FROM attempts WHERE project_id=?"
+            " AND state IN ('submitted', 'quarantined')"
+            " AND backend='local' ORDER BY created_at, attempt_id",
+            (project_id,)).fetchall():
+        attempt_id = att["attempt_id"]
+        if attempt_id in skip_attempts:
+            continue
+        if (att["state"] == "quarantined"
+                and not _just_legacy_live_quarantined(conn, attempt_id)):
+            continue
+        runner = ((runners.get(att["runner"]) if att["runner"] else None)
+                  or runners.get(att["backend"]))
+        if runner is None or att["external_handle"] is None:
+            continue
+        info = runner.inspect(att["external_handle"])
+        status = info.get("status") if isinstance(info, dict) else None
+        if att["state"] == "quarantined":
+            if status != "running":
+                continue
+        elif (status in ("cancelled", "exited", "finished")
+                and not scheduler._slots_held(conn, attempt_id)):
+            continue
+        state, quarantined, stop_error = _stop_submitted_local_attempt(
+            conn, attempt_id, runner, now)
+        if stop_error is not None:
+            deferred.add(attempt_id)
+        entry = {
+            "attempt_id": attempt_id,
+            "task_id": att["task_id"],
+            "role": att["role"],
+            "post_submit_reconciled": True,
+            "post_submit_state": state,
+        }
+        if quarantined:
+            entry["post_submit_stop"] = "quarantined"
+        if stop_error is not None:
+            entry["stop_error"] = stop_error
+        report.collected.append(entry)
+    return deferred
 
 
 def _collect_worker(conn, att, res, col, log_text, policy, project_id, now,
@@ -1310,6 +1594,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
     # 3. collect finished attempt output
     pending_workers, pending_critics = [], []
     collected_diagnostics = {}
+    pushed_candidate_submissions = set()
     for att in conn.execute(
             "SELECT * FROM attempts WHERE project_id=? AND state='running'"
             " ORDER BY created_at, attempt_id", (project_id,)).fetchall():
@@ -1320,6 +1605,14 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         info = runner.inspect(att["external_handle"])
         if (col.get("outcome") == "unknown"
                 and info.get("status") == "running"):
+            if att["role"] == "worker" and att["backend"] == "local":
+                entry, sid = _observe_running_candidate(
+                    conn, att, project_id, _data_dir(conn), now, runner)
+                if entry is not None:
+                    report.collected.append(entry)
+                if sid is not None:
+                    report.submitted.append(sid)
+                    pushed_candidate_submissions.add(att["attempt_id"])
             continue                                # still running
         output_text = col["output"] if "output" in col else info.get("output")
         log_text = col["log"] if "log" in col else info.get("log")
@@ -1340,6 +1633,10 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                                     project_id, now, pending_critics,
                                     diagnostics=diagnostics, runner=runner)
         report.collected.append(entry)
+
+    stop_failed_submissions = _reconcile_submitted_local_attempts(
+        conn, project_id, runners, report, now=now,
+        skip_attempts=pushed_candidate_submissions)
 
     # 4. submission receipts for valid worker output
     for att, res in pending_workers:
@@ -1403,6 +1700,7 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
         report.submitted.append(sid)
 
     # 5. objective verification of pending submissions
+    skip_verify = pushed_candidate_submissions | stop_failed_submissions
     if canon_ok:
         for att in conn.execute(
                 "SELECT a.* FROM attempts a JOIN tasks t"
@@ -1411,6 +1709,8 @@ def _project_steps(conn, project_id, runners, report, *, now, policy,
                 " AND t.status='in_progress'"
                 " ORDER BY a.created_at, a.attempt_id",
                 (project_id,)).fetchall():
+            if att["attempt_id"] in skip_verify:
+                continue
             seen = conn.execute(
                 "SELECT 1 FROM events WHERE attempt_id=? AND kind IN"
                 " ('submission.verified','submission.rejected')",

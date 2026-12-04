@@ -6,6 +6,7 @@ from .db import record_event, tx
 from .errors import Conflict, NotFound
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+DEFAULT_MAX_ATTEMPTS = 4
 
 
 def verify_submission(conn, *, canonical_repo, workdirs_dir, attempt_id,
@@ -146,7 +147,12 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
                     "UPDATE tasks SET status='approved' WHERE task_id=?"
                     " AND task_revision=?", (task_id, rev))
             elif verdict == "CHANGES_REQUIRED":
-                _recycle_task(conn, task, now)
+                if task["repair_count"] + 1 >= _repair_cap(
+                        conn, task["project_id"]):
+                    _park_repair_exhausted(conn, task, now,
+                                           attempt_id=attempt_id)
+                else:
+                    _recycle_task(conn, task, now)
             else:
                 conn.execute(
                     "UPDATE tasks SET reviews_used=reviews_used+1"
@@ -163,6 +169,34 @@ def record_verdict(conn, *, review_job_id, gate, project_id, subject_revision,
                          project_id=project_id, attempt_id=attempt_id,
                          payload=json.dumps({"verdict_id": vid}), now=now)
     return vid
+
+
+def _repair_cap(conn, project_id):
+    """Project policy ``max_attempts`` bounds CHANGES_REQUIRED repair
+    re-queues (M27D AC-5); absent or malformed values use the default."""
+    row = conn.execute(
+        "SELECT policy FROM projects WHERE project_id=?",
+        (project_id,)).fetchone()
+    policy = json.loads(row["policy"] or "{}") if row else {}
+    cap = policy.get("max_attempts") if isinstance(policy, dict) else None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        return DEFAULT_MAX_ATTEMPTS
+    return cap
+
+
+def _park_repair_exhausted(conn, task, now, *, attempt_id=None):
+    """Repair budget spent: park the revision as 'waiting' — the owner
+    report lists it blocked — instead of queueing another repair."""
+    repair_count = task["repair_count"] + 1
+    conn.execute(
+        "UPDATE tasks SET status='waiting', repair_count=?"
+        " WHERE task_id=? AND task_revision=?",
+        (repair_count, task["task_id"], task["task_revision"]))
+    record_event(conn, "task.repair_exhausted", "coordinator",
+                 project_id=task["project_id"], attempt_id=attempt_id,
+                 payload=json.dumps({"task_id": task["task_id"],
+                                     "repair_count": repair_count}),
+                 now=now)
 
 
 def _recycle_task(conn, task, now):
