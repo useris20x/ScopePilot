@@ -85,6 +85,14 @@ def _expect_exit(conn, check_id, expected):
         " WHERE check_id=? AND version=1", (expected, check_id))
 
 
+def _project_canon(env, canon):
+    """Install a copy of the test bare repo at the coordinator-owned path."""
+    dest = os.path.join(env.data_dir, "repos", "p1.git")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.copytree(canon, dest)
+    return os.path.realpath(dest)
+
+
 # -- AC1: writes outside the worktree cannot reach the host -----------
 
 @pytest.mark.integration
@@ -323,9 +331,9 @@ def test_infra_error_cannot_match_expected_exit_127(env, monkeypatch):
     # (staging still points at the seed commit from make_repo)
     with pytest.raises(Conflict, match="journey failed"):
         milestone.accept(
-            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
-            milestone_revision="M1", journey_check="c127@1",
-            now=env.clock.now())
+            env.conn, canon=_project_canon(env, canon), workdirs_dir=wd,
+            project_id="p1", milestone_revision="M1",
+            journey_check="c127@1", now=env.clock.now())
 
 
 @pytest.mark.integration
@@ -365,9 +373,9 @@ def test_marker_named_missing_executable_expected_exit_127_fails_both_gates(
 
     with pytest.raises(Conflict, match="journey failed"):
         milestone.accept(
-            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
-            milestone_revision="M1", journey_check="cmissing@1",
-            now=env.clock.now())
+            env.conn, canon=_project_canon(env, canon), workdirs_dir=wd,
+            project_id="p1", milestone_revision="M1",
+            journey_check="cmissing@1", now=env.clock.now())
     ev = _last_check_ran(env)
     assert ev["exit_status"] is None
     assert ev["error"] == "payload-not-started"
@@ -413,9 +421,9 @@ def test_missing_interpreter_exec_failure_fails_both_gates(
 
     with pytest.raises(Conflict, match="journey failed"):
         milestone.accept(
-            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
-            milestone_revision="M1", journey_check="cbadinterp@1",
-            now=env.clock.now())
+            env.conn, canon=_project_canon(env, canon), workdirs_dir=wd,
+            project_id="p1", milestone_revision="M1",
+            journey_check="cbadinterp@1", now=env.clock.now())
     ev = _last_check_ran(env)
     assert ev["exit_status"] is None
     assert ev["error"] == "payload-exec-failed"
@@ -429,8 +437,7 @@ def test_real_payload_exit_127_passes_both_objective_gates(
     gate proceeds past the journey check to its next prerequisite."""
     canon, base, seed = make_repo(env.tmp_path / "r-real-127-gates")
     _define(env, ["python3", "-c", "import sys; sys.exit(127)"],
-            check_id="creal127")
-    _expect_exit(env.conn, "creal127", 127)
+            check_id="creal127", expected_exit=127)
     make_account(env, "acc-a", grants=[("p1", "worker", "fake")])
     make_task(env, "t1", selector=exact("acc-a"), base_sha=base,
               allowed_paths=["notes.py"], checks=["creal127@1"],
@@ -456,9 +463,9 @@ def test_real_payload_exit_127_passes_both_objective_gates(
 
     with pytest.raises(Conflict, match="no PASS milestone verdict"):
         milestone.accept(
-            env.conn, canon=canon, workdirs_dir=wd, project_id="p1",
-            milestone_revision="M1", journey_check="creal127@1",
-            now=env.clock.now())
+            env.conn, canon=_project_canon(env, canon), workdirs_dir=wd,
+            project_id="p1", milestone_revision="M1",
+            journey_check="creal127@1", now=env.clock.now())
     ev = _last_check_ran(env)
     assert ev["exit_status"] == 127
     assert "error" not in ev

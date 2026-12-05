@@ -115,6 +115,11 @@ def revise_task(conn, task_id, *, project_id, now=None, **changes):
     cols.update({k: v for k, v in changes.items() if k in cols})
     threats = (parse_threat_ids(changes["threats"])
                if "threats" in changes else json.loads(old["threats"]))
+    def list_field(name):
+        if name in changes:
+            return changes[name]
+        return json.loads(cols[name])
+
     conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"
@@ -124,14 +129,10 @@ def revise_task(conn, task_id, *, project_id, now=None, **changes):
         (task_id, new_rev, project_id, cols["goal_revision"],
          cols["milestone_revision"], cols["outcome_id"], cols["role"],
          cols["backend"], changes.get("base_sha", cols["base_sha"]),
-         json.dumps(changes.get("allowed_paths",
-                                json.loads(cols["allowed_paths"]))),
-         json.dumps(changes.get("mandatory_checks",
-                                json.loads(cols["mandatory_checks"]))),
-         json.dumps(changes.get("dependencies",
-                                json.loads(cols["dependencies"]))),
-         json.dumps(changes.get("criterion_ids",
-                                json.loads(cols["criterion_ids"]))),
+         json.dumps(list_field("allowed_paths")),
+         json.dumps(list_field("mandatory_checks")),
+         json.dumps(list_field("dependencies")),
+         json.dumps(list_field("criterion_ids")),
          cols["account_selector"], cols["risk"], json.dumps(threats),
          str(now)))
     record_event(conn, "task.revised", "architect", project_id=project_id,

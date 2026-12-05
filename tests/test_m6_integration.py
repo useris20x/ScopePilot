@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from scopepilot import (autopilot, cli, decisions, gates, milestone, notify,
-                        reports, scheduler, verifier)
+from scopepilot import (autopilot, cli, decisions, gates, gitops, milestone,
+                        notify, reports, scheduler, verifier)
 from scopepilot.policy import load_policy
 from helpers import (attempt_row, exact, make_account, make_project,
                      make_repo, make_task, task_row)
@@ -57,7 +57,7 @@ def test_ac5_owner_channel_real_paths(env, capsys):
     # to hold and resume.
     make_account(env, 'acc-a', grants=[('p1', 'worker', 'fake')],
                  capacity=1)
-    make_task(env, 't-flaw', selector=exact('acc-a'))
+    make_task(env, 't-flaw', selector=exact('acc-a'), criteria=('journey',))
     launched = scheduler.dispatch_pass(
         env.conn, 'p1', {'fake': env.runner},
         now=env.clock.now())['launched']
@@ -150,17 +150,29 @@ def test_ac5_owner_channel_real_paths(env, capsys):
 
     # Milestone accept through the real gate: journey check + PASS
     # verdict bound to the staging SHA + PM accept + CAS publish.
-    canon, head, _seed = make_repo(env.tmp_path / 'rel')
+    canon, head, seed = make_repo(env.tmp_path / 'rel')
+    repos = os.path.join(env.data_dir, 'repos')
+    os.makedirs(repos, exist_ok=True)
+    canonical = os.path.join(repos, 'p1.git')
+    os.rename(canon, canonical)
+    gitops.git('remote', 'set-url', 'origin', canonical, cwd=seed)
+    canon = canonical
     wd = str(env.tmp_path / 'wd')
     journey = env.tmp_path / 'journey.py'
     journey.write_text('import sys\nsys.exit(0)\n')
     verifier.define_check(env.conn, project_id='p1', check_id='journey',
                           argv=['python3', str(journey)],
                           now=env.clock.now())
+    journey_result = verifier.run_check(
+        env.conn, canonical_repo=canon, sha=head, check_spec='journey@1',
+        workdirs_dir=wd, project_id='p1', now=env.clock.now())
+    assert journey_result['exit_status'] == 0
     gates.record_verdict(
         env.conn, review_job_id='R-M1', gate='milestone', project_id='p1',
         subject_revision='M1', criteria_revision='M1', verdict='PASS',
-        candidate_sha=head, now=env.clock.now())
+        candidate_sha=head,
+        criterion_evidence={'journey': [journey_result['result_id']]},
+        now=env.clock.now(), canonical_repo=canon)
     milestone.accept(
         env.conn, canon=canon, workdirs_dir=wd, project_id='p1',
         milestone_revision='M1', journey_check='journey@1',

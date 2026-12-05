@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from scopepilot import contracts, decisions, scheduler
+from scopepilot import contracts, decisions, gitops, scheduler, verifier
 from scopepilot.autopilot import TickReport, run_forever, tick
 from scopepilot.db import tx
 from scopepilot.errors import Conflict
@@ -83,12 +83,33 @@ def verdict_for(task_id, rev, sha, **over):
         "criteria_revision": f"{task_id}-r{rev}",
         "candidate_sha": sha,
         "verdict": "PASS",
-        "criterion_evidence": {"AC-1": ["cr-x"]},
+        "criterion_evidence": {},
         "findings": [],
         "assumptions": [],
     }
     doc.update(over)
     return doc
+
+
+def evidence_for(env, canon, sha, criteria=("AC-1",)):
+    """Run a real trusted check and shape its cr-* id as criterion evidence."""
+    row = env.conn.execute(
+        "SELECT 1 FROM check_definitions WHERE check_id='m3-gate-evidence'"
+        " AND version=1").fetchone()
+    if row is None:
+        verifier.define_check(
+            env.conn, project_id="p1", check_id="m3-gate-evidence",
+            argv=["python3", "-c", "pass"], now=env.clock.now())
+    result = verifier.run_check(
+        env.conn, canonical_repo=canon, sha=sha,
+        check_spec="m3-gate-evidence@1",
+        workdirs_dir=str(env.tmp_path / "evidence-wd"), project_id="p1",
+        now=env.clock.now())
+    assert result["exit_status"] == 0
+    assert verifier.result_binding_ok(
+        env.conn, result, project_id="p1", sha=sha, canonical_repo=canon,
+        require_expected_exit=True)
+    return {c: [result["result_id"]] for c in criteria}
 
 
 def worker_pool(env, n=3):
@@ -174,7 +195,8 @@ def test_ac1_full_pipeline_dispatch_to_staged(env):
     assert attempt_row(env, att_id)["state"] == "completed"
 
     # critic PASSes the submission
-    finish(env, catt, json.dumps(verdict_for("t1", 1, sha)))
+    finish(env, catt, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, canon, sha))))
     r3 = do_tick(env, policy)
     assert len(r3.verdicts_recorded) == 1
     assert r3.integrated == [{"task_id": "t1", "task_revision": 1,
@@ -321,7 +343,8 @@ def test_ac1_pass_with_blocking_findings_recycles_task(env):
                 "consequence": "criterion unmet", "clearance": "fix it",
                 "owner": "worker"}
     finish(env, catt, json.dumps(verdict_for(
-        "t1", 1, sha, verdict="PASS", findings=[blocking])))
+        "t1", 1, sha, verdict="PASS", findings=[blocking],
+        criterion_evidence=evidence_for(env, canon, sha))))
     r3 = do_tick(env, policy)
 
     assert len(r3.verdicts_recorded) == 1
@@ -388,7 +411,8 @@ def test_ac1_rejected_verdict_fails_critic_attempt_and_fails_over(env):
 
     # schema-valid and bound, but adjudicates names an unknown verdict id
     finish(env, catt, json.dumps(verdict_for(
-        "t1", 1, sha, adjudicates="v-unknown")))
+        "t1", 1, sha, adjudicates="v-unknown",
+        criterion_evidence=evidence_for(env, canon, sha))))
     r3 = do_tick(env, policy)
     assert r3.verdicts_recorded == []
     assert attempt_row(env, catt["attempt_id"])["state"] == "failed"
@@ -397,7 +421,8 @@ def test_ac1_rejected_verdict_fails_critic_attempt_and_fails_over(env):
     assert catt2["task_id"] == critic_id and catt2["account_id"] == "c2"
 
     # c2 supplies a clean verdict -> t1 reaches staged
-    finish(env, catt2, json.dumps(verdict_for("t1", 1, sha)))
+    finish(env, catt2, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, canon, sha))))
     r4 = do_tick(env, policy)
     assert len(r4.verdicts_recorded) == 1
     assert task_row(env, "t1")["status"] == "staged"
@@ -427,7 +452,8 @@ def test_ac1_crash_after_record_verdict_completes_critic_without_duplicates(
     r2 = do_tick(env, policy)
     critic_id = r2.critics_queued[0]
     catt = attempt_row(env, r2.dispatched["launched"][0])
-    finish(env, catt, json.dumps(verdict_for("t1", 1, sha)))
+    finish(env, catt, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, canon, sha))))
 
     # simulate a crash right after gates.record_verdict committed its tx
     # but before _finish_critic_attempt ran: t1 is 'approved', catt is
@@ -435,7 +461,7 @@ def test_ac1_crash_after_record_verdict_completes_critic_without_duplicates(
     gates.record_verdict(
         env.conn, review_job_id="R-t1", gate="task", project_id="p1",
         subject_revision="t1-r1", criteria_revision="1", verdict="PASS",
-        criterion_evidence={"AC-1": ["cr-x"]}, candidate_sha=sha,
+        criterion_evidence=evidence_for(env, canon, sha), candidate_sha=sha,
         now=env.clock.now())
     assert task_row(env, "t1")["status"] == "approved"
     assert attempt_row(env, catt["attempt_id"])["state"] == "running"
@@ -534,14 +560,15 @@ def test_ac_f5_crash_after_atomic_adjudicating_verdict_replays_cleanly(env):
     (v1,) = r3.verdicts_recorded
     catt2 = attempt_row(env, r3.dispatched["launched"][0])
     finish(env, catt2, json.dumps(verdict_for(
-        "t1", 1, sha, review_job_id="R-t1-adj", adjudicates=v1)))
+        "t1", 1, sha, review_job_id="R-t1-adj", adjudicates=v1,
+        criterion_evidence=evidence_for(env, canon, sha))))
 
     # crash window: adjudicating verdict + marker committed atomically;
     # catt2 left 'running'
     gates.record_verdict(
         env.conn, review_job_id="R-t1-adj", gate="task", project_id="p1",
         subject_revision="t1-r1", criteria_revision="1", verdict="PASS",
-        criterion_evidence={"AC-1": ["cr-x"]}, candidate_sha=sha,
+        criterion_evidence=evidence_for(env, canon, sha), candidate_sha=sha,
         adjudicates=v1, attempt_id=catt2["attempt_id"],
         now=env.clock.now())
     assert attempt_row(env, catt2["attempt_id"])["state"] == "running"
@@ -568,6 +595,16 @@ def test_ac_f6_verdict_and_consumed_marker_commit_atomically(
     neither the verdict row nor the marker event."""
     from scopepilot import gates
     make_project(env, "p1")
+    make_task(env, "m1-gated-task", selector={"mode": "exact", "id": "unused"},
+              criteria=("AC-1",))
+    canon, head, seed = make_repo(env.tmp_path / "verdict-repo")
+    repos = os.path.join(env.data_dir, "repos")
+    os.makedirs(repos, exist_ok=True)
+    canonical = os.path.join(repos, "p1.git")
+    os.rename(canon, canonical)
+    gitops.git("remote", "set-url", "origin", canonical, cwd=seed)
+    canon = canonical
+    evidence = evidence_for(env, canon, head)
     real_record_event = gates.record_event
 
     def boom(conn, kind, actor, **kw):
@@ -580,7 +617,8 @@ def test_ac_f6_verdict_and_consumed_marker_commit_atomically(
         gates.record_verdict(
             env.conn, review_job_id="R-m1", gate="milestone",
             project_id="p1", subject_revision="M1",
-            criteria_revision="M1", verdict="PASS",
+            criteria_revision="M1", verdict="PASS", candidate_sha=head,
+            criterion_evidence=evidence, canonical_repo=canon,
             attempt_id="att-1", now=env.clock.now())
     assert env.conn.execute(
         "SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
@@ -613,7 +651,8 @@ def test_ac1_superseded_revision_mid_critic_retires_critic_without_failover(
     # revise t1 to r2 while c1 is reviewing r1
     assert contracts.revise_task(
         env.conn, "t1", project_id="p1", now=env.clock.now()) == 2
-    finish(env, catt, json.dumps(verdict_for("t1", 1, sha)))
+    finish(env, catt, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, canon, sha))))
 
     r3 = do_tick(env, policy)
     assert r3.verdicts_recorded == []
@@ -663,7 +702,8 @@ def test_ac1_inconclusive_verdict_queues_retry_critic_and_reaches_staging(
 
     # second review decides (even reusing the same review_job_id R-t1):
     # PASS -> approved -> integrated to staging
-    finish(env, catt2, json.dumps(verdict_for("t1", 1, sha)))
+    finish(env, catt2, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, canon, sha))))
     r4 = do_tick(env, policy)
     assert len(r4.verdicts_recorded) == 1
     assert r4.integrated == [{"task_id": "t1", "task_revision": 1,

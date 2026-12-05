@@ -223,7 +223,9 @@ def test_ac4_task_contract_reaches_staging_via_tick_alone(env):
 
     # tick 3: critic verdict -> approved -> staged integration
     _finish(env.runner, catt["external_handle"],
-            json.dumps(verdict_for("t1", 1, sha)))
+            json.dumps(verdict_for(
+                "t1", 1, sha,
+                criterion_evidence={"AC-1": [result_id]})))
     r3 = do_tick(env, policy)
     assert len(r3.verdicts_recorded) == 1
     assert r3.integrated == [{"task_id": "t1", "task_revision": 1,
@@ -309,8 +311,13 @@ def test_ac4_subprocess_daemon_kill9_mid_run_and_restart_no_duplicates(env):
                 "SELECT * FROM attempts WHERE role='critic'"
                 " AND state='running' AND external_handle IS NOT NULL"
             ).fetchone(), proc=proc2)
+        result_id = env.conn.execute(
+            "SELECT result_id FROM check_results WHERE sha=?"
+            " ORDER BY ran_at DESC LIMIT 1", (sha,)).fetchone()[0]
         _finish(runner, catt["external_handle"],
-                json.dumps(verdict_for("t1", 1, sha)))
+                json.dumps(verdict_for(
+                    "t1", 1, sha,
+                    criterion_evidence={"AC-1": [result_id]})))
         _wait_for("task staged after restart",
                   lambda: task_row(env, "t1")["status"] == "staged",
                   proc=proc2)
