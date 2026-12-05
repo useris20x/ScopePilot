@@ -2868,6 +2868,7 @@ class LocalRunner:
         return any(path == b or path.startswith(b + os.sep) for b in bound)
 
     def _sandbox_argv(self, *, bwrap, cwd, cwd_present, inbox, env,
+                        network="shared",
                       packet_file, sandbox_ro, sandbox_rw):
         """Build the local-worker mount/pid/ipc namespaces. Broad masks come
         first and specific re-exposures after them; rw workdir/inbox mounts come
@@ -2952,6 +2953,9 @@ class LocalRunner:
         argv += ["--die-with-parent", "--new-session"]
         if cwd_present:
             argv += ["--chdir", os.path.realpath(cwd)]
+        if network != "shared":
+            return sandbox.isolated_network_argv(
+                argv, inbox or cwd, network=network)
         argv.append("--")
         return argv
 
@@ -3453,7 +3457,9 @@ class LocalRunner:
                     cwd, inbox, env, extra_rw_paths=rw_paths,
                     extra_tools=(argv[0],),
                     catalog_account=not catalog.get("manual"),
-                    die_with_parent=True) + argv
+                    die_with_parent=True,
+                    network=packet.get(
+                        "worker_network_isolation", "slirp4netns")) + argv
                 child_home = env["HOME"]
                 systemd_env = {
                     "PATH": validated_path,
@@ -3473,12 +3479,18 @@ class LocalRunner:
                         else json.dumps(packet)),
                     "SCOPEPILOT_REPORT_PATH": report_path,
                 }
+                network = packet.get("worker_network_isolation", "slirp4netns")
+                if network != "shared" and sandbox_off:
+                    raise RuntimeError(
+                        "local runner: sandbox-off cannot satisfy isolated "
+                        "worker network policy")
                 if not sandbox_off:
                     argv = self._sandbox_argv(
                         bwrap=bwrap, cwd=cwd, cwd_present=cwd_present,
                         inbox=inbox, env=worker_base_env,
                         packet_file=packet_file,
-                        sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw) + argv
+                        sandbox_ro=sandbox_ro, sandbox_rw=sandbox_rw,
+                        network=network) + argv
                 child_home = worker_base_env["HOME"]
                 systemd_env = dict(worker_base_env)
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
@@ -5095,7 +5107,9 @@ class AcpxRunner:
                 child_argv += ["--model", str(packet["model"])]
             child_argv += [self.agent, "prompt", "-s", session,
                            "-f", prompt_file]
-            argv = self._sandboxed(cwd, inbox, env, child_argv)
+            argv = self._sandboxed(
+                cwd, inbox, env, child_argv,
+                network=packet.get("worker_network_isolation", "slirp4netns"))
 
             # AC-S3: durable, fsynced start-intent BEFORE the spawn —
             # probe() treats a surviving attempt dir as ambiguous
@@ -5165,6 +5179,8 @@ class AcpxRunner:
                 "pid": proc.pid,
                 "proc_identity": list(ident) if ident else None,
                 "session": session, "cwd": cwd, "home": home,
+                "worker_network_isolation": packet.get(
+                    "worker_network_isolation", "slirp4netns"),
                 "profile_home": profile_home,
                 "inbox": inbox, "child_dir": child_dir,
                 "capture_host": cap_host or None,
@@ -5201,7 +5217,8 @@ class AcpxRunner:
             h["cwd"], inbox, env,
             [os.path.realpath(self._acpx()), "--format", "json",
              "--cwd", h["cwd"], self.agent, "prompt", "-s",
-             h["session"], "-f", answer_file])
+             h["session"], "-f", answer_file],
+            network=h.get("worker_network_isolation", "slirp4netns"))
         try:
             res = subprocess.run(
                 argv, stdin=subprocess.DEVNULL, capture_output=True,
@@ -5245,7 +5262,9 @@ class AcpxRunner:
                             [os.path.realpath(self._acpx()),
                              "--format", "json", "--cwd", h["cwd"],
                              self.agent, "cancel", "-s",
-                             h["session"]]),
+                             h["session"]],
+                            network=h.get(
+                                "worker_network_isolation", "slirp4netns")),
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -5447,7 +5466,7 @@ class AcpxRunner:
             shutil.copytree(profile_home, home, symlinks=True,
                             dirs_exist_ok=True)
 
-    def _sandboxed(self, cwd, inbox, env, child_argv):
+    def _sandboxed(self, cwd, inbox, env, child_argv, *, network="shared"):
         """sandbox_argv(worktree, inbox, env) + child_argv (D-12).
         With a custom acpx_path (test doubles), its directory is
         temporarily put first on the coordinator PATH so the pinned-
@@ -5455,14 +5474,15 @@ class AcpxRunner:
         sandbox — the only way a test acpx outside the trusted roots
         can exist within the namespace."""
         if not self.acpx_path:
-            return sandbox.sandbox_argv(cwd, inbox, env) + child_argv
+            return sandbox.sandbox_argv(
+                cwd, inbox, env, network=network) + child_argv
         bind_dir = os.path.dirname(os.path.realpath(self.acpx_path))
         with _PATH_LOCK:
             old_path = os.environ.get("PATH")
             os.environ["PATH"] = (bind_dir + os.pathsep
                                   + (old_path or ""))
             try:
-                return (sandbox.sandbox_argv(cwd, inbox, env)
+                return (sandbox.sandbox_argv(cwd, inbox, env, network=network)
                         + child_argv)
             finally:
                 if old_path is None:

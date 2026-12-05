@@ -485,3 +485,19 @@ def test_ac_l2_integration_enrolled_paths_and_push_inbox_to_canonical(
     assert gitops.git("rev-parse", ref, cwd=canon) == sha
     assert gitops.git("cat-file", "-e", f"{sha}:worker-output.txt",
                       cwd=canon) == ""
+
+
+@pytest.mark.integration
+@requires_bwrap
+def test_p5_local_runner_slirp_network_launch_completes(tmp_path):
+    if shutil.which("slirp4netns") is None:
+        pytest.skip("slirp4netns not installed")
+    runner = LocalRunner(str(tmp_path / "local.json"))
+    packet = isolated_local_packet(tmp_path, _packet(
+        attempt_id="att-p5-local",
+        launcher="/bin/sh -c 'echo ok > p5.out'"))
+    packet["worker_network_isolation"] = "slirp4netns"
+    handle = runner.start(packet)
+    assert _wait_exited(runner, handle)
+    assert runner.collect(handle)["outcome"] == "completed"
+    assert (tmp_path / "m23-work" / "p5.out").read_text().strip() == "ok"

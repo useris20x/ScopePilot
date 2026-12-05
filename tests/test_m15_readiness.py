@@ -633,7 +633,9 @@ def _fake_tcp(script):
 @pytest.mark.unit
 def test_verifier_sandbox_probe_logic(monkeypatch):
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
 
     def iso_blocked(prefix, port, timeout_s=15):
         return 42 if "--unshare-net" in prefix else 0
@@ -711,7 +713,9 @@ def test_verifier_sandbox_env_bwrap_probes(monkeypatch):
     """Explicit 'bwrap' (and unset) keep the probe path."""
     monkeypatch.setenv("SCOPEPILOT_VERIFIER_SANDBOX", "bwrap")
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
     monkeypatch.setattr(readiness, "_tcp_probe",
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
@@ -754,6 +758,32 @@ def test_verifier_sandbox_real_bwrap(userns_ok):
     assert r["status"] == "pass", r
 
 
+@pytest.mark.unit
+def test_worker_network_fails_on_shared_optout(env, monkeypatch):
+    helpers.make_project(env, "p1")
+    monkeypatch.setattr(
+        readiness.shutil, "which",
+        lambda b: {"bwrap": "/usr/bin/bwrap",
+                   "slirp4netns": "/usr/bin/slirp4netns",
+                   "unshare": "/usr/bin/unshare"}.get(b))
+    assert readiness._prod_worker_network(env.conn, "p1")["status"] == "pass"
+    env.conn.execute(
+        "UPDATE projects SET policy=? WHERE project_id='p1'",
+        (json.dumps({"worker_network_isolation": "shared"}),))
+    r = readiness._prod_worker_network(env.conn, "p1")
+    assert r["status"] == "fail" and "shared host network" in r["reason"]
+
+
+@pytest.mark.unit
+def test_worker_network_requires_slirp(env, monkeypatch):
+    helpers.make_project(env, "p1")
+    monkeypatch.setattr(
+        readiness.shutil, "which",
+        lambda b: None if b == "slirp4netns" else "/usr/bin/" + b)
+    r = readiness._prod_worker_network(env.conn, "p1")
+    assert r["status"] == "fail" and r["reason"] == "slirp4netns-not-found"
+
+
 # ------------------------------------------------------------------
 # unit: run_production_readiness shape + read-only + fail-closed
 # ------------------------------------------------------------------
@@ -774,7 +804,9 @@ def test_run_production_readiness_shape_and_readonly(env, monkeypatch):
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
 
     _ao_seam(monkeypatch, listed=())
 
@@ -784,8 +816,9 @@ def test_run_production_readiness_shape_and_readonly(env, monkeypatch):
     after = env.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
 
     assert [c["name"] for c in results] == [
-        "verifier_sandbox", "data_dir_private", "backup_recent",
-        "worker_slots", "accounts", "project_mode", "ao_adapter"]
+        "verifier_sandbox", "worker_network", "data_dir_private",
+        "backup_recent", "worker_slots", "accounts", "project_mode",
+        "ao_adapter"]
     assert all(set(c) == {"name", "status", "reason"} for c in results)
     assert _check(results, "verifier_sandbox")["status"] == "pass"
     assert _check(results, "data_dir_private")["status"] == "pass"
@@ -809,7 +842,7 @@ def test_run_production_readiness_check_error_fails_closed(
     r = _check(results, "data_dir_private")
     assert r["status"] == "fail"
     assert "check-error" in r["reason"]
-    assert len(results) == 7
+    assert len(results) == 8
 
 
 # ------------------------------------------------------------------
@@ -834,7 +867,9 @@ def _cli_provision(env, monkeypatch):
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
 
     _ao_seam(monkeypatch, listed=())
 
@@ -857,8 +892,9 @@ def test_cli_production_all_pass(env, monkeypatch, capsys):
     rc, out = _cli_run(env, capsys, "--project", "p1")
     assert rc == 0, out
     assert [c["name"] for c in out] == [
-        "verifier_sandbox", "data_dir_private", "backup_recent",
-        "worker_slots", "accounts", "project_mode", "ao_adapter"]
+        "verifier_sandbox", "worker_network", "data_dir_private",
+        "backup_recent", "worker_slots", "accounts", "project_mode",
+        "ao_adapter"]
     fails = [c for c in out if c["status"] == "fail"]
     assert fails == []
     assert _check(out, "project_mode")["status"] == "info"
@@ -885,6 +921,7 @@ def test_cli_production_no_project(env, monkeypatch, capsys):
     ("dbmode", "data_dir_private"),
     ("dirmode", "data_dir_private"),
     ("sandbox", "verifier_sandbox"),
+    ("workernet", "worker_network"),
     ("ao", "ao_adapter"),
 ])
 def test_cli_production_each_failure(env, monkeypatch, capsys,
@@ -910,6 +947,10 @@ def test_cli_production_each_failure(env, monkeypatch, capsys,
     elif break_it == "sandbox":
         monkeypatch.setattr(readiness, "_tcp_probe",
                             lambda prefix, port, timeout_s=15: 0)
+    elif break_it == "workernet":
+        env.conn.execute(
+            "UPDATE projects SET policy=? WHERE project_id='p1'",
+            (json.dumps({"worker_network_isolation": "shared"}),))
     elif break_it == "ao":
         _ao_seam(monkeypatch, listed=("p1",))  # get config {} -> disabled
     rc, out = _cli_run(env, capsys, "--project", "p1")
@@ -968,7 +1009,9 @@ def test_cli_production_missing_db_fails_closed(monkeypatch, capsys,
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
     _ao_seam(monkeypatch, listed=())
     rc = cli.main(["--data-dir", str(empty), "readiness",
                    "--production"])
@@ -1060,7 +1103,9 @@ def test_production_gate_wal_created_between_check_and_read_fails(
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
     _ao_seam(monkeypatch, listed=())
     real_connect = readiness.sqlite3.connect
     created = []
@@ -1097,7 +1142,9 @@ def test_cli_production_wal_sidecar_fails_closed(tmp_path, monkeypatch,
                         lambda prefix, port, timeout_s=15:
                         42 if "--unshare-net" in prefix else 0)
     monkeypatch.setattr(readiness.shutil, "which",
-                        lambda b: "/usr/bin/bwrap" if b == "bwrap" else None)
+                        lambda b: {"bwrap": "/usr/bin/bwrap",
+                           "slirp4netns": "/usr/bin/slirp4netns",
+                           "unshare": "/usr/bin/unshare"}.get(b))
 
     _ao_seam(monkeypatch, listed=())
 

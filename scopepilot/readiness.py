@@ -1007,7 +1007,8 @@ def _prod_check(name, status, reason):
 def _bwrap_prefix(bwrap, *, isolated):
     """The verifier-sandbox argv shape (M15/AC-V1): host root read-only,
     private /tmp, die-with-parent; ``isolated`` adds --unshare-net."""
-    argv = [bwrap, "--ro-bind", "/", "/",
+    argv = [bwrap, "--unshare-user", "--uid", "1500",
+            "--gid", "1500", "--ro-bind", "/", "/",
             "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/tmp"]
     if isolated:
@@ -1341,6 +1342,56 @@ def _prod_ao_adapter(data_dir, project_id):
     return _prod_check(name, "fail", f"ao-adapter-{word}")
 
 
+def _prod_worker_network(conn, project_id, db_error=None):
+    """worker_network: production workers must not use the historical
+    shared host network. Isolated egress is the secure default; this gate
+    fails when it is explicitly disabled or its user-mode networking
+    dependencies are absent. The mechanism itself is integration-tested
+    against loopback/abstract-UNIX isolation and outbound HTTPS."""
+    name = "worker_network"
+    if conn is None:
+        return _prod_check(name, "fail", db_error or "db-unavailable")
+    if shutil.which("slirp4netns") is None:
+        return _prod_check(name, "fail", "slirp4netns-not-found")
+    if shutil.which("unshare") is None:
+        return _prod_check(name, "fail", "unshare-not-found")
+    if shutil.which("bwrap") is None:
+        return _prod_check(name, "fail", "bwrap-not-found")
+    try:
+        if project_id:
+            rows = conn.execute(
+                "SELECT project_id, policy FROM projects WHERE project_id=?",
+                (project_id,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT project_id, policy FROM projects").fetchall()
+    except sqlite3.Error as e:
+        return _prod_check(name, "fail", "db-error: " + _sanitize(str(e)))
+    shared = []
+    invalid = []
+    for row in rows:
+        try:
+            pol = json.loads(row["policy"] or "{}")
+        except (TypeError, ValueError):
+            invalid.append(row["project_id"])
+            continue
+        mode = pol.get("worker_network_isolation", "slirp4netns")
+        if mode == "shared":
+            shared.append(row["project_id"])
+        elif mode != "slirp4netns":
+            invalid.append(row["project_id"])
+    if invalid:
+        return _prod_check(
+            name, "fail",
+            "invalid worker_network_isolation in " + ",".join(sorted(invalid)))
+    if shared:
+        return _prod_check(
+            name, "fail",
+            "shared host network explicitly enabled for "
+            + ",".join(sorted(shared)))
+    return _prod_check(name, "pass", "slirp4netns controlled egress")
+
+
 def _prod_agents_pooled(conn, data_dir, db_error=None):
     res = check_agents_pooled(conn, data_dir, db_error=db_error)
     return _prod_check(res["name"], res["status"], res["reason"])
@@ -1358,6 +1409,8 @@ def run_production_readiness(conn, data_dir, *, project_id=None, now=None,
     now = time.time() if now is None else now
     checks = [
         ("verifier_sandbox", lambda: _prod_verifier_sandbox()),
+        ("worker_network",
+         lambda: _prod_worker_network(conn, project_id, db_error)),
         ("data_dir_private", lambda: _prod_data_dir_private(data_dir)),
         ("backup_recent", lambda: _prod_backup_recent(data_dir, now, conn)),
         ("worker_slots",

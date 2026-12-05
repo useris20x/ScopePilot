@@ -600,7 +600,7 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
     was authorized at reserve time, and drift between reserve and
     launch aborts the launch (fail closed)."""
     project = conn.execute(
-        "SELECT outcome, journey, sot_path FROM projects"
+        "SELECT outcome, journey, sot_path, policy FROM projects"
         " WHERE project_id=?", (task["project_id"],)).fetchone()
     packet = {
         "attempt_id": attempt_id,
@@ -623,6 +623,14 @@ def _contract_fields(conn, task, *, attempt_id, account_id, fence,
         "deadline_at": deadline_at,
         "fence": fence, "account_id": account_id,
     }
+    if project and project["policy"]:
+        try:
+            project_policy = json.loads(project["policy"])
+        except (TypeError, ValueError):
+            project_policy = {}
+        network = project_policy.get(
+            "worker_network_isolation", "slirp4netns")
+        packet["worker_network_isolation"] = network
     required_threats = threats.required_threat_ids(task)
     if required_threats:
         packet["threats"] = required_threats
@@ -3463,7 +3471,8 @@ def _static_gate(conn, pid, task, runners, now):
     if (budget_cap
             and project_usage_seconds(conn, pid, now or 0) >= budget_cap):
         return "project-budget"
-    if runners.get(task["backend"]) is None:
+    if (runners.get(task["backend"]) is None
+            and task["backend"] != "ao"):
         return "no-runner"
     unstaged = [d for d in json.loads(task["dependencies"])
                 if not _dep_staged(conn, pid, d)]
@@ -3672,7 +3681,8 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                         (attempt, reason, model,
                          grant["notify_ids"]) = _reserve_gated(
                             conn, policy, task, _cap_bucket(task["role"]),
-                            now, runner.name,
+                            now, (runner.name if runner is not None
+                                  else task["backend"]),
                             local_runner=(runners.get("local")
                                           if isinstance(runners, dict)
                                           else None))
@@ -3749,7 +3759,10 @@ def dispatch_pass_all(conn, runners: dict, *, now=None, policy=None,
                                   grant=grant))
                 round_no += 1
                 continue
-            if launch(conn, grant["runner"], grant["attempt"], now=now):
+            if (task["backend"] == "ao" and grant["runner"] is None):
+                reports[pid]["waiting"].append(
+                    (task["task_id"], "ao-spawn-required"))
+            elif launch(conn, grant["runner"], grant["attempt"], now=now):
                 att_id = grant["attempt"]["attempt_id"]
                 reports[pid]["launched"].append(att_id)
                 # M5M/F7 audit: the model classification the spend gate
@@ -4327,6 +4340,12 @@ def reconcile(conn, runners: dict, *, now=None, project_id=None):
         pre = conn.execute(
             "SELECT backend, state FROM attempts WHERE attempt_id=?",
             (row["attempt_id"],)).fetchone()
+        if (pre is not None and pre["backend"] == "ao"
+                and pre["state"] == "reserved"):
+            # Operator-delegated AO launch: 'reserved' is a stable pre-spawn
+            # state, not crashed runner evidence. spawn_worker performs the
+            # fenced claim; before it there is provably no child to probe.
+            continue
         if (pre is not None and pre["backend"] == "local"
                 and pre["state"] == "quarantined"
                 and _legacy_event_exists(

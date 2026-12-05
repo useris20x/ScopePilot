@@ -28,7 +28,8 @@ reports the pinned 0.23.0. The runner spawns `acpx --format json` with the
 `cancel` verifies child termination. Every worker process runs inside
 `scopepilot/sandbox.py` (D-12): a rootless `bwrap` namespace
 (`--unshare-user --uid 1500`, private pid/ipc/uts/cgroup namespaces,
-shared network) whose rootfs starts empty — only the attempt's worktree
+controlled `slirp4netns` egress) whose rootfs starts empty — only the
+attempt's worktree
 and push inbox are bound read-write, plus fixed read-only executable
 roots. HOME is a per-attempt `<inbox>/home` created inside the bound
 inbox; the child environment is the fixed `TRUSTED_ENV` allowlist (env
@@ -89,9 +90,12 @@ Test layout mirrors spec §9: `smoke`, `unit`, `integration`, `live`.
   `update-ref`/`fetch` inside the canonical repo; pushes land only in
   `refs/scopepilot/attempts/*` or `refs/scopepilot/checkpoints/*`
   (enforced by the canonical repo's update hook).
-- Verifier sandbox: rootless bwrap by default — no network, private pid
-  namespace, same uid (no uid isolation); mode `off` is an operator opt-out.
-- Sandbox shortcut S-2 (recorded, D-243): the worker shares the host
-  network namespace at the same uid — loopback TCP and host abstract
-  AF_UNIX endpoints stay reachable and cannot be masked by mounts;
-  upgrade to uid/netns isolation before live release. Carried to P-5.
+- Verifier sandbox: rootless bwrap user namespace by default — uid/gid
+  1500, no network, private pid namespace; mode `off` is an operator
+  opt-out. Its host root remains visible read-only, so undeclared
+  readable host inputs are still outside input-digest evidence.
+- Worker networking defaults to digest-bound `slirp4netns` controlled
+  egress: the worker cannot reach host loopback TCP or host abstract
+  AF_UNIX endpoints, but outbound provider networking works. The legacy
+  project-policy value `worker_network_isolation="shared"` is an
+  explicit test/legacy escape and fails production readiness.

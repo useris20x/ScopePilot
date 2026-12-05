@@ -557,3 +557,38 @@ def test_stop_then_handoff_from_second_connection_during_real_spawn(
     assert s["state"] == "queued"
     assert helpers.task_row(env, "t1")["active_fence"] == s["fence"]
     assert _orphaned_session(env) == "sess-abc123"
+
+
+@pytest.mark.unit
+def test_dispatch_reserves_operator_delegated_ao_attempt(env, fake_ao, tmp_path):
+    """Minimal AO dispatch integration: run/dispatch reserves an AO attempt
+    without requiring an in-process runner; reconcile treats that reserved
+    pre-spawn state as stable, and the operator spawn-worker completes the
+    launch through the normal AO claim/evidence path."""
+    _, head, seed = helpers.make_repo(tmp_path)
+    tao.add_ao_project(fake_ao, "p1", seed)
+    tao._sync_ao_repos(env)
+    tao.make_account(env, "a1", harness="devin",
+                     grants=[("p1", "worker", "ao")])
+    tao.make_ao_task(env, "t1", "a1", base_sha=head)
+
+    out = scheduler.dispatch_pass(env.conn, "p1", {}, now=env.clock.now())
+    assert out["launched"] == []
+    assert out["waiting"] == [("t1", "ao-spawn-required")]
+    att = env.conn.execute(
+        "SELECT * FROM attempts WHERE task_id='t1'").fetchone()
+    assert att["state"] == "reserved"
+    assert att["runner"] == "ao"
+    assert att["account_id"] == "a1"
+
+    rep = scheduler.reconcile(env.conn, {}, now=env.clock.now())
+    assert att["attempt_id"] not in rep["quarantined"]
+    att = helpers.attempt_row(env, att["attempt_id"])
+    assert att["state"] == "reserved"
+
+    spawned = ao_agent.spawn_worker(
+        env.conn, att["attempt_id"], now=env.clock.now())
+    assert spawned["session_id"] == "sess-abc123"
+    att = helpers.attempt_row(env, att["attempt_id"])
+    assert att["state"] == "running"
+    assert att["external_handle"] == "sess-abc123"

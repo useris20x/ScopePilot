@@ -1089,7 +1089,8 @@ def test_ac5_dispatch_binds_routed_model_to_packet(env):
                   "journey", "task_spec", "check_specs",
                   "criterion_ids", "role", "backend", "base_sha",
                   "allowed_paths", "mandatory_checks", "dependencies",
-                  "deadline_at", "fence", "account_id", "model")}
+                  "deadline_at", "fence", "account_id", "model",
+                  "worker_network_isolation")}
     ) == packet["packet_digest"]
 
 

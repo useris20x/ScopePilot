@@ -87,6 +87,7 @@ Consequences callers must design for:
 import os
 import re
 import shutil
+import sys
 
 BWRAP = "bwrap"
 SANDBOX_UID = "1500"
@@ -282,9 +283,75 @@ def _overlap(a, b):
             or b.startswith(a + os.sep))
 
 
+def isolated_network_argv(argv, inbox, *, network="shared",
+                          slirp4netns=None):
+    """Wrap a complete bwrap prefix in controlled network-namespace egress.
+
+    ``argv`` must be the usual prefix to which the caller will append the
+    worker argv. In shared mode it is returned unchanged. In slirp4netns
+    mode the result is a host-side helper invocation whose positional shell
+    plumbing preserves that exact append contract: the worker argv reaches
+    the waiting in-sandbox shell unchanged, while the helper attaches
+    slirp4netns before touching the ready file. Host loopback is disabled;
+    the only network identity is the isolated namespace's user-mode egress.
+    """
+    if network == "shared":
+        return argv
+    if network != "slirp4netns":
+        raise RuntimeError(
+            f"sandbox: unknown worker network mode {network!r}")
+    slirp = slirp4netns or shutil.which("slirp4netns")
+    if not slirp or not (os.path.isfile(slirp) and os.access(slirp, os.X_OK)):
+        raise RuntimeError(
+            "sandbox: slirp4netns not found; controlled worker egress "
+            "requires slirp4netns when network='slirp4netns'")
+    unshare = shutil.which("unshare")
+    if not unshare:
+        for candidate in ("/usr/bin/unshare", "/bin/unshare"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                unshare = candidate
+                break
+    if not unshare:
+        raise RuntimeError("sandbox: unshare not found for network isolation")
+
+    ib = _abspath_dir(inbox, "inbox")
+    netdir = os.path.join(ib, ".netns")
+    os.makedirs(netdir, mode=0o700, exist_ok=True)
+    os.chmod(netdir, 0o700)
+    pid_path = os.path.join(netdir, "child-pid")
+    ready_path = os.path.join(netdir, "ready")
+    resolv_path = os.path.join(netdir, "resolv.conf")
+
+    # slirp DNS listens at 10.0.2.3. Bind that resolver over the host
+    # resolver's real destination: on systemd-resolved hosts /etc/resolv.conf
+    # is a symlink into /run, which otherwise either does not exist inside the
+    # rootfs or points at a loopback DNS service unreachable from the isolated
+    # namespace.
+    host_resolv = "/etc/resolv.conf"
+    resolv_target = (os.path.realpath(host_resolv)
+                     if os.path.islink(host_resolv) else host_resolv)
+    if resolv_target.startswith("/run/"):
+        argv += ["--dir", os.path.dirname(resolv_target)]
+    argv += ["--ro-bind", resolv_path, resolv_target]
+
+    wait_script = (
+        'ready=$1; shift; '
+        'while [ ! -f "$ready" ]; do sleep 0.02; done; '
+        'exec "$@"')
+    payload = argv + ["--", "/bin/sh", "-c", wait_script,
+                      "netns-wait", ready_path]
+    outer_script = 'pid=$1; shift; echo $$ > "$pid"; exec "$@"'
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "netns.py")
+    return [sys.executable, helper, netdir, slirp, "--",
+            unshare, "--user", "--map-root-user", "--net",
+            "sh", "-c", outer_script, "netns-outer", pid_path] + payload
+
+
 def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
                  extra_tools=(), catalog_account=False,
-                 die_with_parent=False) -> list:
+                 die_with_parent=False, network="shared",
+                 slirp4netns=None) -> list:
     """bwrap argv prefix for one attempt's worker. See module docstring
     for the contract; append the child argv to the returned list.
 
@@ -298,7 +365,13 @@ def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
     ``die_with_parent`` may be enabled ONLY when ``bwrap`` runs under a
     detached host-side supervisor (never directly under the coordinator)
     so worker cancellation terminates the inner namespace tree without
-    killing the worker on a coordinator crash."""
+    killing the worker on a coordinator crash.
+
+    ``network='slirp4netns'`` moves the worker into an outer user+network
+    namespace and attaches controlled user-mode egress with host loopback
+    disabled. The returned argv then starts the host-side netns helper;
+    callers still append the unchanged worker argv. Anything else keeps
+    the historical shared host network namespace."""
     bwrap = shutil.which(BWRAP)
     if not bwrap:
         # Discovery tests and minimal coordinator environments often put
@@ -465,4 +538,6 @@ def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
     for k in sorted(env):
         argv += ["--setenv", k, env[k]]
     argv += ["--chdir", wt]
-    return argv
+
+    return isolated_network_argv(
+        argv, ib, network=network, slirp4netns=slirp4netns)

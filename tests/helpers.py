@@ -30,6 +30,17 @@ def make_task(env, task_id, *, selector, project_id="p1", role="worker",
               backend="fake", base_sha=None, allowed_paths=(), checks=(),
               criteria=(), deps=()):
     make_project(env, project_id)
+    if backend == "local":
+        # Termination/mount tests exercise local-runner mechanics independent
+        # of P-5 networking; P-5 has dedicated slirp integration tests.
+        row = env.conn.execute(
+            "SELECT policy FROM projects WHERE project_id=?",
+            (project_id,)).fetchone()
+        pol = json.loads(row["policy"]) if row and row["policy"] else {}
+        pol.setdefault("worker_network_isolation", "shared")
+        env.conn.execute(
+            "UPDATE projects SET policy=? WHERE project_id=?",
+            (json.dumps(pol), project_id))
     env.conn.execute(
         "INSERT INTO tasks (task_id, task_revision, project_id, goal_revision,"
         " milestone_revision, outcome_id, role, backend, base_sha,"
@@ -171,4 +182,5 @@ def isolated_local_packet(tmp_path, packet):
     result.setdefault("catalog", {"agent_id": "manual", "manual": True,
                                   "env": {"HOME": str(home)},
                                   "sandbox_rw_paths": [], "models": {}})
+    result.setdefault("worker_network_isolation", "shared")
     return result

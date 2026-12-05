@@ -109,6 +109,12 @@ def _proc_children(parent_pid: int):
     return children
 
 
+def _legacy_shared_network(env, project_id="p1"):
+    env.conn.execute(
+        "UPDATE projects SET policy=? WHERE project_id=?",
+        (json.dumps({"worker_network_isolation": "shared"}), project_id))
+
+
 def _setup_canonical_repo(env, tmp_path, project_id="p1"):
     canon = gitops.init_canonical(
         os.path.join(env.data_dir, "repos"), project_id)
@@ -196,6 +202,7 @@ def _catalog_fixture(tmp_path, monkeypatch, *, model=None, launcher=None,
         "inbox": str(inbox),
         "launcher": launcher or "fakeagy --model {model} --print {packet}",
         "catalog": catalog,
+        "worker_network_isolation": "shared",
     }
     if model is not None:
         packet["model"] = model
@@ -392,6 +399,7 @@ def test_ac_c2_ac_c5_integration_discovered_catalog_account_launch_is_sandboxed(
         "exit 0\n")
 
     make_project(env, "p1")
+    _legacy_shared_network(env)
     scheduler.ensure_worker_slots(env.conn, 2)
     canon = gitops.init_canonical(os.path.join(env.data_dir, "repos"), "p1")
     seed = str(tmp_path / "seed")
@@ -830,6 +838,7 @@ def test_m21_integration_manual_non_catalog_scheduler_dispatch_is_sandboxed(
     fakecli = _write_exe(bindir / "fakecli", "#!/bin/sh\nexit 0\n")
 
     make_project(env, "p1")
+    _legacy_shared_network(env)
     scheduler.ensure_worker_slots(env.conn, 4)
     make_account(env, "manual-l1", grants=[("p1", "worker", "local")])
     env.conn.execute("UPDATE accounts SET launcher=? WHERE account_id='manual-l1'",
@@ -925,6 +934,7 @@ def test_m21_integration_manual_non_catalog_real_bwrap_execution_and_cancel(
         "PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
 
     make_project(env, "p1")
+    _legacy_shared_network(env)
     scheduler.ensure_worker_slots(env.conn, 2)
     _canon, base_sha = _setup_canonical_repo(env, tmp_path, "p1")
     make_account(env, "manual-real", grants=[("p1", "worker", "local")])
@@ -1212,6 +1222,7 @@ def test_m21_sandbox_r2_f2_integration_scheduler_local_implicit_and_override_ref
     _write_exe(bindir / "opencode", "#!/bin/sh\nexit 0\n")
 
     make_project(env, "p1")
+    _legacy_shared_network(env)
     scheduler.ensure_worker_slots(env.conn, 4)
     _canon, base_sha = _setup_canonical_repo(env, tmp_path, "p1")
 
@@ -1492,6 +1503,7 @@ def test_m21_sandbox_r2_f4_integration_supervisor_killed_before_exit_code_not_co
         "PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
 
     make_project(env, "p1")
+    _legacy_shared_network(env)
     scheduler.ensure_worker_slots(env.conn, 2)
     _canon, base_sha = _setup_canonical_repo(env, tmp_path, "p1")
     make_account(env, "manual-kill", grants=[("p1", "worker", "local")])

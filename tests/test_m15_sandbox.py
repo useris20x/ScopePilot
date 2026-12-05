@@ -624,7 +624,8 @@ def test_sandbox_cmd_shape_and_mount_order(tmp_path):
     cmd, wt_r = verifier._sandbox_cmd("/usr/bin/bwrap", argv,
                                     str(wt), str(home), str(status))
     assert cmd[0] == "/usr/bin/bwrap"
-    assert ["--ro-bind", "/", "/"] == cmd[1:4]
+    assert cmd[1:6] == ["--unshare-user", "--uid", "1500", "--gid", "1500"]
+    assert cmd[6:9] == ["--ro-bind", "/", "/"]
     tmpfs_i = cmd.index("--tmpfs")
     assert cmd[tmpfs_i + 1] == "/tmp"
     # every --bind comes after --tmpfs /tmp: binds under /tmp land on

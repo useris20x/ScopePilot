@@ -2002,7 +2002,8 @@ def _masked_ro_binds(argv, rw_paths):
 def _sandbox_cmd(bwrap, argv, wt, home, status_path, snapshots=None,
                  protected_dirs=(), snapshot_data=None):
     """bwrap argv for one verifier check: host / bound read-only, fresh
-    /tmp, /dev and /proc, no network, and a private pid namespace.
+    /tmp, /dev and /proc, no network, a private pid namespace, and the
+    worker-like runtime uid/gid 1500 inside a user namespace.
     --die-with-parent plus the namespace reaper makes a killed or
     timed-out bwrap take the whole check process tree down with it. The
     only writable binds are the check worktree, its private HOME and the
@@ -2036,7 +2037,8 @@ def _sandbox_cmd(bwrap, argv, wt, home, status_path, snapshots=None,
     # residual outside the evidence binding because the host root is still
     # bound read-only; upgrade to an empty-rootfs verifier before live
     # release (P-5).
-    cmd = [bwrap, "--ro-bind", "/", "/",
+    cmd = [bwrap, "--unshare-user", "--uid", "1500",
+           "--gid", "1500", "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     protected_items = {}
     if snapshots is not None:

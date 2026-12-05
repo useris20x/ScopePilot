@@ -228,7 +228,8 @@ def make_packet(tmp_path, account="acct-a", attempt="att-1",
     ws = tmp_path / f"ws-{account}-{attempt}"
     ws.mkdir(parents=True, exist_ok=True)
     packet = {"attempt_id": attempt, "account_id": account,
-              "cwd": str(ws), "prompt": prompt}
+              "cwd": str(ws), "prompt": prompt,
+              "worker_network_isolation": "shared"}
     packet.update(kw)
     return packet
 
@@ -1131,3 +1132,21 @@ def test_f4_prespawn_failure_removes_attempt_dir(tmp_path, fake_acpx,
     assert refused.probe("att-1") == "never"    # not 'unknown'
     # the earlier attempt's record still resolves normally
     assert runner.probe("att-0") == "launched"
+
+
+@pytest.mark.integration
+def test_p5_acpx_start_honors_packet_network_isolation(tmp_path, fake_acpx, capture):
+    if shutil.which("slirp4netns") is None:
+        pytest.skip("slirp4netns not installed")
+    runner = make_runner(tmp_path, fake_acpx, capture)
+    packet = make_packet(tmp_path, prompt="hello SCENARIO=done",
+                         worker_network_isolation="slirp4netns")
+    handle = runner.start(packet)
+    wait_status(runner, handle)
+    [meta_path] = capture.glob("*.prompt.meta")
+    meta = dict(kv.split("=", 1)
+                for kv in meta_path.read_text().strip().splitlines())
+    assert meta["uid"] == "1500"
+    assert runner.collect(handle)["outcome"] == "completed"
+    state = runner._load()["handles"][handle]
+    assert state["worker_network_isolation"] == "slirp4netns"

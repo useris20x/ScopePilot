@@ -41,10 +41,13 @@ flock-held spawn locks).**
   pinned-version check, attempt-scoped sessions and candidate refs,
   verified cancel. Every worker runs inside `scopepilot/sandbox.py` —
   a rootless `bwrap` namespace (D-12): uid 1500, private pid/ipc/uts/
-  cgroup namespaces with shared network, an empty rootfs where only the
-  attempt's worktree and push inbox are bound read-write, a per-attempt
-  HOME at `<inbox>/home`, and a fixed `TRUSTED_ENV` child allowlist that
-  refuses credential-looking values. A detached supervisor sanitizes
+  cgroup namespaces, controlled network egress through an outer
+  `slirp4netns` user-mode network namespace, an empty rootfs where only
+  the attempt's worktree and push inbox are bound read-write, a
+  per-attempt HOME at `<inbox>/home`, and a fixed `TRUSTED_ENV` child
+  allowlist that refuses credential-looking values. Host loopback and
+  host abstract AF_UNIX endpoints are unreachable from the worker.
+  A detached supervisor sanitizes
   provider output and persists the exit code durably, so `probe`/
   `collect` recover evidence across coordinator restarts.
   `scopepilot readiness` records per-account adapter/AO versions, backend
@@ -607,16 +610,20 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
 ## Not done / caveats
 
 - The Orchestrator.inc (AO) integration covers `ao enable|disable|status|sessions|spawn-worker|resolve`
-  against AO 0.15.6, but a supervised `AoRunner` backend handoff is still
-  pending: `run start` does not dispatch `ao` tasks; spawn them explicitly
-  with `ao spawn-worker`.
-- Verifier checks run by default in a rootless bwrap sandbox with no
-  network and a private pid namespace; the same uid is kept (no uid
-  isolation). Mode `off` is an operator opt-out.
-- The worker sandbox shares the host network namespace at the same uid
-  (recorded shortcut S-2, carried to P-5) — loopback TCP and host
-  abstract AF_UNIX endpoints stay reachable and cannot be masked by
-  mounts; needs uid/netns isolation before live release.
+  against AO 0.15.6. AO dispatch is operator-delegated by design: `run
+  start` reserves an `ao` attempt and reports `ao-spawn-required`, then
+  `scopepilot ao spawn-worker ATTEMPT` performs the fenced AO launch and
+  session binding. There is no unattended in-process `AoRunner`.
+- Verifier checks run by default in a rootless bwrap user namespace as
+  uid/gid 1500 with no network and a private pid namespace. Mode `off`
+  is an operator opt-out.
+- Worker networking requires `slirp4netns` and `unshare` on the host.
+  The digest-bound default is `worker_network_isolation="slirp4netns"`;
+  a project policy may explicitly select `"shared"` only for legacy or
+  test deployments, and the production readiness gate fails that
+  configuration. The verifier's host root is still visible read-only to
+  approved checks, so undeclared readable host inputs remain outside
+  input-digest evidence.
 - Live release evidence (real accounts, second-workstation AO handoff,
   canaries, provider-verified assurance) is pending by design — it needs
   credentials, not more code.
@@ -640,7 +647,8 @@ scopepilot/
   promotion.py  staging integrate, CAS publish, backup/restore
   milestone.py  milestone gate → publish
   runners.py    Runner protocol, FakeRunner, LocalRunner, AcpxRunner
-  sandbox.py    D-12 rootless bwrap worker sandbox (uid 1500, empty rootfs)
+  sandbox.py    D-12 rootless bwrap worker sandbox + slirp4netns egress
+  netns.py      host-side worker network-namespace egress helper
   readiness.py  S2 probes: adapter/AO versions, backend readiness, canary
   outputs.py    role-output parse/bind/classify
   autopilot.py  9-step tick kernel, daemon loop, pid lock, CLI

@@ -488,6 +488,7 @@ def test_ac2_localrunner_start_sandbox_off_root_home(tmp_path, monkeypatch):
         f"{_WORKER_PYTHON} -c 'pass'",
         child_home=None, manual=True,
     )
+    packet["worker_network_isolation"] = "shared"
     handle = runner.start(packet)
     assert len(captured_sup) == 1
     sup_cmd, sup_env = captured_sup[0]

@@ -1270,6 +1270,10 @@ def test_ac_c5_integration_default_load_policy_planner_cli_and_autopilot(
     import shutil
     real_git = shutil.which("git")
     assert real_git is not None
+    real_deps = {dep: shutil.which(dep)
+                 for dep in ("bwrap", "unshare", "slirp4netns")}
+    if any(path is None for path in real_deps.values()):
+        pytest.skip("worker sandbox dependencies not installed")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "safe.bareRepository")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "all")
@@ -1279,6 +1283,8 @@ def test_ac_c5_integration_default_load_policy_planner_cli_and_autopilot(
         homes=(".codex-personal",),
     )
     os.symlink(real_git, bindir / "git")
+    for dep, real_dep in real_deps.items():
+        os.symlink(real_dep, bindir / dep)
 
     make_project(env, "p1")
     scheduler.ensure_worker_slots(env.conn, 10)

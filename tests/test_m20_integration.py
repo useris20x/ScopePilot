@@ -275,3 +275,27 @@ def test_ac_d1_scheduler_quota_hygiene_uses_exit_status(env):
 
     assert run_case(1, "worker quoted 429 rate limit in prose", 0) == "incorrect_result"
     assert run_case(2, "HTTP 429 rate limit exceeded", 1) == "quota"
+
+
+def test_worker_network_isolation_policy_is_packet_bound(env):
+    make_account(env, "a-net", grants=[GRANT])
+    make_task(env, "t-net", selector=exact("a-net"))
+    task = task_row(env, "t-net")
+    with tx(env.conn):
+        reserved, reason = scheduler.reserve(env.conn, task, now=env.clock.now())
+    assert reason is None
+    packet = scheduler._contract_fields(
+        env.conn, task_row(env, "t-net"), attempt_id=reserved["attempt_id"],
+        account_id=reserved["account_id"], fence=reserved["fence"],
+        deadline_at=reserved["deadline_at"])
+    assert packet["worker_network_isolation"] == "slirp4netns"
+
+    env.conn.execute(
+        "UPDATE projects SET policy=? WHERE project_id='p1'",
+        (json.dumps({"worker_network_isolation": "shared"}),))
+    packet2 = scheduler._contract_fields(
+        env.conn, task_row(env, "t-net"), attempt_id=reserved["attempt_id"],
+        account_id=reserved["account_id"], fence=reserved["fence"],
+        deadline_at=reserved["deadline_at"])
+    assert packet2["worker_network_isolation"] == "shared"
+    assert scheduler.packet_digest(packet2) != scheduler.packet_digest(packet)

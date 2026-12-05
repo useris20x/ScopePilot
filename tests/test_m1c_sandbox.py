@@ -17,7 +17,9 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
+import time
 
 import pytest
 
@@ -581,3 +583,132 @@ def test_terminate_kills_sandboxed_child(box, userns_ok):
     rc = proc.wait(timeout=15)
     assert rc != 0                       # forwarded SIGTERM, killed
     assert proc.poll() is not None
+
+
+# -- P-5: controlled egress instead of the shared host network --------
+
+SLIRP = shutil.which("slirp4netns")
+
+
+def run_box_net(box, *cmd):
+    argv = sandbox.sandbox_argv(
+        str(box["wt"]), str(box["inbox"]), box["env"],
+        network="slirp4netns")
+    return subprocess.run(argv + list(cmd), capture_output=True,
+                          text=True, timeout=30)
+
+
+@pytest.mark.unit
+def test_slirp_argv_preserves_append_contract(box):
+    argv = sandbox.sandbox_argv(
+        str(box["wt"]), str(box["inbox"]), box["env"],
+        network="slirp4netns", slirp4netns="/usr/bin/true")
+    assert argv[1].endswith("netns.py")
+    assert argv[2] == str(box["inbox"] / ".netns")
+    assert argv[3] == "/usr/bin/true"
+    assert "--unshare-net" not in argv       # bwrap must keep the outer netns
+    assert "--unshare-user" in argv
+    assert "netns-outer" in argv and "netns-wait" in argv
+    assert any(a == "10.0.2.3" or "resolv.conf" in a for a in argv)
+
+
+@pytest.mark.integration
+def test_slirp_egress_blocks_host_loopback_and_abstract_unix(box, userns_ok):
+    if SLIRP is None:
+        pytest.skip("slirp4netns not installed")
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    abstract = "\0scopepilot-p5-" + next(tempfile._get_candidate_names())
+    us = socket.socket(socket.AF_UNIX)
+    us.bind(abstract)
+    try:
+        code = f"""import socket,sys
+bad=[]
+for host in ('127.0.0.1','10.0.2.2'):
+ s=socket.socket(); s.settimeout(1)
+ try: s.connect((host,{port})); bad.append(host)
+ except OSError: pass
+ s.close()
+s=socket.socket(socket.AF_UNIX); s.settimeout(1)
+try: s.connect({abstract!r}); bad.append('abstract')
+except OSError: pass
+print('bad=' + ','.join(bad))
+sys.exit(1 if bad else 0)
+"""
+        r = run_box_net(box, "/usr/bin/python3", "-c", code)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "bad=" in r.stdout
+    finally:
+        srv.close()
+        us.close()
+
+
+@pytest.mark.integration
+def test_slirp_egress_reaches_internet_and_cleans_up(box, userns_ok):
+    if SLIRP is None:
+        pytest.skip("slirp4netns not installed")
+    r = run_box_net(box, "/usr/bin/curl", "-sS", "-m", "8",
+                    "-o", "/dev/null", "-w", "%{http_code}",
+                    "https://example.com")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "200"
+    pid_file = box["inbox"] / ".netns" / "child-pid"
+    child_pid = pid_file.read_text().strip()
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        found = False
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                cmdline = open(f"/proc/{pid}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"slirp4netns" in cmdline and child_pid.encode() in cmdline:
+                found = True
+                break
+        if not found:
+            break
+        time.sleep(0.05)
+    assert not found
+
+
+@pytest.mark.integration
+def test_slirp_cancel_reaps_helper(box, userns_ok):
+    if SLIRP is None:
+        pytest.skip("slirp4netns not installed")
+    argv = sandbox.sandbox_argv(
+        str(box["wt"]), str(box["inbox"]), box["env"],
+        network="slirp4netns") + [
+            "/bin/sh", "-c", "exec sleep 30", "_", "netns-cancel-marker"]
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    ready = box["inbox"] / ".netns" / "ready"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not ready.exists() and proc.poll() is None:
+        time.sleep(0.02)
+    assert ready.exists() and proc.poll() is None
+    proc.terminate()
+    proc.wait(timeout=8)
+    child_pid = (box["inbox"] / ".netns" / "child-pid").read_text().strip().encode()
+    deadline = time.monotonic() + 2
+    leaked = True
+    while time.monotonic() < deadline:
+        leaked = False
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                cmdline = open(f"/proc/{pid}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"slirp4netns" in cmdline and child_pid in cmdline:
+                leaked = True
+                break
+        if not leaked:
+            break
+        time.sleep(0.05)
+    assert not leaked
