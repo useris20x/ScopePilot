@@ -703,6 +703,56 @@ def migrate(conn: sqlite3.Connection, clock=None) -> list[int]:
             if "base_sha" not in cols:
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN base_sha TEXT")
+        # M28-BIND/D-326 (F1/M7A AC-3/AC-2): persist declared fixture/input
+        # paths and fixture repo on check_definitions, plus project ownership,
+        # isolation mode, bwrap version, bound input paths/digests, canonical
+        # repo, exact execution-time definition digest, and runtime error on
+        # check_results so gates can revalidate every result fail-closed.
+        # definition_env_digest is required because timeout/execution
+        # semantics cannot be recovered from legacy result env_digest without
+        # breaking its documented M15 compatibility shape; NULL legacy rows
+        # therefore fail closed instead of being interpreted optimistically.
+        # Rationale for forward-only unversioned additive column repair:
+        # mirrors the D-148/M17 pattern above to keep MIGRATIONS 1..16 and
+        # fixed 1..16 lineage assertions in out-of-scope test suites valid
+        # while upgrading fresh and pre-M28 databases atomically/idempotently.
+        if _table_exists(conn, "check_definitions"):
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(check_definitions)")}
+            for col, ddl in (
+                ("fixture_paths", "TEXT NOT NULL DEFAULT '[]'"),
+                ("input_paths", "TEXT NOT NULL DEFAULT '[]'"),
+                ("fixture_repo", "TEXT"),
+            ):
+                if col not in cols:
+                    conn.execute(
+                        f"ALTER TABLE check_definitions ADD COLUMN {col} {ddl}")
+        if _table_exists(conn, "check_results"):
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(check_results)")}
+            added_project = "project_id" not in cols
+            for col, ddl in (
+                ("project_id", "TEXT"),
+                ("sandbox_mode", "TEXT"),
+                ("bwrap_version", "TEXT"),
+                ("input_digest", "TEXT NOT NULL DEFAULT ''"),
+                ("bound_paths", "TEXT NOT NULL DEFAULT '[]'"),
+                ("canonical_repo", "TEXT"),
+                ("definition_env_digest", "TEXT"),
+                ("error", "TEXT"),
+            ):
+                if col not in cols:
+                    conn.execute(
+                        f"ALTER TABLE check_results ADD COLUMN {col} {ddl}")
+            if added_project:
+                conn.execute(
+                    "UPDATE check_results"
+                    " SET project_id = ("
+                    "     SELECT d.project_id FROM check_definitions d"
+                    "     WHERE d.check_id = check_results.check_id"
+                    "       AND d.version = check_results.check_version"
+                    " )"
+                    " WHERE project_id IS NULL")
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
