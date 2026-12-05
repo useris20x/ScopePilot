@@ -608,9 +608,40 @@ def validate_backup(dest_dir, source_data_dir=None, *, source_conn=None):
 
 
 def restore(backup_dir, data_dir):
-    os.makedirs(data_dir, exist_ok=True)
-    shutil.copy(os.path.join(backup_dir, "scopepilot.db"),
-                os.path.join(data_dir, "scopepilot.db"))
+    """Restore a completed backup into ``data_dir``.
+
+    The copy is atomic and any stale SQLite sidecars are removed: restoring
+    main.db beside an old WAL would let that unrelated WAL mask the backup.
+    The caller must have stopped every coordinator using ``data_dir`` first;
+    SQLite cannot make replacement of a live database safe.
+    """
+    ok, reason, _completed = validate_backup(backup_dir)
+    if not ok:
+        raise ScopePilotError(f"refusing to restore invalid backup: {reason}")
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    os.chmod(data_dir, 0o700)
+    db_target = os.path.join(data_dir, DB_NAME)
+    sidecars = [db_target + suffix for suffix in ("-wal", "-shm", "-journal")]
+    for path in sidecars:
+        _remove_if_exists(path)
+    fd, tmp = tempfile.mkstemp(dir=data_dir, prefix=".restore-",
+                               suffix=".db")
+    try:
+        with os.fdopen(fd, "wb") as out, open(
+                os.path.join(backup_dir, DB_NAME), "rb") as src_file:
+            shutil.copyfileobj(src_file, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, db_target)
+        dirfd = os.open(data_dir, os.O_RDONLY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        _remove_if_exists(tmp)
+    for path in sidecars:
+        _remove_if_exists(path)
     src = os.path.join(backup_dir, "repos")
     if os.path.isdir(src):
         dst = os.path.join(data_dir, "repos")

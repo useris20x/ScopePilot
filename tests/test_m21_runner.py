@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from scopepilot import accounts, cli, gitops, policy, scheduler
+from scopepilot import accounts, cli, gitops, policy, sandbox, scheduler
 from scopepilot.runners import LocalRunner, _pid_alive
 from helpers import attempt_row, exact, make_account, make_project, make_task
 
@@ -1558,3 +1558,46 @@ def test_m21_sandbox_r2_f4_integration_supervisor_killed_before_exit_code_not_co
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+
+@pytest.mark.unit
+def test_catalog_env_accepts_xdg_account_isolation_paths():
+    """The fixed catalog env allowlist carries the path-only XDG bindings
+    needed by same-binary independently isolated accounts."""
+    env = LocalRunner._catalog_env(
+        {"attempt_id": "att-xdg"}, {
+            "env": {
+                "XDG_DATA_HOME": "~/.devin-kk/share",
+                "XDG_CONFIG_HOME": "~/.devin-kk/config",
+                "XDG_CACHE_HOME": "~/.devin-kk/cache",
+            },
+        })
+    home = os.path.realpath(os.path.expanduser("~"))
+    assert env["XDG_DATA_HOME"] == home + "/.devin-kk/share"
+    assert env["XDG_CONFIG_HOME"] == home + "/.devin-kk/config"
+    assert env["XDG_CACHE_HOME"] == home + "/.devin-kk/cache"
+
+
+@pytest.mark.unit
+def test_catalog_devin_daemon_socket_is_masked(tmp_path):
+    """The mounted Devin account state must not expose a host daemon
+    pathname socket to the worker; in-process CLI execution never needs it."""
+    wt = tmp_path / "wt"
+    inbox = tmp_path / "inbox.git"
+    account = tmp_path / "account-state"
+    for path in (wt, inbox, account):
+        path.mkdir()
+    xdg = account / "share"
+    daemon = os.path.realpath(xdg / "devin" / "cli" / "daemon")
+    env = {
+        "HOME": os.path.realpath(os.path.expanduser("~")),
+        "XDG_DATA_HOME": os.path.realpath(xdg),
+    }
+    argv = sandbox.sandbox_argv(
+        str(wt), str(inbox), env, extra_rw_paths=[str(account)],
+        catalog_account=True)
+    bind_at = argv.index("--bind", argv.index(str(account)) - 1)
+    mask_at = argv.index("--tmpfs", argv.index(str(account)))
+    assert argv[bind_at + 1] == str(account)
+    assert argv[mask_at + 1] == daemon
+    assert mask_at > bind_at

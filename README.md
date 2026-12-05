@@ -44,9 +44,13 @@ flock-held spawn locks).**
   cgroup namespaces, controlled network egress through an outer
   `slirp4netns` user-mode network namespace, an empty rootfs where only
   the attempt's worktree and push inbox are bound read-write, a
-  per-attempt HOME at `<inbox>/home`, and a fixed `TRUSTED_ENV` child
-  allowlist that refuses credential-looking values. Host loopback and
-  host abstract AF_UNIX endpoints are unreachable from the worker.
+  per-attempt HOME at `<inbox>/home` for acpx/manual workers (or the
+  catalog-declared account HOME for enrolled catalog workers), and a
+  fixed `TRUSTED_ENV` child allowlist that refuses credential-looking
+  values. Devin catalog launchers force `--process-model in-process`,
+  and the account-state daemon directory is masked, so the worker cannot
+  attach to a host daemon through the mounted account state. Host loopback
+  and host abstract AF_UNIX endpoints are unreachable from the worker.
   A detached supervisor sanitizes
   provider output and persists the exit code durably, so `probe`/
   `collect` recover evidence across coordinator restarts.
@@ -607,6 +611,21 @@ integration tests with real processes (I1 account isolation). The `live`
 canary needs `SCOPEPILOT_LIVE_CANARY=1` and
 `SCOPEPILOT_LIVE_ACPX_PROFILE=<enrolled profile dir>`; it skips otherwise.
 
+The opt-in MVP release rehearsal is separate and host-specific:
+
+```sh
+SCOPEPILOT_LIVE_RELEASE=1 \
+SCOPEPILOT_RELEASE_EVIDENCE=/path/to/evidence \
+python3 -m pytest tests/test_live_release.py -q -s
+```
+
+It uses the real local Devin worker accounts `devin` and `devin-kk`, fresh
+read-only Codex review profiles, the production bwrap+slirp worker path,
+trusted behavioral checks, a blocked-task control, a failing-journey negative
+control, exact-SHA publication, and backup/restore proof. It writes
+`release-evidence.json` plus review stdout artifacts under the evidence
+directory. It never reads provider credential or log files.
+
 ## Not done / caveats
 
 - The Orchestrator.inc (AO) integration covers `ao enable|disable|status|sessions|spawn-worker|resolve`
@@ -624,9 +643,18 @@ canary needs `SCOPEPILOT_LIVE_CANARY=1` and
   configuration. The verifier's host root is still visible read-only to
   approved checks, so undeclared readable host inputs remain outside
   input-digest evidence.
-- Live release evidence (real accounts, second-workstation AO handoff,
-  canaries, provider-verified assurance) is pending by design — it needs
-  credentials, not more code.
+- The accepted MVP live evidence uses operator-attested account identity.
+  Provider-verified identity and authenticated canaries are not claimed:
+  readiness records `canary_result=skipped` unless the operator explicitly
+  opts into a canary.
+- Real ScopePilot-managed AO worker sessions have been spawned, bound,
+  observed and terminated through the operator-delegated path. A fresh
+  acpx→AO handoff and second-workstation handoff rehearsal remain outside
+  the accepted MVP evidence scope; treat them as future hardening work,
+  not as supported release evidence.
+- Only account/harness/backend combinations proven in the release evidence
+  or current readiness matrix should be enabled for production use. Catalog
+  entries that are merely backend-ready are not live-release proof.
 - Distributed scheduling, dashboards and transcript sync are out of
   scope per the spec.
 

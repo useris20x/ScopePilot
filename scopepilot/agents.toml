@@ -15,7 +15,7 @@ worker_order = [
 
 [agents.codex]
 binary = "codex"
-argv = ["codex", "exec", "--model", "{model}", "--dangerously-bypass-approvals-and-sandbox", "{packet}"]
+argv = ["codex", "exec", "--model", "{model}", "--sandbox", "read-only", "{packet}"]
 provider = "openai"
 harness = "codex-cli"
 teamrun_agent = "codex"
@@ -59,7 +59,7 @@ enabled = true
 
 [agents.devin]
 binary = "devin"
-argv = ["devin", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
+argv = ["devin", "--process-model", "in-process", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
 provider = "cognition"
 harness = "devin"
 teamrun_agent = "devin"
@@ -114,8 +114,8 @@ enabled = true
 
 
 [agents.devin-kk]
-binary = "devin-kk"
-argv = ["devin-kk", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
+binary = "devin"
+argv = ["devin", "--process-model", "in-process", "--model", "{model}", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print", "{packet}"]
 provider = "cognition"
 harness = "devin"
 teamrun_agent = "devin-kk"
@@ -146,7 +146,7 @@ paid = false
 
 [agents.devin-kk.accounts.devin-kk]
 home_dir = "~/.devin-kk"
-env = {}
+env = { XDG_DATA_HOME = "~/.devin-kk/share", XDG_CONFIG_HOME = "~/.devin-kk/config", XDG_CACHE_HOME = "~/.devin-kk/cache" }
 sandbox_rw_paths = ["~/.devin-kk"]
 capacity = 1
 enabled = true

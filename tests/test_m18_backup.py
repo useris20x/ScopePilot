@@ -10,6 +10,9 @@ source when one is supplied.
 import hashlib
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import threading
 import time
 
@@ -18,6 +21,7 @@ import pytest
 from scopepilot import promotion, readiness
 from scopepilot.clock import FakeClock
 from scopepilot.db import DB_NAME, connect, migrate
+from scopepilot.errors import ScopePilotError
 
 
 def _source_data_dir(path, *, with_repos=False, marker="payload"):
@@ -373,3 +377,61 @@ def test_backup_identity_survives_restore_lineage(tmp_path):
              os.lstat(restored_db).st_mtime_ns, _sha256(restored_db))
     assert (ok, reason) == (True, "ok")
     assert after == before
+
+
+@pytest.mark.integration
+def test_cli_restore_into_empty_dir_preserves_source_rows(tmp_path):
+    """Regression for the live-release restore probe: the CLI must not
+    pre-connect/migrate the target and leave an empty WAL that masks the
+    copied backup database."""
+    src = _source_data_dir(tmp_path / "src")
+    conn = connect(str(src))
+    try:
+        conn.execute(
+            "INSERT INTO projects (project_id, owner, goal_revision,"
+            " created_at) VALUES ('p1','owner','G1','1')")
+        conn.commit()
+    finally:
+        conn.close()
+    dest = tmp_path / "backup"
+    promotion.backup(str(src), str(dest))
+    restored = tmp_path / "restored"
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "scopepilot", "--data-dir", str(restored),
+         "restore", "--from", str(dest)],
+        text=True, capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+    check = sqlite3.connect(restored / DB_NAME)
+    try:
+        row = check.execute(
+            "SELECT project_id, owner, goal_revision FROM projects").fetchall()
+    finally:
+        check.close()
+    assert row == [("p1", "owner", "G1")]
+
+
+@pytest.mark.unit
+def test_restore_refuses_invalid_backup_before_touching_target(tmp_path):
+    bad = tmp_path / "bad-backup"
+    bad.mkdir()
+    target = tmp_path / "target"
+    with pytest.raises(ScopePilotError, match="refusing to restore"):
+        promotion.restore(str(bad), str(target))
+    assert not target.exists()
+
+
+@pytest.mark.integration
+def test_cli_restore_new_data_dir_is_private(tmp_path):
+    src = _source_data_dir(tmp_path / "src-private")
+    dest = tmp_path / "backup-private"
+    promotion.backup(str(src), str(dest))
+    restored = tmp_path / "restored-private"
+    proc = subprocess.run(
+        [sys.executable, "-m", "scopepilot", "--data-dir", str(restored),
+         "restore", "--from", str(dest)],
+        text=True, capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert (restored.stat().st_mode & 0o777) == 0o700
+    assert ((restored / DB_NAME).stat().st_mode & 0o777) == 0o600

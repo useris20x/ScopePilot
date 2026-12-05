@@ -10,10 +10,12 @@ Usage contract (AcpxRunner.start/send_answer/cancel, LocalRunner.start):
 
 Inside the sandbox:
 
-- uid 1500 in private user/pid/ipc/uts/cgroup namespaces; the network
-  is shared with the host (D-12) and ``die_with_parent=False`` (default)
-  deliberately omits ``--die-with-parent`` so a sandboxed attempt can
-  outlive a coordinator crash and still yield evidence to probe/collect.
+- uid 1500 in private user/pid/ipc/uts/cgroup namespaces. Production
+  worker launches use ``network='slirp4netns'`` controlled egress; the
+  legacy ``shared`` mode remains only as an explicit test/legacy policy
+  escape. ``die_with_parent=False`` (default) deliberately omits
+  ``--die-with-parent`` so a sandboxed attempt can outlive a coordinator
+  crash and still yield evidence to probe/collect.
   ``die_with_parent=True`` is ONLY valid when ``bwrap`` is spawned by a
   detached host-side supervisor that itself survives coordinator crashes:
   on supervisor exit/cancel, ``--die-with-parent`` terminates the inner
@@ -113,6 +115,7 @@ TRUSTED_ENV = frozenset({
 # refused before launch.
 CATALOG_ACCOUNT_ENV = frozenset({
     "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
 })
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -247,8 +250,8 @@ def _exec_mounts(extra_tools=()):
                 if d not in bins:
                     bins.append(d)
     # A catalog entrypoint can be a wrapper in the same bin leaf that
-    # invokes another executable symlink there (devin-kk -> devin).
-    # Close over those executable symlink targets, but only target leaf
+    # invokes another executable symlink there. Close over those
+    # executable symlink targets, but only target leaf
     # executable dirs — never $HOME, an install prefix or a share root.
     for d in list(bins):
         if _is_broad_exec_root(d, real_home):
@@ -468,6 +471,23 @@ def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
     rw.extend(account_rw)
     rw.sort(key=lambda p: p.count(os.sep))
 
+    # Devin catalog launchers run in-process, so the account-state daemon
+    # socket is never legitimate worker input. Mask it when the declared
+    # account rw leaf includes it; otherwise a worker could reach a host
+    # daemon outside this namespace through the pathname socket.
+    daemon_masks = []
+    if catalog_account:
+        xdg_data = env_allowlist.get("XDG_DATA_HOME")
+        if not isinstance(xdg_data, str) or not xdg_data:
+            xdg_data = os.path.join(
+                os.path.realpath(os.path.expanduser("~")),
+                ".local", "share")
+        daemon_dir = os.path.realpath(os.path.join(
+            xdg_data, "devin", "cli", "daemon"))
+        if any(daemon_dir == d or daemon_dir.startswith(d + os.sep)
+               for d in account_rw):
+            daemon_masks.append(daemon_dir)
+
     # HOME inside the inbox keeps the original acpx boundary. Catalog
     # accounts may instead name their declared account HOME: that path is
     # not itself mounted unless the catalog declared it rw, so the rest of
@@ -521,6 +541,8 @@ def sandbox_argv(worktree, inbox, env_allowlist, *, extra_rw_paths=(),
         argv += ["--dir", home]
     for d in rw:
         argv += ["--bind", d, d]
+    for d in daemon_masks:
+        argv += ["--tmpfs", d]
     # Executable leaves are mounted after rw parents so a catalog rw
     # ancestor (for example a provider data/install tree) cannot make
     # the resolved executable leaf itself writable.

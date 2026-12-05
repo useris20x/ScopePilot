@@ -123,6 +123,16 @@ def test_ac_c1_unit_packaged_catalog_complete():
         assert devin.models[paid_mid].paid is True
         assert devin.models[paid_mid].tier == "paid"
     assert all(not m.paid for m in cat.agents["devin-kk"].models.values())
+    for devin_spec in (cat.agents["devin"], cat.agents["devin-kk"]):
+        assert devin_spec.argv[1:3] == ("--process-model", "in-process")
+    kk = cat.agents["devin-kk"]
+    assert kk.binary == "devin"
+    assert kk.argv[0] == "devin"
+    assert kk.accounts["devin-kk"].env == {
+        "XDG_DATA_HOME": "~/.devin-kk/share",
+        "XDG_CONFIG_HOME": "~/.devin-kk/config",
+        "XDG_CACHE_HOME": "~/.devin-kk/cache",
+    }
 
     # Agy: 5 accounts, gated disabled under D-246 pending P-5 live smoke;
     # aegis20x retains its separate Google eligibility disabled reason.

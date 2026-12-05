@@ -113,15 +113,17 @@ def main(argv=None):
             return 124
 
         ready_read, ready_write = os.pipe()
+        exit_read, exit_write = os.pipe()
         try:
             slirp_proc = subprocess.Popen(
                 [slirp, "--configure", "--mtu=65520",
                  "--disable-host-loopback", f"--ready-fd={ready_write}",
+                 f"--exit-fd={exit_read}",
                  str(child_pid), "tap0"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=slirp_err,
-                pass_fds=(ready_write,))
+                pass_fds=(ready_write, exit_read))
         except OSError as exc:
             _log(log_path, f"netns: slirp4netns failed to start: {exc}")
             _terminate(proc)
@@ -129,6 +131,9 @@ def main(argv=None):
         finally:
             os.close(ready_write)
             ready_write = None
+            os.close(exit_read)
+        # exit_write stays open in this helper. If the helper is SIGKILLed,
+        # the kernel closes it and slirp exits instead of becoming orphaned.
 
         remaining = max(0.0, deadline - time.monotonic())
         try:

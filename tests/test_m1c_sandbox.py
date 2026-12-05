@@ -712,3 +712,41 @@ def test_slirp_cancel_reaps_helper(box, userns_ok):
             break
         time.sleep(0.05)
     assert not leaked
+
+
+@pytest.mark.integration
+def test_slirp_sigkilled_helper_does_not_orphan_slirp(box, userns_ok):
+    if SLIRP is None:
+        pytest.skip("slirp4netns not installed")
+    argv = sandbox.sandbox_argv(
+        str(box["wt"]), str(box["inbox"]), box["env"],
+        network="slirp4netns") + [
+            "/bin/sh", "-c", "exec sleep 30", "_", "netns-sigkill-marker"]
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    ready = box["inbox"] / ".netns" / "ready"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not ready.exists() and proc.poll() is None:
+        time.sleep(0.02)
+    assert ready.exists() and proc.poll() is None
+    child_pid = (box["inbox"] / ".netns" / "child-pid").read_text().strip().encode()
+    proc.kill()
+    proc.wait(timeout=5)
+    deadline = time.monotonic() + 3
+    leaked = True
+    while time.monotonic() < deadline:
+        leaked = False
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                cmdline = open(f"/proc/{pid}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"slirp4netns" in cmdline and child_pid in cmdline:
+                leaked = True
+                break
+        if not leaked:
+            break
+        time.sleep(0.05)
+    assert not leaked

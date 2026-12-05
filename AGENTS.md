@@ -7,8 +7,11 @@ name is ScopePilot — package `scopepilot`, CLI `scopepilot`).
 ## Status
 
 All four spec increments are implemented at engineering-evidence level
-(FakeRunner doubles + disposable git repos); `live`-marked provider
-evidence is still open.
+(FakeRunner doubles + disposable git repos). The opt-in host-specific
+MVP release rehearsal in `tests/test_live_release.py` exercises the live
+Devin worker path, fresh Codex reviews, negative control, exact-SHA
+publication and backup/restore evidence; provider-verified identity and
+authenticated canaries are not claimed.
 
 - A: account registry, exact/pool selectors, slot+fence+lease, atomic
   dispatch intent, reconcile-on-restart.
@@ -29,15 +32,20 @@ reports the pinned 0.23.0. The runner spawns `acpx --format json` with the
 `scopepilot/sandbox.py` (D-12): a rootless `bwrap` namespace
 (`--unshare-user --uid 1500`, private pid/ipc/uts/cgroup namespaces,
 controlled `slirp4netns` egress) whose rootfs starts empty — only the
-attempt's worktree
-and push inbox are bound read-write, plus fixed read-only executable
-roots. HOME is a per-attempt `<inbox>/home` created inside the bound
-inbox; the child environment is the fixed `TRUSTED_ENV` allowlist (env
-values that look like credential material are refused outright). A
-detached supervisor sanitizes provider output (canaries/secrets never
-reach logs), harvests events, and writes a durable `exit_code` file so
-`collect`/`probe` recover evidence across coordinator restarts. There is
-still no AO runner — supervised handoff stays operator-driven.
+attempt's worktree and push inbox are bound read-write, plus fixed
+read-only executable roots. HOME is a per-attempt `<inbox>/home` for
+acpx/manual workers; enrolled catalog workers may instead use their
+catalog-declared account HOME and fixed rw leaves. The child environment
+is the fixed `TRUSTED_ENV` allowlist (env values that look like credential
+material are refused outright). Devin catalog entries force
+`--process-model in-process` and the account-state daemon directory is
+masked, so a worker cannot attach to a host daemon through the mounted
+account state. A detached supervisor sanitizes provider output
+(canaries/secrets never reach logs), harvests events, and writes a durable `exit_code` file so
+`collect`/`probe` recover evidence across coordinator restarts. AO is
+operator-delegated by design: `run start` reserves the fenced attempt and
+`scopepilot ao spawn-worker ATTEMPT` performs the supervised launch/bind;
+there is no unattended in-process `AoRunner`.
 
 `scopepilot readiness` (S2) probes every enrolled account holding an
 `acpx`/`local` backend grant and appends one `readiness.probe` event per
@@ -45,7 +53,8 @@ record: adapter and AO versions, backend readiness, profile/launcher
 checks, assurance and `canary_result` (`ok`/`failed`/`skipped`), printed
 as JSON. `--canary` opts into the authenticated acpx canary (pinned
 `opencode` agent, `opencode-go/*` subscription model only). Live provider
-evidence remains open.
+evidence is operator-attested unless a canary is explicitly run; skipped
+canaries must not be represented as provider verification.
 
 ## Commands
 

@@ -382,6 +382,16 @@ def main(argv=None):
             return 2
         print(json.dumps(out, indent=2, default=str))
         return 1 if any(c.get("status") == "fail" for c in out) else 0
+    # Restore replaces the target DB itself; connecting/migrating first would
+    # create empty WAL sidecars that can mask the copied backup.
+    if args.cmd == "restore":
+        try:
+            promotion.restore(args.src, args.data_dir)
+        except ScopePilotError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps({"restored": args.data_dir}, indent=2, default=str))
+        return 0
     conn = connect(args.data_dir)
     migrate(conn, clock)
     try:
@@ -738,10 +748,6 @@ def _dispatch(args, conn, clock):
     if args.cmd == "backup":
         promotion.backup(args.data_dir, args.dest)
         return {"backup": args.dest}
-
-    if args.cmd == "restore":
-        promotion.restore(args.src, args.data_dir)
-        return {"restored": args.data_dir}
 
     if args.cmd == "reconcile":
         report = scheduler.reconcile(conn, _all_runners(args), now=now)
