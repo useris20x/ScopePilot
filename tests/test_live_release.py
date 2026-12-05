@@ -325,14 +325,21 @@ def test_live_notes_release_rehearsal(tmp_path):
     }
 
     save_argv = ["python3", "-c",
-                 "import json,os,tempfile,notes; os.chdir(tempfile.mkdtemp()); "
+                 "import json,os,subprocess,sys,tempfile,notes; root=os.getcwd(); "
+                 "assert os.path.isfile(os.path.join(root,'tests','test_save.py')); "
+                 "t=subprocess.run([sys.executable,'-m','pytest','tests/test_save.py','-q'],cwd=root); "
+                 "assert t.returncode==0; os.chdir(tempfile.mkdtemp()); "
                  "a=notes.save('alpha'); b=notes.save('beta'); assert a!=b; "
                  "rows=[json.loads(x) for x in open('notes.db')]; "
                  "assert [r['id'] for r in rows]==[a,b]; "
-                 "assert [r['text'] for r in rows]==['alpha','beta']"]
+                 "assert [r['text'] for r in rows]==['alpha','beta']; "
+                 "assert all(isinstance(r['id'],str) and isinstance(r['text'],str) for r in rows)"]
     get_argv = ["python3", "-c",
                 "import os,subprocess,sys,tempfile,notes; root=os.getcwd(); "
-                "os.chdir(tempfile.mkdtemp()); "
+                "assert os.path.isfile(os.path.join(root,'tests','test_save.py')); "
+                "assert os.path.isfile(os.path.join(root,'tests','test_get.py')); "
+                "t=subprocess.run([sys.executable,'-m','pytest','tests/test_save.py','tests/test_get.py','-q'],cwd=root); "
+                "assert t.returncode==0; os.chdir(tempfile.mkdtemp()); "
                 "a=notes.save('alpha'); b=notes.save('beta'); "
                 "assert notes.get(a)=='alpha' and notes.get(b)=='beta'; "
                 "assert set(notes.all_ids())=={a,b}; "
@@ -391,7 +398,7 @@ def test_live_notes_release_rehearsal(tmp_path):
             "allowed_paths": ["notes.py", "tests/test_get.py"],
         },
         "journey_check": {"check": "journey@1", "argv": journey_argv},
-        "evidence_model": "trusted behavioral checks are authoritative; worker-written pytest files are ancillary artifacts, so retrieval adequacy is proven by re-exercising save and exact-id retrieval rather than by executing worker-authored tests",
+        "evidence_model": "trusted behavioral checks are authoritative and also verify that the contract-required worker test files exist and pass; retrieval adequacy is proven by re-exercising save and exact-id retrieval in a fresh process",
         "blocked_control": {
             "task": "t-blocked", "milestone": "M2",
             "why": "owner decision hold must not consume a worker slot",
