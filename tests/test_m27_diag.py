@@ -910,10 +910,13 @@ sys.exit(1)
         _assert_closed_output(line)
     encoded = json.dumps(diag, sort_keys=True)
     for forbidden in (
-        "/srv/account", "/home/coordinator", "1234", "56", "78",
-        "M27_SECRET_NEVER_READ",
+        "/srv/account", "/home/coordinator", "M27_SECRET_NEVER_READ",
     ):
         assert forbidden not in encoded
+    # Short digit groups are provider-text secrets, but pytest paths may contain them.
+    sanitized = json.dumps(diag["stderr_tail_sanitized"])
+    for forbidden in ("1234", "56", "78"):
+        assert forbidden not in sanitized
     persisted = Path(diag_path).read_text()
     assert expected in persisted
     assert "/srv/account" not in persisted
@@ -1025,10 +1028,13 @@ sys.exit(1)
         _assert_closed_output(line)
     encoded = json.dumps(diag, sort_keys=True)
     for forbidden in (
-        str(child_home), str(coord_home), "1234", "56", "78",
-        "M27_SECRET_NEVER_READ",
+        str(child_home), str(coord_home), "M27_SECRET_NEVER_READ",
     ):
         assert forbidden not in encoded
+    # Short digit groups are provider-text secrets, but pytest paths may contain them.
+    sanitized = json.dumps(diag["stderr_tail_sanitized"])
+    for forbidden in ("1234", "56", "78"):
+        assert forbidden not in sanitized
     persisted = Path(runner.provider_diagnostic_path("att-m27-diag")).read_text()
     assert expected in persisted
     assert str(child_home) not in persisted
