@@ -4,6 +4,7 @@ from scopepilot import contracts, gates, scheduler, verifier
 from scopepilot.errors import Conflict
 from helpers import (attempt_row, exact, make_account, make_project,
                      make_repo, make_task, push_candidate, task_row)
+from test_m3_tick import evidence_for
 
 pytestmark = pytest.mark.unit
 
@@ -70,7 +71,7 @@ def test_u2_prior_criteria_revision_rejected(env, shipped):
                             attempt_id=shipped["att"], now=env.clock.now())
     contracts.revise_task(env.conn, "t-save", project_id="p1",
                           now=env.clock.now())
-    with pytest.raises(Conflict, match="prior criteria revision"):
+    with pytest.raises(Conflict, match="superseded|does not match"):
         gates.record_verdict(
             env.conn, review_job_id="R4", gate="task", project_id="p1",
             subject_revision="t-save-r1", criteria_revision="1",
@@ -87,7 +88,8 @@ def test_u2_happy_path_pass_approves(env, shipped):
         env.conn, review_job_id="R5", gate="task", project_id="p1",
         subject_revision="t-save-r1", criteria_revision="1",
         verdict="PASS", candidate_sha=shipped["sha"],
-        criterion_evidence={"AC-distinct-ids": ["cr-1"]},
+        criterion_evidence=evidence_for(
+            env, shipped["canon"], shipped["sha"], ("AC-distinct-ids",)),
         now=env.clock.now())
     assert vid
     assert task_row(env, "t-save")["status"] == "approved"

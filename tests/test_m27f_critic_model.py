@@ -11,7 +11,7 @@ from helpers import (attempt_row, exact, make_account, make_task, pool,
                      push_candidate, task_row)
 from test_m27_auto import (finish_fake_runner, make_canonical,
                            report_for as worker_report_for)
-from test_m3_tick import verdict_for
+from test_m3_tick import evidence_for, verdict_for
 
 WORKER_GRANT = ("p1", "worker", "fake")
 CRITIC_GRANT = ("p1", "critic", "fake")
@@ -398,7 +398,8 @@ def test_ac3_integration_tick_over_verified_tier_b_authorizes_policy_model(
     assert res_ev is not None
     assert json.loads(res_ev["payload"])["model"] == "gemini-4-argon"
 
-    finish_fake_runner(env, catt, json.dumps(verdict_for("t1", 1, sha)))
+    finish_fake_runner(env, catt, json.dumps(verdict_for(
+        "t1", 1, sha, criterion_evidence=evidence_for(env, _canon, sha))))
     t2 = _tick(env, policy)
     assert len(t2.verdicts_recorded) == 1
     assert t2.integrated == [

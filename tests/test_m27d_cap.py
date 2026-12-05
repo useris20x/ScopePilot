@@ -8,6 +8,7 @@ import pytest
 from scopepilot import gates, reports, scheduler
 from helpers import (exact, make_account, make_repo, make_task,
                      push_candidate, task_row)
+from test_m3_tick import evidence_for
 
 pytestmark = pytest.mark.unit
 
@@ -146,7 +147,7 @@ def test_ac5_cap_only_bounds_changes_required(env):
         env.conn, review_job_id="R-pass", gate="task", project_id="p1",
         subject_revision="t1-r1", criteria_revision="1",
         verdict="PASS", candidate_sha=sha,
-        criterion_evidence={"AC-1": ["cr-1"]},
+        criterion_evidence=evidence_for(env, canon, sha),
         now=env.clock.now())
     task = task_row(env, "t1")
     assert task["status"] == "approved"
